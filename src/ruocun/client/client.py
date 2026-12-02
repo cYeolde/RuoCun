@@ -111,7 +111,7 @@ def buildWireMessages(
                 "content": m.get("content"),
             })
         else:
-            out.append(dict(m))
+            out.append({k: v for k, v in m.items() if k != "todoItems"})
     return out
 
 

@@ -174,6 +174,7 @@ def _pruneTools(
 
 async def buildCompaction(
     messages: list[ChatMessage], opts: CompactOptions, pinned: str | None = None,
+    pinned_items: list[dict[str, str]] | None = None,
 ) -> CompactionCandidate:
     """生成精简后的模型上下文和精确的原消息索引映射，由调用方负责持久化。"""
     tools = opts.get("tools", [])
@@ -203,7 +204,10 @@ async def buildCompaction(
         replacements = tuple(CompactionReplacement("prune", new_index, (old_index,), pruned[old_index])
                              for new_index, old_index in enumerate(kept) if old_index in pruned)
         if pinned and pinned.strip():
-            result.append({"role": "system", "content": f"[当前任务清单]\n{pinned}"})
+            pin: ChatMessage = {"role": "system", "content": f"[当前任务清单]\n{pinned}"}
+            if pinned_items is not None:
+                pin["todoItems"] = copy.deepcopy(pinned_items)
+            result.append(pin)
             origins.append(None)
         after = price(result)
         if after >= before:
@@ -254,7 +258,10 @@ async def buildCompaction(
     result = [*[working[index] for index in anchors], checkpoint, *[working[index] for index in tail]]
     origins: list[int | None] = [*anchors, None, *[None if index in pruned else index for index in tail]]
     if pinned and pinned.strip():
-        result.append({"role": "system", "content": f"[当前任务清单]\n{pinned}"})
+        pin = {"role": "system", "content": f"[当前任务清单]\n{pinned}"}
+        if pinned_items is not None:
+            pin["todoItems"] = copy.deepcopy(pinned_items)
+        result.append(pin)
         origins.append(None)
     after = price(result)
     if after >= before:

@@ -1,4 +1,4 @@
 {
-  "description": "用这次提交的完整清单替换当前会话的待办。把未开始、进行中、已完成的事项分别标为 pending、in_progress、completed，同一时间最多保留一项进行中。验证达成后再标记完成。",
-  "descriptionEn": "Replace this session’s todo list with the full list supplied in this call. Use pending, in_progress, and completed for each item and keep at most one item in progress. Mark an item completed after checking its result."
+  "description": "用这次提交的完整清单更新待办；漏掉已有未完成事项会拒绝并保留旧清单。确实要删除时设 discard_unlisted=true。状态用 pending、in_progress、completed，同一时间最多一项进行中；验证达成后再标记完成。",
+  "descriptionEn": "Update the todo list with the full list supplied. Omitting unfinished items is rejected and keeps the old list. Set discard_unlisted=true only to intentionally remove them. Use pending, in_progress, and completed; keep at most one item in progress and verify before completion."
 }

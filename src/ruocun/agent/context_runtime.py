@@ -390,7 +390,7 @@ class ContextManager:
                     cast(StreamChatOptions, {**opts, "messages": items}))),
                 "protectedIndices": self._protectedIndices(original),
                 "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
-            }, self._pinnedTodos())
+            }, self._pinnedTodos(), self.ctx.todos or None)
         except InterruptedError:
             await self._saveOriginal()
             raise
@@ -455,7 +455,7 @@ class ContextManager:
                     cast(StreamChatOptions, {**opts, "messages": items}))),
                 "protectedIndices": self._protectedIndices(messages),
                 "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
-            }, self._pinnedTodos())
+            }, self._pinnedTodos(), self.ctx.todos or None)
             messages, origins = candidate.messages, candidate.origins
             derived = tuple(ArchiveDerivation(item.archive_id, item.kind, item.new_index, item.old_indices,
                                              "target model pressure") for item in candidate.replacements)

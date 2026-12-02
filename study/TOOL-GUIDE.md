@@ -33,7 +33,7 @@
 
 | 工具 | 做什么、怎样做 |
 | --- | --- |
-| `TodoWrite` | 更新本轮任务清单，不直接修改项目文件。 |
+| `TodoWrite` | 提交完整任务清单，不直接修改项目文件；本 fork 默认拒绝遗漏未完成事项，明确删除须设 `discard_unlisted=true`。 |
 | `EnterPlanMode` / `ExitPlanMode` | 切换只读规划和执行状态；派发时会重查当前模式。 |
 | `AskUserQuestion` / `SendUserMessage` / `NotifyUser` | 询问用户 / 向终端发正文或附件 / 发尽力而为的终端提示。 |
 | `MemoryRead` / `MemoryWrite` | 读取或写入长期记忆；旧记忆需要核对当前项目事实。 |

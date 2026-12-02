@@ -17,6 +17,8 @@
 
 本补充材料填四处学习空白：跨章节调用链、章节到源码的入口、可执行的复述/实验验收、当前机器与发布平台的差异。另把课程没有单列成章的 TUI、配置、观测、RepoMap/LSP 和平台能力汇在 [工程补遗](ENGINEERING-EXTRAS.md)。详见 [部署与验证](DEPLOYMENT.md)、[3 天计划](3-DAY-PLAN.md)、[面试演练](INTERVIEW.md)。
 
+**本 fork 的实现差异：**第 9 章原课程记录的是上游 `v2.0.0` 的 `TodoWrite` 整表替换行为。本 fork 增加了遗漏未完成事项时的拒绝保护；具体见[第 9 章复习卡](chapters/09-task-planning.md)。面试介绍原项目时，应把上游行为与自己的改进分开说。
+
 工具名称、用途和执行链另见 [Agent 工具速查](TOOL-GUIDE.md)。
 
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。

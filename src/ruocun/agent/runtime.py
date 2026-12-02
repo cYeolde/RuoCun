@@ -699,19 +699,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         prompt = system_prompt(session.model)
         messages = [{"role": "system", "content": prompt}, *history[1:]]
         await conversation.replace_context(session, messages, reset_prompt=False)
-    # 清单只采用已提交、成功配对的 TodoWrite，避免展示尚未生效的待办状态。
-    tool_results = {m.get("tool_call_id"): m.get("content", "") for m in session.messages
-                    if m.get("role") == "tool"}
-    for message in session.messages:
-        for call in message.get("tool_calls", []):
-            fn = call.get("function", {})
-            result_text = tool_results.get(call.get("id"))
-            if (fn.get("name") == "TodoWrite" and isinstance(result_text, str)
-                    and not result_text.startswith("Error:")):
-                try:
-                    ctx.todos = json.loads(fn["arguments"])["todos"]
-                except (ValueError, TypeError, KeyError):
-                    pass
+    # 只采用已确认的 TodoWrite 与压缩时保存的结构化置顶快照。
+    from ..tools.todo_store import restoreTodos
+
+    ctx.todos = restoreTodos(session.messages)
     active = closing = False
     preserve_pause = conversation.foreground_state == "paused"
     keep_background_exit = False
