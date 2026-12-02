@@ -32,6 +32,8 @@ _MAC_TOOLCHAIN = (
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec",
     "/usr/share/locale", "/usr/share/zoneinfo", "/System/Library", "/Library/Apple/System",
     "/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer",
+    "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+    "/System/Cryptexes/OS/System/Library/dyld", "/private/preboot/Cryptexes/OS/System/Library/dyld",
     "/System/Volumes/Preboot/Cryptexes/OS/usr", "/opt/homebrew/bin", "/opt/homebrew/Cellar",
     "/opt/homebrew/opt", "/usr/local/bin", "/usr/local/Cellar", "/usr/local/opt",
 )
