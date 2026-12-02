@@ -53,23 +53,28 @@ async def _approved_plan(runtime: PermissionRuntime, command: str = "echo synthe
     return runtime.getShellPlan(command, str(runtime.cwd))
 
 
-def test_file_tools_reuse_session_approval_outside_the_workspace(tmp_path):
+def test_file_tools_reuse_task_approval_only_for_the_same_external_file(tmp_path):
     async def scenario():
         policy = _policy(tmp_path)
         requests = []
 
         async def prompt(batch):
             requests.extend(batch)
-            return {item["id"]: "session" for item in batch}
+            return {item["id"]: "session" if len(requests) == 1 else "deny" for item in batch}
 
         runtime = PermissionRuntime(tmp_path / "project", Session("", "synthetic", env={}), [], prompt,
                                     True, False, (), set(), executionEnv={}, sandboxPolicy=policy)
         ctx = ToolContext(str(tmp_path / "project"), approveExternalWrite=runtime.approveExternalWrite)
-        for name in ("a.txt", "b.txt"):
-            target = str(tmp_path / "outside" / name)
+        runtime.acceptUserInput("one", "完成这次导出")
+        target = str(tmp_path / "outside/a.txt")
+        for _ in range(2):
             with runtime.callScope():
                 assert await approvedPath(ctx, target, write=True) == target
-        assert [item["id"] for item in requests] == ["extw"]
+        sibling = str(tmp_path / "outside/b.txt")
+        for _ in range(2):
+            with runtime.callScope(), pytest.raises(ToolRejected):
+                await approvedPath(ctx, sibling, write=True)
+        assert [item["id"] for item in requests] == ["extw", "extw"]
         assert not runtime.approvalsFile.exists()
     asyncio.run(scenario())
 
@@ -114,6 +119,30 @@ def test_file_tools_keep_separate_read_and_write_permissions(tmp_path):
             await approvedPath(ctx, str(tmp_path / "outside/a.txt"), write=True)
         assert len(outside_calls) == 1
         assert await approvedPath(ctx, str(tmp_path / "outside/a.txt")) == str(tmp_path / "outside/a.txt")
+    asyncio.run(scenario())
+
+
+def test_declining_a_file_read_blocks_the_same_effect_through_shell_and_monitor(tmp_path):
+    async def scenario():
+        policy = _policy(tmp_path)
+        calls = []
+        async def prompt(batch):
+            calls.extend(req["id"] for req in batch)
+            return {req["id"]: "deny" for req in batch}
+        runtime = PermissionRuntime(tmp_path / "project", Session("", "fixture", env={}), [], prompt,
+                                    True, False, (), set(), executionEnv={"SYSTEMROOT": r"C:\Windows"},
+                                    sandboxPolicy=policy)
+        runtime.acceptUserInput("one", "整理清单")
+        target = str(tmp_path / "outside/blocked.txt")
+        assert not await runtime.approveExternalRead(target)
+        command = json.dumps({"command": f'type "{target}"'})
+        monitor = Tool("Monitor", "", objectSchema({}, []), "exec", _unused)
+        assert await runtime.authorizeBatch([BatchCall("a", BASH, command), BatchCall("b", monitor, command)]) == {
+            "a": False, "b": False}
+        assert calls == ["ext"]
+        assert await runtime.authorize(BASH, '{"command":"echo ready"}')
+        runtime.acceptUserInput("two", "开始另一项工作")
+        assert await runtime.authorize(BASH, command)
     asyncio.run(scenario())
 
 
@@ -169,6 +198,30 @@ def test_shell_extra_roots_are_local_to_returned_plan_and_not_inherited(tmp_path
         assert not child.sandboxPolicy.allowsWrite(str(tmp_path / "outside/a.txt"))
         assert not runtime.approvalsFile.exists()
         assert not runtime.localSettingsFile.exists()
+    asyncio.run(scenario())
+
+
+def test_explicit_directory_allows_shell_retry_but_a_single_file_never_grants_its_parent(tmp_path):
+    async def scenario():
+        policy = _policy(tmp_path)
+        requests = []
+        async def prompt(batch):
+            requests.extend(batch)
+            return {item["id"]: "deny" for item in batch}
+        runtime = _runtime(tmp_path, policy, prompt)
+        root = tmp_path / "outside"
+        runtime.acceptUserInput("directory", f"请写入目录 `{root}`。")
+        for _ in range(2):
+            plan = await _approved_plan(runtime)
+            granted = await runtime.authorizeSandboxShell(plan, [str(root)])
+            assert granted.sandbox.allowsWrite(str(root / "report.txt"))
+            assert not granted.sandbox.allowsWrite(str(tmp_path / "different.txt"))
+        assert not requests
+        runtime.acceptUserInput("file", f"请写入文件 `{root / 'report.txt'}`。")
+        plan = await _approved_plan(runtime)
+        with pytest.raises(ToolRejected):
+            await runtime.authorizeSandboxShell(plan, [str(root)])
+        assert len(requests) == 1
     asyncio.run(scenario())
 
 

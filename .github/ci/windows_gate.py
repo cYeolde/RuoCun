@@ -48,7 +48,7 @@ print(f'Installed wheel bytes verified: {len(members) + len(metadata)} members',
 _PYTEST = _ORIGIN + """\
 import os
 import subprocess
-git, managed, mxc, *pytest_args = sys.argv[1:]
+git, managed, mxc, wsl, *pytest_args = sys.argv[1:]
 os.environ['PATH'] = str(Path(git).parent) + os.pathsep + os.environ['PATH']
 os.environ['ProgramData'] = managed
 if mxc != '-':
@@ -56,6 +56,10 @@ if mxc != '-':
     validateWindowsSandbox(mxc)
     subprocess.run([mxc, '--probe'], check=True)
     os.environ['RUOCUN_MXC_EXEC'] = mxc
+if wsl != '-':
+    os.environ['RUOCUN_TEST_WSL2'] = '1'
+    if wsl != 'system':
+        os.environ['RUOCUN_BWRAP_EXEC'] = wsl
 import pytest
 import ruocun_acceptance
 raise SystemExit(pytest.main(pytest_args))
@@ -77,6 +81,8 @@ def main() -> int:
     parser.add_argument("--wheelhouse", type=Path)
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--git", type=Path)
+    parser.add_argument("--with-wsl2", nargs="?", const="system", metavar="BWRAP",
+                        help="Run the WSL2 tests using system Bubblewrap or its pinned portable binary")
     mxc_mode = parser.add_mutually_exclusive_group()
     mxc_mode.add_argument("--mxc-exec", type=Path, help="Pinned Microsoft executor on a ProcessContainer-capable host")
     mxc_mode.add_argument("--without-native-mxc", action="store_true", help="Run the hosted gate without native MXC tests")
@@ -168,7 +174,10 @@ def main() -> int:
             run("qa-support", qa, "-m", "pip", "install", "--no-index", "--no-deps", "--no-build-isolation",
                 REPO / "tests" / "support", cwd=work)
             selection = ["-m", "not oracle and not live and not terminal and not install and not native_mxc"] if mxc is None else []
-            run("installed-pytest", qa, "-c", _PYTEST, git, work / "managed", mxc or "-",
+            wsl = args.with_wsl2 or "-"
+            if wsl not in ("-", "system"):
+                wsl = str(Path(wsl).resolve(strict=True))
+            run("installed-pytest", qa, "-c", _PYTEST, git, work / "managed", mxc or "-", wsl,
                 "-q", "--basetemp", work / "pytest", "--junitxml", state / "windows-junit.xml", *selection)
     except subprocess.CalledProcessError as exc:
         return exc.returncode

@@ -22,12 +22,15 @@ def shellSandboxLabel(enabled: bool | None, lang: str = "zh") -> str:
 
 
 async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, requested: Any = None) -> ShellExecutionPlan:
-    """按用户启动时选定的模式落实已审批的 Shell 计划。"""
-    if not ctx.sandboxEnabled:
-        if requested is not None and requested != []:
-            raise ToolRejected("当前未启用系统沙箱，不能请求额外沙箱写入目录。")
-        return plan
+    """执行前将审批过的命令绑定到真正的系统沙箱。"""
     try:
+        if ctx.protectedSettings:
+            settings = tuple(sorted(set(plan.protectedSettings) | set(ctx.protectedSettings)))
+            plan = replace(plan, protectedSettings=settings)
+        if plan.wslDistribution is not None:
+            if requested:
+                raise ToolRejected("Linux 测试沙箱仅接受工作区内输入，命令未执行。")
+            return sandboxExecutionPlan(plan)
         return sandboxExecutionPlan(await prepareSandboxPlan(plan, ctx, requested))
     except SandboxUnavailable as error:
         raise ToolRejected(str(error)) from error

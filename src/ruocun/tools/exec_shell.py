@@ -9,6 +9,7 @@ import asyncio
 import os
 import re
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -96,7 +97,7 @@ def _spill_output(content: str, cwd: str, *, workspace_only: bool = False, polic
 async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     global _pythonInlineStreak, _pythonInlineNudged
     background = bool(args.get("background"))
-    unsupported = set(args) - {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories"}
+    unsupported = set(args) - {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories", "shell"}
     if unsupported:
         return "首版不支持这些Bash参数；命令未执行：" + ", ".join(sorted(unsupported))
     if args.get("dangerouslyDisableSandbox") is True:
@@ -127,7 +128,20 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         _pythonInlineStreak += 1
     else:
         _pythonInlineStreak, _pythonInlineNudged = 0, False
-    plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
+    shell = args.get("shell", "native")
+    if shell not in ("native", "linux"):
+        raise ToolRejected("不支持所请求的 Shell 类型。")
+    if shell == "linux":
+        if sys.platform not in {"linux", "win32"}:
+            raise ToolRejected("Linux 测试模式需要 Linux 或 Windows WSL2，命令未执行。")
+        if os.name == "nt" and background:
+            raise ToolRejected("WSL2 Linux 测试模式支持一次前台命令及其子进程。")
+        if ctx.getShellPlan is not None and ctx.getLinuxShellPlan is None:
+            raise ToolRejected("没有绑定本次 Linux 测试计划的审批入口。")
+        plan = (ctx.getLinuxShellPlan(command, cwd) if ctx.getLinuxShellPlan else
+                buildShellPlan(command, cwd, analyze=False, shell="linux"))
+    else:
+        plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
     execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
@@ -136,9 +150,9 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     # 备份由宿主程序写入，子进程沙箱的路径限制在此处也需显式检查。
     backup_notice = _backup_databases(command, plan.cwd, workspace_only=True, policy=execution_plan.sandbox)
     output_callback = ctx.onShellOutput
-    if ctx.managedShell is not None and (os.name == "nt" or background):
+    if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
         managed = await ctx.managedShell.execute(execution_plan, execution_signal, background=background,
-                                                 onOutput=output_callback, sandbox_enabled=ctx.sandboxEnabled)
+                                                 onOutput=output_callback)
         if isinstance(managed, str):
             return (backup_notice + "\n" if backup_notice else "") + managed
         result = managed
@@ -209,13 +223,15 @@ execShellTool = Tool(
         "PowerShell/pwsh/Bash须显式调用，按实际方言审批；非Windows使用/bin/sh。"
         "没有超时，Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
         "Shell退出后遗留的受管子孙也会停止。查询内容用Grep、查路径用Glob、读文件用Read。"
-        "系统沙箱默认关闭，用户可在启动时开启；开启后若后端不可用，该次命令会被拒绝。"
+        "通过审批的命令在系统沙箱内执行。后端不可用时拒绝启动。"
         "Windows 启用沙箱时可用 additionalWriteDirectories 请求本次额外写目录，需用户批准。"
     ),
     schema={
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "要执行的Shell命令；Windows默认cmd，其他解释器显式调用"},
+            "shell": {"type": "string", "enum": ["native", "linux"],
+                      "description": "Windows 下需要任务内 TCP 服务的前台测试选 linux，使用 WSL2 /bin/sh 和独立回环。服务及客户端须在同次调用中启动。native 使用原生 Shell。"},
             "description": {"type": "string", "description": "命令的语义描述（用于审计日志）"},
             "background": {"type": "boolean", "description": "true启动为可重连后台Shell，默认false"},
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,

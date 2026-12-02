@@ -117,6 +117,10 @@ def parse_plan(value: dict[str, Any]) -> ShellExecutionPlan:
     data["analysis"] = ShellAnalysis(**raw_analysis)
     data["argv"] = tuple(data["argv"])
     data["environment"] = tuple(tuple(pair) for pair in data["environment"])
+    settings = data.get("protectedSettings", ())
+    if not isinstance(settings, (tuple, list)) or not all(isinstance(item, str) and Path(item).is_absolute() for item in settings):
+        raise ValueError("runner执行计划中的规则文件无效。")
+    data["protectedSettings"] = tuple(settings)
     if data.get("sandbox") is not None:
         from ..platform.sandbox_policy import parseSandboxPolicy
         data["sandbox"] = parseSandboxPolicy(data["sandbox"])

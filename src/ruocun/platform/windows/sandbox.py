@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from ..file_contract import AtomicFileError
 from ..process_tree import scrubbed_env
+from ..sandbox_policy import privateWorkspaceInputs
 from ..shell_plan import ShellExecutionPlan
 from .durable_file import (
     PrivateDirectory,
@@ -31,6 +33,10 @@ MXC_VERSION = "1.1.0"
 MXC_SHA256 = "cb8f9253a2288bbb5e980d63216068ea3b640ebaf845ba3fccc0d3fe822f7a0d"
 _MAX_COMMAND_UNITS = 32766
 _POLICY_NAME = re.compile(r"ruocun-([0-9a-f]{32})-([0-9a-f]{32})\.json")
+_LAUNCH_ENV = frozenset({
+    "systemroot", "windir", "comspec", "path", "pathext", "home", "userprofile", "appdata", "localappdata",
+    "java_home", "lang", "lc_all", "number_of_processors", "processor_architecture", "ruocun_mxc_exec", "ruocun_bwrap_exec",
+})
 
 
 class WindowsSandboxError(RuntimeError):
@@ -63,7 +69,7 @@ def windowsSandboxEnvironment(
 ) -> dict[str, str]:
     """审批前准备沙箱子进程的环境，沿用 HOME 和 PATH。"""
     state, temporary, cache = map(_absolute, (stateRoot, tempRoot, cacheRoot))
-    values = scrubbed_env(environ)
+    values = {key: value for key, value in environ.items() if key.casefold() in _LAUNCH_ENV}
     lowered = {key.casefold(): value for key, value in values.items()}
     system = _absolute(lowered.get("systemroot", r"C:\Windows"))
     _setenv(values, "SystemRoot", str(system))
@@ -76,9 +82,7 @@ def windowsSandboxEnvironment(
         ("GRADLE_USER_HOME", cache / "gradle"),
     ):
         _setenv(values, name, str(value))
-    maven = next((value for key, value in values.items() if key.casefold() == "maven_opts"), "")
-    repository = f'-Dmaven.repo.local="{cache / "maven"}"'
-    _setenv(values, "MAVEN_OPTS", maven if repository in maven else (maven + " " + repository).strip())
+    _setenv(values, "MAVEN_OPTS", f'-Dmaven.repo.local="{cache / "maven"}"')
     # 先创建带私有权限的目录，再把 TEMP 指向它。
     # 进程身份查询等启动组件也会尝试创建 TEMP，
     # 如果在它们运行前目录不存在，就可能继承普通 ACL。
@@ -137,17 +141,38 @@ def _readable_volumes() -> set[Path]:
             if drives & (1 << index) and kernel.GetDriveTypeW(root := f"{letter}:\\") in {2, 3, 5, 6}}
 
 
+def _toolchain_paths(environment: Mapping[str, str]) -> set[Path]:
+    """从已配置的 PATH 辨认可运行组件，只授予组件本身及其发行版库。"""
+    paths: set[Path] = set()
+    search = next((value for key, value in environment.items() if key.casefold() == "path"), "")
+    for entry in search.split(os.pathsep):
+        binary = Path(entry)
+        if not binary.is_absolute() or binary.name.casefold() not in {"cmd", "bin"}:
+            continue
+        home = binary.parent
+        if (binary / "git.exe").is_file() and (home / "mingw64/libexec/git-core").is_dir():
+            for relative in ("cmd", "bin", "mingw64/bin", "mingw64/lib", "mingw64/libexec/git-core",
+                             "mingw64/share", "usr/bin", "usr/lib", "usr/share"):
+                candidate = home / relative
+                if candidate.exists():
+                    paths.add(candidate.resolve())
+    return paths
+
+
 def _profile(command: str, cwd: str, environment: Mapping[str, str], writable: set[Path],
-             protected: set[Path], no_net: bool) -> bytes:
-    network_access = "deny" if no_net else "allow"
+             readonly: set[Path], denied: set[Path]) -> bytes:
+    child_env = dict(environment)
+    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+        _setenv(child_env, name, environment["TEMP"])
+    child_env.update(GIT_CONFIG_GLOBAL="NUL", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     config = {
         "version": "1.0.0", "containment": "processcontainer",
         "process": {"commandLine": command, "cwd": cwd, "inheritDefaultEnv": False,
-                    "env": [f"{name}={value}" for name, value in environment.items()]},
-        "filesystem": {"readwritePaths": sorted(map(str, writable)),
-                       "readonlyPaths": sorted(map(str, _readable_volumes() | protected))},
-        "network": {"egress": {"default": network_access},
-                    "ingress": {"default": network_access, "hostLoopback": network_access}},
+                    "env": [f"{name}={value}" for name, value in child_env.items()
+                            if name.casefold() not in {"ruocun_mxc_exec", "ruocun_bwrap_exec"}]},
+        "filesystem": {"readwritePaths": sorted(map(str, writable)), "readonlyPaths": sorted(map(str, readonly)),
+                       "deniedPaths": sorted(map(str, denied))},
+        "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
         # 开发工具仍需载入 Windows 用户界面系统库。文件与网络策略独立生效。
         "ui": {"disable": False},
     }
@@ -211,11 +236,13 @@ def discardWindowsSandboxRequest(plan: ShellExecutionPlan) -> None:
 
 def windowsSandboxExecutionPlan(
     plan: ShellExecutionPlan, *, executable: str, stateRoot: str, writableRoots: Sequence[str],
-    tempRoot: str, cacheRoot: str, protectedRoots: Sequence[str] = (), noNet: bool = False,
+    tempRoot: str, cacheRoot: str, protectedRoots: Sequence[str] = (), noNet: bool = True,
 ) -> ShellExecutionPlan:
     """将已获批准的环境和限制转为固定的微软执行器调用。"""
     if sys.platform != "win32":
         raise WindowsSandboxError("Windows MXC后端仅支持原生Windows。")
+    if not noNet:
+        raise WindowsSandboxError("普通受管命令需要隔离宿主网络，命令未执行。")
     try:
         cli = _executable(executable)
         state, temporary, cache = map(_absolute, (stateRoot, tempRoot, cacheRoot))
@@ -224,9 +251,22 @@ def windowsSandboxExecutionPlan(
             raise WindowsSandboxError("沙箱环境尚未在审批前冻结，命令未执行。")
         python = _absolute(sys.executable)
         bridge = Path(__file__).resolve().with_name("mxc_bridge.py")
-        protected = {state, cli.parent, bridge, *map(_absolute, protectedRoots),
-                     _absolute(sys.prefix), _absolute(sys.base_prefix)}
-        writable = {_absolute(root) for root in writableRoots} | {temporary, cache}
+        system = _absolute(environment["SystemRoot"])
+        readonly = {cli.parent, bridge, python, _absolute(sys.prefix), _absolute(sys.base_prefix),
+                    system / "System32", system / "WinSxS", system / "Globalization", *_toolchain_paths(environment)}
+        protected = {state, *map(_absolute, protectedRoots), *readonly}
+        project_roots = {_absolute(root) for root in writableRoots}
+        private = {path for root in project_roots for path in privateWorkspaceInputs(root)}
+        for setting in map(_absolute, plan.protectedSettings):
+            if not any(setting.is_relative_to(root) for root in project_roots):
+                continue
+            # MXC 接受尚不存在的直属项；没有父目录的深路径在部分内核上无法应用。
+            while not setting.parent.exists() and setting.parent != setting:
+                setting = setting.parent
+            if not any(setting.is_relative_to(path) for path in private):
+                private.add(setting)
+        denied = _readable_volumes() | (protected - readonly) | private
+        writable = project_roots | {temporary, cache}
         if not writableRoots or any(_within(root, blocked) for root in writable for blocked in protected):
             raise WindowsSandboxError("沙箱写目录与受保护控制文件或运行库冲突，命令未执行。")
         command = plan.commandLine
@@ -240,7 +280,7 @@ def windowsSandboxExecutionPlan(
         for text in (command, bridged):
             if len(text.encode("utf-16-le")) // 2 > _MAX_COMMAND_UNITS:
                 raise WindowsSandboxError("Windows沙箱命令超过原生命令行长度限制，命令未执行。")
-        content = _profile(bridged, plan.cwd, environment, writable, protected, noNet)
+        content = _profile(bridged, plan.cwd, environment, writable, readonly, denied)
         path = local_path(state / f"ruocun-{launch_id}-{hashlib.sha256(content).hexdigest()[:32]}.json")
         with PrivateDirectory(state):
             _immutable(path, content)

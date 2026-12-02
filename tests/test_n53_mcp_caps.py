@@ -15,6 +15,36 @@ from ruocun.tools.registry import ToolRegistry
 from ruocun.tools.types import ToolContext
 
 
+def test_resource_read_can_be_remembered_for_only_the_approved_uri(tmp_path):
+    from ruocun.permissions.runtime import PermissionRuntime
+    from ruocun.session.session import Session
+
+    async def scenario():
+        registry = ToolRegistry()
+        manager = McpManager(registry, {"mcpServers": {"caps": {
+            "command": sys.executable, "args": ["-I", "-X", "utf8",
+                str(Path(__file__).parent / "support/mcp_caps.py"), str(tmp_path / "peer")]
+        }}}, tmp_path, {})
+        choices = iter(["session", "deny"])
+
+        async def prompt(batch):
+            return {item["id"]: next(choices) for item in batch}
+
+        runtime = PermissionRuntime(tmp_path, Session("", "fixture", env={}), [], prompt, True, False, (), set(),
+                                    executionEnv={})
+        try:
+            await manager.init()
+            tool = registry.get("mcp__caps__read_resource")
+            assert tool is not None
+            assert await runtime.authorize(tool, '{"uri":"fixture://readme"}')
+            assert await runtime.authorize(tool, '{"uri": "fixture://readme"}')
+            assert not await runtime.authorize(tool, '{"uri":"fixture://plain"}')
+        finally:
+            await manager.close()
+
+    asyncio.run(scenario())
+
+
 def test_source_resources_prompts_visibility_notifications_and_elicitation(tmp_path):
     async def scenario():
         registry, notices = ToolRegistry(), []

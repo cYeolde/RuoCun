@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import sys
 import unicodedata
 from collections.abc import Mapping
@@ -17,6 +18,36 @@ from typing import cast
 from ..config.compat import resolve_env
 
 
+def privateWorkspaceInputs(root: Path) -> tuple[Path, ...]:
+    """在项目与子项目识别常用凭据名称，不读取内容或跟随链接进入其他目录。"""
+    names = {".env", ".envrc", ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".ssh", ".aws",
+             ".gnupg", ".azure", ".kube", ".docker", ".ruocun"}
+    generated = {".git", ".scratch", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+                 "node_modules", "__pycache__", ".gradle", "target", "dist", "build"}
+    # 始终保留项目控制目录，避免首次启动时由项目命令自行写入审批规则。
+    sensitive = {root / ".ruocun"}
+    for base, directories, files in os.walk(root, followlinks=False):
+        parent = Path(base)
+        for name in (*files, *directories):
+            folded = name.casefold()
+            if folded in names or folded.startswith(".env."):
+                sensitive.add(parent / name)
+        children = []
+        for name in directories:
+            path = parent / name
+            if path in sensitive or name.casefold() in generated or path.is_symlink():
+                continue
+            if os.name == "nt" and path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            children.append(name)
+        directories[:] = children
+    user_control = Path.home() / ".ruocun"
+    if user_control.is_dir() and user_control.is_relative_to(root):
+        sensitive = {path for path in sensitive if not path.is_relative_to(user_control)}
+        sensitive.add(user_control)
+    return tuple(sorted(sensitive))
+
+
 def canonical(path: str | Path) -> str:
     value = os.fspath(path)
     if (not value or not Path(value).is_absolute() or "\0" in value
@@ -24,6 +55,30 @@ def canonical(path: str | Path) -> str:
             or any(unicodedata.category(char) in {"Cf", "Co", "Cn", "Cc"} for char in value)):
         raise ValueError("沙箱路径必须是无控制字符的绝对路径。")
     return os.path.normcase(os.path.realpath(os.path.abspath(value)))
+
+
+def linuxPrivateInputs(root: Path, settings: tuple[str, ...]) -> dict[Path, bool]:
+    """遮蔽实际凭据和生效规则。尚未创建的自定义规则需要保留其专属目录。"""
+    masks = {path: path.name == ".ruocun" or path.is_dir() for path in privateWorkspaceInputs(root)}
+    for value in settings:
+        path = Path(value)
+        if not path.is_absolute():
+            raise ValueError("权限规则文件必须使用绝对路径。")
+        if not path.is_relative_to(root) or any(path.is_relative_to(mask) for mask in masks):
+            continue
+        if path.exists():
+            masks[path] = path.is_dir()
+            continue
+        branch = path.parent
+        while branch != root and not branch.parent.exists():
+            branch = branch.parent
+        if branch == root:
+            raise ValueError("工作区根下的自定义规则文件尚未创建，无法安全启动命令。")
+        masks = {p: directory for p, directory in masks.items() if not p.is_relative_to(branch)}
+        masks[branch] = True
+    if any(path.is_symlink() or not path.resolve().is_relative_to(root) for path in masks):
+        raise ValueError("项目凭据或规则文件包含无法冻结的链接。")
+    return masks
 
 
 def _under(path: str, root: str) -> bool:
@@ -78,7 +133,7 @@ def createSandboxPolicy(workspaceRoot: str | Path, environ: Mapping[str, str] | 
     work = base / "work" / key
     state = str(base / "control")
     user_root = base.parent
-    protected = tuple(dict.fromkeys((state, str(user_root / "sessions"), str(user_root / "runtime"),
+    protected = tuple(dict.fromkeys((state, str(user_root / "sessions"), str(user_root / "runtime"), str(user_root / "permissions"),
                                      str(package), canonical(sys.prefix), canonical(sys.base_prefix))))
     return SandboxPolicy(executable, state, str(work / "temp"), str(work / "temp" / "cache"),
                          (str(workspace),), protected)

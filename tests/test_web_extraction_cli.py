@@ -28,7 +28,7 @@ def run_case(work, model_reply):
                                                          "key": "synthetic", "baseUrl": "https://api.example.org"}}}))
     observed = []
 
-    async def public_page(self, url, **kwargs):
+    async def public_page(url, **kwargs):
         return httpx.Response(200, text="<p>合成资料</p>", request=httpx.Request("GET", url))
 
     def transport(url, headers, raw, **kwargs):
@@ -46,7 +46,7 @@ def run_case(work, model_reply):
         part = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
         return client.HttpResponse(200, {}, [("data: " + json.dumps(part) + "\n\ndata: [DONE]\n\n").encode()])
 
-    with patch.object(httpx.AsyncClient, "get", public_page), patch.object(client, "urllib_transport", transport), \
+    with patch("ruocun.tools.fetch_url.fetchWeb", public_page), patch.object(client, "urllib_transport", transport), \
             patch.object(sys, "stdin", io.StringIO("请查新闻\n/exit\n")):
         rc = main(["--config", str(profile), "--cwd", str(work), "--permission-mode", "plan",
                    "--allow", "WebFetch", "--no-project-instructions", "--no-memory", "--no-mcp", "--no-skills", "--no-hooks"])

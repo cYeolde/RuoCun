@@ -743,11 +743,10 @@ class ManagedShellManager:
         self, plan: ShellExecutionPlan, signal: threading.Event, *, background: bool = False,
         onOutput: OutputCallback | None = None, disableSandbox: bool = False, sandbox_enabled: bool = True,
     ) -> ForegroundResult | str:
-        if sandbox_enabled or disableSandbox:
-            try:
-                plan = sandboxExecutionPlan(plan, disableSandbox)
-            except SandboxUnavailable as error:
-                raise ToolRejected(str(error)) from error
+        try:
+            plan = sandboxExecutionPlan(plan, disableSandbox)
+        except SandboxUnavailable as error:
+            raise ToolRejected(str(error)) from error
         entry = await self._start(plan, signal)
         if entry.terminal is not None and entry.terminal.get("started") is False:
             if entry.terminal.get("launch_rejected") is True and self._sandbox_enabled(entry) is True:
@@ -935,6 +934,10 @@ class ManagedShellManager:
                     continue
                 if not state.get("started"):
                     raise RuntimeError("runner未完成启动认领，恢复不重发start。")
+                if self._sandbox_enabled(entry) is False:
+                    await self._commit(entry, retire_unsandboxed=True)
+                    await self.cancel(record.run_ref.run_id)
+                    continue
                 if not entry.record.snapshot.get("detached"):
                     await self.cancel(record.run_ref.run_id)
                     deadline = time.monotonic() + 15
@@ -950,14 +953,6 @@ class ManagedShellManager:
                         raise RuntimeError("未保留前台执行的取消仍未确认。")
                     continue
                 metadata: dict[str, Any] = {}
-                if record.snapshot.get("retire_unsandboxed") is True and self._sandbox_enabled(entry) is False:
-                    if record.cancel_requested:
-                        # 旧版已提交的取消可能还未送达；已认证并接回原 runner 后继续取消，保留记录。
-                        if state["status"] == "running":
-                            await self.cancel(record.run_ref.run_id)
-                        continue
-                    # 只有退役意向的旧后台任务可以正常接回。
-                    metadata["retire_unsandboxed"] = False
                 if "tool_result" not in entry.record.snapshot:
                     metadata["tool_result"] = self._recovery_ack(record.run_ref.run_id)
                 await self._commit(entry, status=state["status"], **metadata)

@@ -229,10 +229,10 @@ def _child_permission(parent_mode: PermissionMode, requested: str | None, defini
         raise AgentFailure(f"代理权限模式无效: {selected}。")
     if parent_mode == "plan" or selected == "plan":
         return "plan"
-    if parent_mode == "bypassPermissions" or selected in {None, "normal"}:
+    if selected in {None, "normal", "bypassPermissions"}:
         return parent_mode
-    if selected == "bypassPermissions":
-        return "bypassPermissions"
+    if parent_mode == "default":
+        return "default"
     return "auto" if selected == "auto" else "default"
 
 
@@ -337,7 +337,11 @@ def prepareAgentRun(
                         archiveRead=None,
                         setMode=None if mode == "plan" else permit.setMode, askChoice=None,
                         requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
+                        approveExternalRead=permit.approveExternalRead, approveExternalWrite=permit.approveExternalWrite,
+                        onFileWritten=permit.recordFileWrite,
                         getShellPlan=permit.getShellPlan,
+                        getLinuxShellPlan=permit.getLinuxShellPlan,
+                        protectedSettings=permit.protectedSettings,
                         authorizeSandboxShell=permit.authorizeSandboxShell,
                         searchTools=lambda query: child_registry.searchAndActivateDeferred(query, parent_ctx.lang)
                         + "\n" + child_registry.searchAndActivateMcp(query))

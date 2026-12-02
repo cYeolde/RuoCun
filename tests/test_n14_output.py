@@ -119,13 +119,16 @@ def test_cmd_batch_pipe_preserves_env_and_literal_arguments(tmp_path, monkeypatc
     async def scenario():
         script = tmp_path / "中文 参数.py"
         script.write_text(
-            "import os,sys,json\nfrom pathlib import Path\nPath(__file__).with_suffix('.json').write_text(json.dumps([sys.argv[1],os.environ['SYNTHETIC_VALUE']],ensure_ascii=False),encoding='utf-8')\nprint('cmd-ok')\n",
+            "import os,sys,json\nfrom pathlib import Path\nassert 'SYNTHETIC_API_KEY' not in os.environ\n"
+            "Path(__file__).with_suffix('.json').write_text(json.dumps([sys.argv[1],os.environ['LANG']],"
+            "ensure_ascii=False),encoding='utf-8')\nprint('cmd-ok')\n",
             encoding="utf-8",
         )
         batch = tmp_path / "中文 batch.cmd"
         batch.write_bytes(b'@echo off\r\n"%~1" -I "%~2" "%~3"\r\n')
         value = "合成环境 % ! ^ $"
-        monkeypatch.setenv("SYNTHETIC_VALUE", value)
+        monkeypatch.setenv("LANG", value)
+        monkeypatch.setenv("SYNTHETIC_API_KEY", "synthetic-fixture")
 
         async def ask(text):
             return "y"

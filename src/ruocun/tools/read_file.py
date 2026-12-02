@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import os
 from dataclasses import replace
@@ -10,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config.profiles import supportsVision
-from .paths import approvedPath, detectImageFormat, isImagePath
+from .paths import approvedPath, detectImageFormat, isImagePath, runFileIO
 from .schema import objectSchema
 from .types import Tool, ToolContext, ToolRejected
 
@@ -31,7 +30,7 @@ async def _read(args: dict[str, Any], ctx: ToolContext) -> str:
         raise InterruptedError("工具调用已取消")
     # 后台线程使用独立的读取记录。回到业务循环再更新共享基线，避免界面同时遍历时遇到写入。
     worker_ctx = replace(ctx, readFiles=set(), readMeta={}, currentImageData=None, onFileAccessed=None)
-    text, accessed = await asyncio.to_thread(_read_text, absolute, args, worker_ctx)
+    text, accessed = await runFileIO(_read_text, absolute, args, worker_ctx)
     for path in worker_ctx.readFiles:
         ctx.readFiles.add(path)
     for path, meta in worker_ctx.readMeta.items():

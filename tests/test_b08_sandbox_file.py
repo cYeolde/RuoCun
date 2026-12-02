@@ -31,22 +31,40 @@ def test_source_sandbox_platform_file_routes_and_missing_binaries():
 
     linux = sandboxSpawn("ls -l", "/tmp/work", environ=enabled, platform="linux", exists=exists)
     assert checked == ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
-    assert linux == {"file": "/usr/local/bin/bwrap", "args": [
-        "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--bind", "/tmp/work", "/tmp/work",
-        "--proc", "/proc", "--dev", "/dev", "--die-with-parent", "/bin/sh", "-c", "ls -l",
-    ]}
+    assert linux["file"] == "/usr/local/bin/bwrap"
+    mounts = [tuple(linux["args"][i + 1:i + 3]) for i, arg in enumerate(linux["args"])
+              if arg in {"--ro-bind", "--ro-bind-try", "--bind"}]
+    assert ("/", "/") not in mounts and ("/home", "/home") not in mounts
+    assert ("/usr/bin", "/usr/bin") in mounts and ("/tmp/work", "/tmp/work") in mounts
+    assert "--unshare-pid" in linux["args"] and "--unshare-net" in linux["args"]
     mac = sandboxSpawn("ls -l", '/tmp/a"b', environ=enabled, platform="darwin", exists=exists)
     assert mac["file"] == "/usr/bin/sandbox-exec" and mac["args"][-3:] == ["/bin/sh", "-c", "ls -l"]
     assert mac["args"][0] == "-p"
-    assert mac["args"][1] == (
-        '(version 1) (allow default) (deny file-write*) '
-        '(allow file-write* (subpath "/tmp/a\\\"b") (subpath "/tmp") (subpath "/private/tmp") '
-        '(subpath "/private/var/folders") (literal "/dev/null") (literal "/dev/stdout") '
-        '(literal "/dev/stderr") (literal "/dev/dtracehelper"))'
-    )
+    profile = mac["args"][1]
+    assert "(deny file-read*)" in profile and '(subpath "/usr/lib")' in profile
+    assert '(subpath "/tmp/a\\\"b")' in profile
+    assert '(subpath "/private/var/folders")' not in profile and '(subpath "/private/tmp")' not in profile
     for platform, executable in (("linux", "bwrap"), ("darwin", "sandbox-exec")):
         result = sandboxSpawn("ls", "/tmp/work", environ=enabled, platform=platform, exists=lambda _: False)
         assert executable in result["error"]
+
+
+def test_posix_shell_rejects_system_roots_as_project_directories():
+    from ruocun.platform.sandbox import sandboxSpawn
+
+    for platform in ("darwin", "linux"):
+        for root in ("/", "//", "/tmp", "/mnt/c", "/workspace/../"):
+            result = sandboxSpawn("pwd", root, environ={}, platform=platform, exists=lambda _: True)
+            assert "error" in result
+
+
+def test_mac_file_policy_allows_only_the_assigned_temporary_directory():
+    from ruocun.platform.sandbox import sandboxSpawn
+
+    assigned = "/private/tmp/ruocun-user/project-cache"
+    result = sandboxSpawn("pwd", "/projects/example", platform="darwin", temporary=assigned, exists=lambda _: True)
+    assert f'(subpath "{assigned}")' in result["args"][1]
+    assert '(subpath "/private/tmp")' not in result["args"][1]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native fail-closed route")
@@ -92,12 +110,8 @@ def test_windows_bash_uses_only_the_selected_sandbox_mode(tmp_path):
         assert not output.exists() and not backup.exists()
 
         ctx.sandboxEnabled = False
-        with pytest.raises(ToolRejected, match="未启用系统沙箱"):
-            await execShellTool.handler({"command": command, "additionalWriteDirectories": [str(tmp_path)]}, ctx)
-        assert not output.exists()
-        result = await execShellTool.handler({"command": command}, ctx)
-        assert "[exit 0" in result
-        assert output.read_text().strip() == "ok"
-        assert backup.read_text() == "existing test data"
+        with pytest.raises(ToolRejected, match="MXC.*命令未执行"):
+            await execShellTool.handler({"command": command}, ctx)
+        assert not output.exists() and not backup.exists()
 
     asyncio.run(scenario())

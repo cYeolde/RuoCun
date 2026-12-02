@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from contextvars import ContextVar
 from typing import Awaitable, Callable, Literal
 
 from ..approval.types import ApprovalPrompt, ApprovalRequest, GateDecision, TripNotice
@@ -13,6 +14,7 @@ from ..tools.types import Tool
 from .bash.types import BashParser
 from .engine import decide, decideAsync
 from .identity import rememberRule
+from .rules import CallIdentity, parseRule, ruleMatches
 from .settings import PermissionMode, PermissionsConfig
 
 Classifier = Callable[[str, str, list[ChatMessage]], Awaitable[bool]]
@@ -34,14 +36,15 @@ class PermissionGate:
         self.getMessages = getMessages if getMessages is not None else lambda: []
         self.parseBash = parseBash
         self.canClassify = canClassify
-        self.lastSources: dict[str, ApprovalSource] = {}
+        self._lastSources: ContextVar[dict[str, ApprovalSource] | None] = ContextVar("approval_sources", default=None)
         self.consecutiveDenials = self.totalDenials = 0
         self.lastResetTime = time.time() * 1000
         self.pendingTripNotice: TripNotice | None = None
         self.notifiedThisTrip = False
 
     def lastApprovalSource(self, id: str) -> ApprovalSource | None:
-        return self.lastSources.get(id)
+        sources = self._lastSources.get()
+        return sources.get(id) if sources is not None else None
 
     def recordClassifierAllow(self) -> None:
         self.consecutiveDenials = 0
@@ -77,6 +80,16 @@ class PermissionGate:
 
     def decide(self, toolName: str, argsJson: str, tool: Tool) -> GateDecision:
         decision = decide({"toolName": toolName, "argsJson": argsJson, "capability": tool.capability, "mode": self.getMode(), "rules": self.getRules()})
+        if toolName.startswith("mcp__") and decision != "deny" and self.getMode() != "bypassPermissions":
+            rules = self.getRules()
+            exact = rememberRule(toolName, argsJson, tool.approvalScope)
+            identity: CallIdentity = {"ccTool": toolName, "value": parseRule(exact).get("specifier", "") if exact else ""}
+            if self.getMode() == "plan" or any(ruleMatches(parseRule(r), identity) for r in rules["deny"]):
+                decision = "deny"
+            elif exact and exact in rules["allow"] and not any(ruleMatches(parseRule(r), identity) for r in rules["ask"]):
+                decision = "allow"
+            else:
+                decision = "ask"
         return self._toolCheck(decision, argsJson, tool)
 
     async def decideAsync(self, toolName: str, argsJson: str, tool: Tool) -> GateDecision:
@@ -85,8 +98,10 @@ class PermissionGate:
         decision = await decideAsync({"toolName": toolName, "argsJson": argsJson, "capability": tool.capability, "mode": self.getMode(), "rules": self.getRules()}, parseBash=self.parseBash)
         return self._toolCheck(decision, argsJson, tool)
 
-    async def requestBatch(self, requests: list[ApprovalRequest], *, forceHuman: set[str] | None = None) -> dict[str, bool]:
-        self.lastSources = {}
+    async def requestBatch(self, requests: list[ApprovalRequest], *, forceHuman: set[str] | None = None,
+                           current: Callable[[str], bool] | None = None) -> dict[str, bool]:
+        sources: dict[str, ApprovalSource] = {}
+        self._lastSources.set(sources)
         out: dict[str, bool] = {}
         toAsk = requests
         if self.getMode() == "auto" and self.classify is not None:
@@ -103,7 +118,7 @@ class PermissionGate:
                     allow = False
                 if allow:
                     out[request["id"]] = True
-                    self.lastSources[request["id"]] = "classifier"
+                    sources[request["id"]] = "classifier"
                     self.recordClassifierAllow()
                 else:
                     self.recordClassifierDenial()
@@ -114,12 +129,15 @@ class PermissionGate:
         decisions = await self.prompt(toAsk)
         for request in toAsk:
             decision = decisions.get(request["id"], "deny")
+            if current is not None and not current(request["id"]):
+                out[request["id"]] = False
+                continue
             if decision in ("always", "session") and "argsJson" in request and not request.get("noPersist"):
-                rule = rememberRule(request["toolName"], request["argsJson"])
+                rule = rememberRule(request["toolName"], request["argsJson"], request.get("approvalScope"))
                 if rule:
                     self.addSessionAllow(rule)
                     if decision == "always":
                         await self.onRemember(rule)
-            self.lastSources[request["id"]] = "human"
+            sources[request["id"]] = "human"
             out[request["id"]] = decision != "deny"
         return out

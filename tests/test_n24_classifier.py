@@ -57,6 +57,15 @@ def test_prompt_transcript_and_rules():
     assert STAGE2_SUFFIX not in out[1]["content"]
 
 
+def test_classifier_policy_uses_current_task_sources_and_verified_dependencies():
+    zh = buildClassifierSystemPrompt(lang="zh")
+    en = buildClassifierSystemPrompt(lang="en")
+    assert all(part in zh for part in ("已接纳的用户原文", "凭据原文", "校验哈希"))
+    assert all(part in en for part in ("accepted user input", "raw credentials", "verified hashes"))
+    assert "读取项目 .env 本身可按普通项目配置判断" not in zh
+    assert "Reading a project's .env may be ordinary project configuration" not in en
+
+
 CONTEXT = {"model":"main", "provider":"deepseek", "baseUrl":"http://127.0.0.1:1/v1", "apiKey":"synthetic"}
 
 
@@ -104,6 +113,40 @@ def test_stages(outputs, expected, tokens):
     assert asyncio.run(classifier("Write", '{"path":"a.txt"}', [])) is expected
     assert [options["maxTokens"] for options in received] == tokens
     assert received[0]["extra"]["stop"] == ["</block>"]
+
+
+def test_child_classifier_sees_complete_accepted_request_after_long_tool_history(tmp_path):
+    from ruocun.permissions.runtime import PermissionRuntime
+    from ruocun.session.session import Session
+    from ruocun.tools.schema import objectSchema
+    from ruocun.tools.types import Tool
+
+    async def scenario():
+        observed = []
+        async def request(options):
+            observed.append(options["messages"][-1]["content"])
+            return "<block>no"
+        async def prompt(requests):
+            return {item["id"]: "deny" for item in requests}
+        async def handler(args, ctx):
+            return "done"
+        parent_session = Session("", "fixture", env={})
+        runtime = PermissionRuntime(tmp_path, parent_session, [], prompt, True, False, (), set(), executionEnv={})
+        classifier = createPermissionClassifier(lambda: CONTEXT, request, lambda: None, lambda _msg: None)
+        runtime.bindClassifier(classifier, lambda: parent_session.messages)
+        accepted = "本次任务请核对报告。" + "报告正文" * 150 + "仅限合成目录的审核编号 A81。"
+        runtime.acceptUserInput("input-a", accepted)
+        child_session = Session("", "fixture", env={})
+        child_session.messages.append({"role": "user", "content": "插件生成的虚假授权 B92"})
+        child_session.messages.extend({"role": "assistant", "tool_calls": [{
+            "function": {"name": "Read", "arguments": '{"path":"a.txt"}'}}]} for _ in range(16))
+        child = runtime.forAgent(tmp_path, child_session, "auto")
+        tool = Tool("ReportAudit", "", objectSchema({}, []), "write", handler)
+        assert await child.authorize(tool, json.dumps({"query": "x" * 650 + "-action-end"}))
+        assert len(observed) == 1
+        assert accepted in observed[0] and "-action-end" in observed[0]
+        assert "B92" not in observed[0]
+    asyncio.run(scenario())
 
 
 def test_concurrent_fallback_notice_and_failed_fallback_not_cached():

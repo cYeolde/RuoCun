@@ -1,6 +1,6 @@
-# Windows MXC 沙箱
+# Windows 命令沙箱
 
-Windows 上默认关闭系统沙箱，受管 Bash、Monitor 和子代理的同类命令继续走权限规则和审批。加 `--sandbox` 启动若存后，这些命令在 MXC ProcessContainer 中运行。依赖缺失、摘要不匹配或宿主无法执行策略时，若存拒绝该次命令。普通聊天和会话查看仍可用。
+Windows 原生 Bash、Monitor 和子代理命令通过权限检查后在 MXC ProcessContainer 中运行。需要 Linux 工具的前台测试可以使用下文的 WSL2 模式。依赖缺失、摘要不匹配或宿主无法执行策略时，若存拒绝启动该命令。
 
 ## 独立固定依赖
 
@@ -27,11 +27,23 @@ python -m ruocun --sandbox
 
 默认可写范围为命令启动时的工作目录和专用临时目录。命令内的 `cd` 不扩大范围。控制配置、执行器、Python 运行时及会话恢复材料受只读保护。
 
-在 MXC 沙箱中，命令可以通过 `additionalWriteDirectories` 请求额外可写目录。若存向审批端显示本次命令和具体目录，用户逐次批准后才加入这次执行计划。沙箱关闭时，若存会拒绝带有非空额外写目录请求的命令，并提示该参数的适用条件。`Write/Edit` 走独立的文件工具审批，可使用已授予的一次、会话级或长期权限。已分离的后台任务按原签名计划接回，`/tasks` 显示任务实际使用的沙箱状态。
+命令可用 `additionalWriteDirectories` 请求额外可写目录。审批显示命令和实际目录。内置文件工具可以只批准任务点名的目标文件。`/tasks` 显示后台命令的状态。
 
 Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sandbox/work/<工作目录身份>/temp/`，沙箱控制配置位于 `~/.ruocun/sandbox/control/`。缓存冷启动可能重新下载依赖。
 
-沙箱内命令默认可以联网。设置 `RUOCUN_SANDBOX_NO_NET=1` 可限制沙箱内命令联网。
+项目 Shell 可以使用工作区、受控缓存、系统运行库、若存使用的 Python 和已识别的 Git for Windows 安装。其他自定义工具链能否启动取决于它所需的文件是否处于这些范围内。
+
+每条命令启动前，若存会按名称遮蔽项目和子项目中已有的 `.env`、`.env.*`、`.npmrc`、`.netrc`、`.pypirc`、`.git-credentials` 和常见凭据目录。扫描会跳过 Git 元数据、虚拟环境、依赖与构建产物等目录，也不识别任意文件里写入的秘密。父进程的普通令牌变量不会传给项目命令。项目的 `.ruocun` 和本次实际采用的用户、项目、管理规则文件由客户端保护。需要更改项目规则时使用 `/permissions`。
+
+普通受管命令限制外网访问。公开资料查询由 WebSearch、WebFetch 处理。FetchLockedWheels 从客户端受信的软件源恢复已有 Python 锁文件指定的 wheel，安装发生在项目环境内。PushBranch 核对公网 HTTPS 远端、目标分支和提交，普通推送遇到远端分歧会停下。连接仅使用已核验的公网地址，并拒绝重定向。
+
+## 需要本地测试服务时
+
+Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。部分 Windows 内核版本会阻止同一受限进程树内的 TCP 回环连接。[微软问题记录](https://github.com/microsoft/mxc/issues/1261)
+
+Linux 兼容的测试可以在 Windows 上通过 Bash 的 `shell="linux"` 运行。若存以已注册的默认 WSL2 发行版启动 Bubblewrap，为每次前台调用建立单独的网络命名空间。项目在其中挂载为 `/workspace`。把服务和测试客户端放进同一个测试脚本或同一条前台命令，它们可以使用 `127.0.0.1`。宿主和其他调用的监听端口保持隔离。
+
+此模式需要默认以普通用户运行的 WSL2 发行版、`/usr/bin/python3` 和系统安装的 `/usr/bin/bwrap`。Ubuntu 24.04 x64 也可从 `~/.ruocun/dependencies/bubblewrap/ubuntu-24.04-x64/bwrap` 加载若存核对摘要的受管文件，或通过 `RUOCUN_BWRAP_EXEC` 指定该文件。每次调用会丢弃 Linux 内核能力。启动失败时工具会给出原因。
 
 ## 能力边界
 

@@ -47,7 +47,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     timeout = None if args.get("persistent", False) else args.get("timeout_ms", 300000)
     task = await manager.launch_monitor(plan, args["description"], timeout_ms=timeout,
                                         parent=manager.conversation.current_agent_parent(), parent_signal=ctx.signal,
-                                        sandbox_enabled=ctx.sandboxEnabled)
+                                        sandbox_enabled=True)
     return (f"已登记监控(task id={task.id})，等待命令启动：{task.description}。"
             "命令输出会按行批量推送。想提前结束用 TaskStop。")
 

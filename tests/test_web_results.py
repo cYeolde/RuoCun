@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import socket
 
 import httpx
 import pytest
@@ -9,6 +10,24 @@ import pytest
 from ruocun.tools.fetch_url import fetchUrlTool
 from ruocun.tools.types import ToolContext
 from ruocun.tools.web_search import webSearchTool
+
+
+def test_public_fetch_connects_to_a_checked_address_and_preserves_https_identity(tmp_path, monkeypatch):
+    calls = []
+
+    async def serve(request):
+        calls.append((request.url.host, request.headers["host"], request.extensions.get("sni_hostname")))
+        return httpx.Response(200, text="synthetic public documentation")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(serve), **kwargs))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+    ])
+    args = {"url": "https://docs.example.org/guide", "prompt": "read"}
+    result = asyncio.run(fetchUrlTool.handler(args, ToolContext(str(tmp_path))))
+    assert "synthetic public documentation" in result
+    assert calls == [("93.184.216.34", "docs.example.org", "docs.example.org")]
 
 
 def test_search_reports_provider_verification_instead_of_an_empty_result(tmp_path):

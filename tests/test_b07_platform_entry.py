@@ -56,10 +56,10 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
     for variable, value in _environment(tmp_path).items():
         patch.setenv(variable, value)
     patch.setenv("RUOCUN_THEME", "dark")
-    sandbox_enabled = bool(sandbox_option)
+    sandbox_enabled = True
     sandbox_status = "开启" if sandbox_enabled else "关闭"
-    legacy_value = "0" if sandbox_enabled else "1"
-    if sandbox_enabled:
+    legacy_value = "0" if sandbox_option else "1"
+    if sandbox_option:
         patch.setenv("RUOCUN_SANDBOX", legacy_value)
     else:
         patch.delenv("RUOCUN_SANDBOX", raising=False)
@@ -145,9 +145,14 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
                     await until(lambda: len(entered) == index + 1)
                     assert entered[index] == (sandbox_enabled, legacy_value, True)
                     if index == 1:
-                        await owners[0]._pause()
+                        if sandbox_option:
+                            await owners[0]._pause()
+                        else:
+                            await owners[0]._on_pause()
                     await until(lambda: locks[index].releases == 1 and owners[0]._state != "running")
                     assert len(locks) == index + 1
+                    if index in (0, 1):
+                        assert not list(home.rglob("task-permissions.json"))
                 await until(lambda: "会话已暂停" in "".join(output.parts))
             finally:
                 pipe.send_text("/exit\r")

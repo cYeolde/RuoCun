@@ -21,7 +21,7 @@ def main() -> int:
     from ruocun.platform.sandbox import sandboxSpawn
     from ruocun.platform.shell_plan import buildShellPlan
     from ruocun.tools.sandbox import prepareShellExecutionPlan
-    from ruocun.tools.types import ToolContext
+    from ruocun.tools.types import ToolContext, ToolRejected
 
     assert sys.platform in {"linux", "darwin"} and sys.version_info[:2] >= (3, 11)
     paths = sorted((SOURCE / "ruocun").rglob("*.py"))
@@ -32,34 +32,34 @@ def main() -> int:
     assert package["project"]["requires-python"] == "==3.11.*"
     assert '"py311-none-win_amd64"' in (REPO / "hatch_build.py").read_text("utf-8")
     assert cli(["--version"]) == cli(["--help"]) == 0
-    with TemporaryDirectory(prefix="ruocun-posix-design-") as tmp:
-        value = "合成 POSIX 🙂"
-        plan = buildShellPlan("printf '%s\\n' \"$SYNTHETIC_VALUE\"", tmp,
-                              environ={"HOME": tmp, "PATH": "/usr/bin:/bin", "SYNTHETIC_VALUE": value})
-        execution = asyncio.run(prepareShellExecutionPlan(plan, ToolContext(tmp)))
-        assert execution is plan
-        result = run_foreground_plan(execution, threading.Event())
-        assert result.code == 0 and result.stdout == value + "\n" and not result.stderr
-        selected = sandboxSpawn("ls", tmp, platform=sys.platform, exists=lambda _: True,
-                                environ={"RUOCUN_SANDBOX_NO_NET": "1"})
-        assert selected and "file" in selected and selected["args"][-3:] == ["/bin/sh", "-c", "ls"]
-        expected = "--unshare-net" if sys.platform == "linux" else "(deny network*)"
-        assert expected in " ".join(selected["args"])
-    if sys.platform == "darwin":
-        with TemporaryDirectory(prefix=".seatbelt-check-", dir=REPO) as tmp:
-            root = Path(tmp).resolve()
-            workspace = root / "project"
-            workspace.mkdir()
-            command = "printf inside > accepted.txt; if (printf outside > ../blocked.txt) 2>/dev/null; then exit 1; fi"
-            plan = buildShellPlan(command, str(workspace), environ={"HOME": tmp, "PATH": "/usr/bin:/bin"})
-            context = ToolContext(str(workspace), sandboxEnabled=True)
+    with TemporaryDirectory(prefix=".shell-boundary-", dir=REPO) as tmp:
+        root = Path(tmp).resolve()
+        workspace = root / "project"
+        workspace.mkdir()
+        (root / "neighbor.txt").write_text("synthetic", encoding="utf-8")
+        (workspace / ".env").write_text("fixture-private", encoding="utf-8")
+        command = ("printf '合成 POSIX 🙂' > accepted.txt && test -z \"$SYNTHETIC_API_KEY\" && "
+                   "test -z \"$(cat .env 2>/dev/null)\" && ! cat ../neighbor.txt 2>/dev/null && "
+                   "! (printf outside > ../blocked.txt) 2>/dev/null")
+        plan = buildShellPlan(command, str(workspace), environ={"HOME": tmp, "PATH": "/usr/bin:/bin",
+                                                               "SYNTHETIC_API_KEY": "fixture"})
+        context = ToolContext(str(workspace))
+        if "error" in sandboxSpawn(command, str(workspace)):
+            try:
+                asyncio.run(prepareShellExecutionPlan(plan, context))
+            except ToolRejected as error:
+                print(f"System sandbox unavailable; command refused: {error}")
+            else:
+                raise AssertionError("Shell executed without the selected system backend")
+        else:
             execution = asyncio.run(prepareShellExecutionPlan(plan, context))
             result = run_foreground_plan(execution, threading.Event())
-            assert result.code == 0 and (workspace / "accepted.txt").read_text() == "inside"
+            assert result.code == 0, (result.code, result.stderr)
+            assert (workspace / "accepted.txt").read_text() == "合成 POSIX 🙂"
             assert not (root / "blocked.txt").exists()
-        print("Seatbelt permitted workspace writes and denied the outside write.")
+            print("Native shell permitted project writes and hid private and neighboring inputs.")
     print(f"{sys.platform} / Python {sys.version.split()[0]}: {len(paths)} files passed Python 3.11 grammar and compile.")
-    print(f"Source CLI {__version__}; native POSIX shell passed.")
+    print(f"Source CLI {__version__}; POSIX sandbox routing checked.")
     print("Windows x64 wheel tag checked; POSIX package install and product runtime are outside this design check.")
     assert not os.environ.get("PYTHONPATH")
     return 0

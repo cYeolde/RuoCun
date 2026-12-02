@@ -1,10 +1,19 @@
-"""规范化抓取 URL 并静态检查主机名或字面 IP，拦截不允许的目标。检查范围止于解析后的 URL，DNS 解析由网络层处理。"""
+"""规范化公开地址，检查目标主机及其本次解析的 IP，供受控客户端固定连接目标。"""
 
 from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from urllib.parse import unquote, urlsplit
+
+
+def publicPeers(host: str, port: int) -> list[str]:
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    peers = [ipaddress.ip_address(str(info[4][0])) for info in addresses]
+    if not peers or any(not peer.is_global or peer.is_multicast for peer in peers):
+        raise ValueError("这个受控客户端只连接公网地址。")
+    return list(dict.fromkeys(str(peer) for peer in peers))
 
 
 def _ipv4(host: str) -> str:

@@ -16,6 +16,7 @@ class ApprovalRequest(TypedDict):
     sensitive: NotRequired[bool]
     dangerous: NotRequired[bool]
     noPersist: NotRequired[bool]
+    approvalScope: NotRequired[str | None]
 
 
 class TripNotice(TypedDict):

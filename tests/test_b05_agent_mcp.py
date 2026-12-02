@@ -39,9 +39,20 @@ async def scenario():
   accepted=await store.queue_user(parent,'parent request')
   consumed=await store.consume_user(parent,accepted.input_id)
   assert consumed
-  rules=emptyPermissions();rules['allow']=['Agent','mcp__dedicated__echo','mcp__dedicated__crash']
-  async def ask(_prompt):raise AssertionError('no synthetic approval needed')
-  permits=await createPermissionRuntime(root,root/'config',Compatibility(1,()),parent,rules,ask,interactive=False,env={})
+  rules=emptyPermissions();rules['allow']=['Agent']
+  async def ask(_prompt):raise AssertionError('use the exact fixture approval')
+  approvals=[]
+  async def approve(requests):
+   answers={}
+   for item in requests:
+    name,params=item['toolName'],json.loads(item.get('argsJson','{}'))
+    expected=(name=='mcp__dedicated__echo' and params in ({'msg':'dedicated success'},{'msg':'new owner'})) or (
+        name=='mcp__dedicated__crash' and params=={})
+    answers[item['id']]='once' if expected else 'deny'
+    approvals.append((name,params,answers[item['id']]))
+   return answers
+  permits=await createPermissionRuntime(root,root/'config',Compatibility(1,()),parent,rules,ask,interactive=True,approvalPrompt=approve,env={})
+  permits.acceptUserInput(accepted.input_id,'parent request')
   registry=ToolRegistry();registry.register(agentTool)
   ctx=ToolContext(str(root))
   config={'mcpServers':{'dedicated':{'command':sys.executable,'args':['-I','-X','utf8',str(fixture),str(root/'server')]},
@@ -82,6 +93,7 @@ async def scenario():
   rebound=_background_prepared(prepared)
   await openPreparedAgentMcp(rebound)
   await closePreparedAgentMcp(prepared)
+  assert await rebound.permission.authorize(rebound.registry.get('mcp__dedicated__echo'),'{"msg":"new owner"}')
   output=await rebound.registry.dispatch('mcp__dedicated__echo','{"msg":"new owner"}',rebound.ctx)
   assert 'new owner' in output
   # A prepared transport is also closed when launch is refused before any journal grant.
@@ -97,6 +109,7 @@ async def scenario():
   accepted=await store.queue_user(parent,'unknown child request')
   consumed=await store.consume_user(parent,accepted.input_id)
   assert consumed
+  permits.acceptUserInput(accepted.input_id,'unknown child request')
   ctx.runAgent=createAgentRunner(parent,ctx,registry,permits,store,options,env=dict(os.environ),
    definitions={'dedicated':definition},request=lambda *_a:reply('',call('lost-child','mcp__dedicated__crash',{})))
   result=await run_turn(parent,options,registry,ctx,journal=store,
@@ -108,6 +121,8 @@ async def scenario():
   assert any(t.name=='mcp__dedicated__crash' and t.state=='started' for t in view.tool_records)
   assert any(run.status=='unknown' for run in view.runs)
   assert (root/'server'/'effects').read_text()=='1'
+  assert approvals==[('mcp__dedicated__echo',{'msg':'dedicated success'},'once'),
+                     ('mcp__dedicated__echo',{'msg':'new owner'},'once'),('mcp__dedicated__crash',{},'once')]
  finally:await store.close()
 asyncio.run(scenario())
 '''

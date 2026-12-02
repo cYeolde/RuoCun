@@ -92,15 +92,18 @@ class ToolContext:
     rollbackTaskWait: Callable[[], None] | None = None
     onShellOutput: Callable[[Literal["stdout", "stderr"], str], None] | None = None
     getShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
+    getLinuxShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
+    protectedSettings: tuple[str, ...] = ()
     authorizeSandboxShell: Callable[[ShellExecutionPlan, list[str]], Awaitable[ShellExecutionPlan]] | None = None
     searchTools: Callable[[str], str] | None = None
     onFileAccessed: Callable[[str], None] | None = None
+    onFileWritten: Callable[[str], None] | None = None
     onSkillsInstalled: Callable[[Literal["user", "project"]], None] | None = None
     fetchImpl: FetchImpl | None = None
     extractFromPage: Callable[[str, str], Awaitable[str | PageExtraction]] | None = None
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
-    sandboxEnabled: bool = False
+    sandboxEnabled: bool = True
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
     webAccess: WebAccess = field(default_factory=WebAccess)
 
@@ -117,3 +120,4 @@ class Tool:
     checkPermissions: Callable[[str], Literal["deny", "ask"] | None] | None = None
     shouldDefer: bool = False
     persistentEffect: bool = False  # 需要独占执行并持久记录意图，原有能力标签仍用于权限判断。
+    approvalScope: str | None = None  # 由本地只读适配器绑定的服务身份和操作。

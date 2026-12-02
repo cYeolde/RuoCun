@@ -8,11 +8,25 @@ import tempfile
 import threading
 import unicodedata
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, ParamSpec, TypeVar
 
 from .types import ToolContext, ToolRejected
+
+fileIOSlots: ContextVar[asyncio.Semaphore | None] = ContextVar("file_io_slots", default=None)
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+
+
+async def runFileIO(operation: Callable[_Params, _Result], *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+    slots = fileIOSlots.get()
+    if slots is None:
+        return await asyncio.to_thread(operation, *args, **kwargs)
+    async with slots:
+        return await asyncio.to_thread(operation, *args, **kwargs)
 
 
 class ClassifiedPath(NamedTuple):
@@ -62,7 +76,7 @@ def detectImageFormat(data: bytes) -> str | None:
 
 
 async def approvedPath(ctx: ToolContext, p: str, *, write: bool = False) -> str:
-    absolute, external = await asyncio.to_thread(classifyPath, ctx.cwd or ctx.workspaceRoot, p)
+    absolute, external = await runFileIO(classifyPath, ctx.cwd or ctx.workspaceRoot, p)
     if ctx.signal.is_set():
         raise InterruptedError("工具调用已取消")
     if external:

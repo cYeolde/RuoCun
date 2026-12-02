@@ -10,6 +10,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows 可恢�
 _KEEP = _CODE[:_CODE.index("async def scenario():")] + r"""
 import hashlib
 from dataclasses import replace
+from unittest.mock import patch
 
 async def scenario():
     def controller(store):
@@ -23,8 +24,9 @@ async def scenario():
         script.write_text("from pathlib import Path\nimport time\nwith Path('starts').open('a') as starts: starts.write('once')\np=Path('ticks');i=0\nwhile True:\n p.write_text(str(i));print(i,flush=True);i+=1;time.sleep(.02)\n",encoding='utf-8')
         command=f'"{sys.executable}" -I "{script}" synthetic-key'
         await store.intent('legacy','Bash',json.dumps({'command':command}),True)
-        ack=await manager.execute(buildShellPlan(command,str(root)),threading.Event(),
-                                  background=True,sandbox_enabled=False)
+        # 历史版本产生的已签名计划；新的启动入口始终受管。
+        with patch('ruocun.tools.managed_shell.sandboxExecutionPlan', lambda plan, _: plan):
+            ack=await manager.execute(buildShellPlan(command,str(root)),threading.Event(),background=True)
         session.messages.extend([
             {'role':'assistant','content':'','tool_calls':[{'id':'legacy','type':'function',
               'function':{'name':'Bash','arguments':json.dumps({'command':command})}}]},
@@ -86,22 +88,8 @@ async def scenario():
                 manifest.write_bytes(original_manifest)
         restored=await manager.restore(report_errors=True)
         assert len(restored)==1 and restored[0].run_ref==record.run_ref
-        if retirement_cancel:
-            assert (await wait(manager,run_id))['status']=='canceled'
-            assert (await store.recover())[0].cancel_requested
-        else:
-            assert restored[0].status=='running' and not restored[0].cancel_requested
-            assert restored[0].snapshot.get('retire_unsandboxed') is not True
-            visible,=manager.background_tasks()
-            assert visible.run_id==run_id and visible.status=='running' and visible.sandbox_enabled is False
-            assert '[REDACTED]' in visible.description and 'synthetic-key' not in visible.description
-            view=await manager.poll(run_id)
-            assert view['status']=='running' and view['stdout'] and view['sandboxEnabled'] is False
-            before=(root/'ticks').read_bytes()
-            await asyncio.sleep(.15)
-            assert (root/'ticks').read_bytes()!=before
-            await manager.cancel(run_id)
-            assert (await wait(manager,run_id))['status']=='canceled'
+        assert (await wait(manager,run_id))['status']=='canceled'
+        assert (await store.recover())[0].cancel_requested
         assert await store.intent('legacy','Bash',json.dumps({'command':command}),True)==ack
         assert directory.exists() and (directory/'manifest.json').exists()
         assert (directory/'stdout.txt').read_text().strip()
@@ -133,7 +121,7 @@ asyncio.run(scenario())
 
 @pytest.mark.parametrize("fixture", ["plain", "keep-references", "unconfirmed-identity",
                                      "retirement-intent", "retirement-cancel"])
-def test_reconnects_legacy_background_and_keeps_history_without_replaying(tmp_path, fixture):
+def test_stops_legacy_background_and_keeps_history_without_replaying(tmp_path, fixture):
     if fixture != "plain":
         (tmp_path / fixture).touch()
     _run_case(_KEEP, tmp_path)

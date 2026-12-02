@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from typing import Any
 
@@ -12,6 +11,7 @@ from .paths import (
     checkReadBaseline,
     fileLock,
     refreshReadBaseline,
+    runFileIO,
 )
 from .schema import objectSchema
 from .types import Tool, ToolContext, ToolRejected
@@ -19,7 +19,9 @@ from .types import Tool, ToolContext, ToolRejected
 
 async def _write(args: dict[str, Any], ctx: ToolContext) -> str:
     absolute = await approvedPath(ctx, args["path"], write=True)
-    result = await asyncio.to_thread(_write_text, absolute, args, ctx)
+    result = await runFileIO(_write_text, absolute, args, ctx)
+    if ctx.onFileWritten is not None:
+        ctx.onFileWritten(absolute)
     if ctx.onFileAccessed is not None:
         ctx.onFileAccessed(absolute)
     return result

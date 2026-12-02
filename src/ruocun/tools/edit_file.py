@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from .paths import (
     checkReadBaseline,
     fileLock,
     refreshReadBaseline,
+    runFileIO,
 )
 from .schema import objectSchema
 from .types import Tool, ToolContext, ToolRejected
@@ -63,7 +63,9 @@ def buildEditHunk(raw: str, old: str, new: str, ctx: int = 3) -> list[str]:
 
 async def _edit(args: dict[str, Any], ctx: ToolContext) -> str:
     absolute = await approvedPath(ctx, args["path"], write=True)
-    result = await asyncio.to_thread(_edit_text, absolute, args, ctx)
+    result = await runFileIO(_edit_text, absolute, args, ctx)
+    if ctx.onFileWritten is not None:
+        ctx.onFileWritten(absolute)
     if ctx.onFileAccessed is not None:
         ctx.onFileAccessed(absolute)
     return result

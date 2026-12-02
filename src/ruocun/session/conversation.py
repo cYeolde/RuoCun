@@ -35,7 +35,7 @@ from .contract import (
     ToolRef,
     ToolResult,
 )
-from .inputs import modelInput, originalInput, packQueuedInput
+from .inputs import isHumanSubmission, modelInput, originalInput, packQueuedInput
 from .messages import flushReadImages
 from .session import Session
 from .storage_worker import StorageWorker
@@ -218,14 +218,14 @@ class Conversation:
         return tuple(item for item in self._accepted_inputs if item.state == "queued")
 
     async def queue_user(self, session: Session, content: str | list[dict[str, Any]], *,
-                         model_content: str | list[dict[str, Any]] | None = None) -> AcceptedInput:
+                         model_content: str | list[dict[str, Any]] | None = None, human: bool = False) -> AcceptedInput:
         """把排队输入的身份和当前检查点一起提交，确认后才返回接纳回执。"""
         async with self._checkpoint_lock:
             safe_content = self._safe(content)
             if safe_content != content or self._safe(model_content) != model_content:
                 raise ValueError("此输入含当前账户凭据，无法完整保存；未接纳排队，请保留原输入并移除凭据后重试。")
             seq = max((entry.seq for entry in self._accepted_inputs), default=0) + 1
-            item = AcceptedInput(str(uuid.uuid4()), seq, packQueuedInput(safe_content, model_content), (), "queued")
+            item = AcceptedInput(str(uuid.uuid4()), seq, packQueuedInput(safe_content, model_content, human=human), (), "queued")
             await self._commit(session, session.messages, (*self._accepted_inputs, item))
             return item
 
@@ -253,7 +253,8 @@ class Conversation:
                 if hook_context:
                     messages.append({"role": "system", "content": self.redact(hook_context)})
             replacement = replace(item, state="discarded" if rejected else "consumed",
-                                  payload=item.payload if rejected else packQueuedInput(originalInput(item.payload)))
+                                  payload=item.payload if rejected else packQueuedInput(originalInput(item.payload),
+                                                                                        human=isHumanSubmission(item.payload)))
             updated = tuple(replacement if entry.input_id == input_id else entry for entry in self._accepted_inputs)
             await self._commit(session, messages, updated)
             session.messages = messages

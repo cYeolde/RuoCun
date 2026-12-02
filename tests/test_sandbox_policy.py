@@ -50,6 +50,7 @@ def test_policy_freezes_project_and_protects_trusted_state(tmp_path):
     assert policy.allowsWrite(str(Path(policy.cacheRoot) / "file"))
     assert not policy.allowsWrite(str(tmp_path / "other/new.py"))
     assert policy.isProtected(str(home / ".ruocun/sessions/one/capability"))
+    assert policy.isProtected(str(home / ".ruocun/permissions/rules.json"))
     assert policy.isProtected(str(home / ".ruocun/runtime/sqlite3.dll"))
     assert not policy.allowsWrite(str(home / ".ruocun/sandbox/control/config.toml"))
     assert parseSandboxPolicy(asdict(policy)) == policy

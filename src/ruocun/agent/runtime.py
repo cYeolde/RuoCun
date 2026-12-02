@@ -26,6 +26,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from ..approval.stdin_prompt import currentTerminalApproval
 from ..approval.types import ApprovalDecision, ApprovalRequest
 from ..client.resilient import (
     ResilientContext,
@@ -98,6 +99,7 @@ from ..permissions.settings import (
     emptyPermissions,
     extractCliPermissions,
 )
+from ..permissions.task_scope import acceptedText
 from ..platform.windows.durable_file import ensure_private_dir
 from ..project_doc import loadProjectInstructions
 from ..prompt.system_prompt import (
@@ -138,6 +140,7 @@ from ..skills.usage import UsageMap, loadUsage, recordUsage, saveUsage
 from ..tools.agent import AgentFailure, AgentRequest
 from ..tools.archive_read import makeArchiveReadTool
 from ..tools.config import makeConfigTool
+from ..tools.locked_wheels import makeFetchLockedWheelsTool
 from ..tools.managed_shell import ManagedShellManager
 from ..tools.memory_read import makeMemoryReadTool
 from ..tools.memory_write import makeMemoryWriteTool
@@ -252,6 +255,7 @@ def _registry(*, web: bool = True) -> ToolRegistry:
     from ..tools.monitor import monitorTool
     from ..tools.notify_user import notifyUserTool
     from ..tools.plan_mode import enterPlanModeTool, exitPlanModeTool
+    from ..tools.push_branch import pushBranchTool
     from ..tools.read_file import readFileTool
     from ..tools.repo_map import repoMapTool
     from ..tools.schedule_tool import createScheduleTools
@@ -277,7 +281,7 @@ def _registry(*, web: bool = True) -> ToolRegistry:
                  enterPlanModeTool, exitPlanModeTool, askUserTool, sendMessageTool,
                  execShellPollTool, execShellKillTool, taskWaitTool, taskOutputTool, taskStopTool, notifyUserTool, agentTool,
                  taskCreateTool, taskGetTool, taskListTool, taskSendTool, taskUpdateTool, messageParentTool, monitorTool,
-                 enterWorktreeTool, exitWorktreeTool, repoMapTool):
+                 enterWorktreeTool, exitWorktreeTool, repoMapTool, pushBranchTool):
         registry.register(tool)
     if web:
         from ..tools.fetch_url import fetchUrlTool
@@ -295,7 +299,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", type=Path, default=Path.cwd())
     parser.add_argument("--model")
     parser.add_argument("--yolo", action="store_true")
-    parser.add_argument("--sandbox", action="store_true")
+    parser.add_argument("--sandbox", action="store_true", default=True)
     parser.add_argument("--goal", "--task", "--coordinator", action="store_true")
     parser.add_argument("--continue", "-c", dest="resume", nargs="?", const="latest")
     parser.add_argument("--upgrade-session", help="停止旧进程后显式备份并离线升级会话")
@@ -392,7 +396,7 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
             extension_positions.add(position)
             if resume_flag is None:
                 args.resume = token.removeprefix("--continue=") or "latest"
-    for name in ("yolo", "sandbox", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
+    for name in ("yolo", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
                  "no-memory", "no-skills", "no-hooks", "no-mcp", "no-project-instructions", "no-web"):
         setattr(args, name.replace("-", "_"), "--" + name in raw)
     args.goal = any(flag in raw for flag in ("--goal", "--task", "--coordinator"))
@@ -516,6 +520,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         raise CliError(str(exc)) from exc
     terminal_session = not args.prompt and not managed_deck and (broker_factory is not None or sys.stdin.isatty())
     interactive = bool(terminal_session or managed_deck)
+    terminal_approval = bool(args.prompt) and sys.stdin.isatty()
     setLang(resolveLang(env, readUserLang(userRoot=user_root)))
     broker: InputBroker | None = None
     onboarding_trust: bool | None = None
@@ -584,6 +589,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     model = args.model or account["model"]
     registry = _registry(web=not args.no_web)
     registry.register(makeConfigTool(user_root))
+    registry.register(makeFetchLockedWheelsTool(cwd))
     registry.register(makeSkillInstallTool(user_root))
     archive = files("ruocun").joinpath("resources/runtime/sqlite-dll-win-x64-3540100.zip")
     with as_file(archive) as archive_path:
@@ -845,6 +851,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             output("[等待输入已清除]")
             return False
         if scheduler.status().state == "running":
+            permissions.endTask()
             await pause()
             return True
         if active:
@@ -1247,6 +1254,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         controlled=controlled_learning, controlled_budget=getattr(args, "_controlled_learning_budget", None))
     current_input_id = ""
     current_original: str | None = None
+    human_submissions: set[str] = set()
 
     async def challenge(kind: str) -> str | None:
         if compat.resolve_env("REFLECT", env) == "0":
@@ -1323,12 +1331,21 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return await conversation.queue_user(session, content, model_content=projected_input(content))
 
     async def queue_deck_user(content: Content) -> AcceptedInput:
-        return await conversation.queue_user(session, content)
+        item = await conversation.queue_user(session, content, human=True)
+        human_submissions.add(item.input_id)
+        return item
+
+    async def queue_terminal_user(content: Content) -> AcceptedInput:
+        item = await conversation.queue_user(session, content, model_content=projected_input(content), human=True)
+        human_submissions.add(item.input_id)
+        return item
 
     async def consume_user(input_id: str) -> bool:
         nonlocal prompt_rejected, exit_code, current_input_id, current_original
         item = next(entry for entry in conversation.queued_inputs() if entry.input_id == input_id)
         original = originalInput(item.payload)
+        submitted_by_user = input_id in human_submissions
+        human_submissions.discard(input_id)
         projection = None
         if no_disk_skills:
             saved = modelInput(item.payload)
@@ -1393,6 +1410,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if (foreground_task := asyncio.current_task()) is not None:
                 track_model_task(foreground_task)
             current_original = conversation.redact(original) if isinstance(original, str) else None
+            if submitted_by_user:
+                permissions.acceptUserInput(input_id, conversation.redact(acceptedText(original)))
+            else:
+                permissions.endTask()
         if outcome.block:
             output(f"[提交被 Hook 阻止] {outcome.reason}")
         if accepted and interactive:
@@ -1576,15 +1597,24 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         startup.push_async_callback(close_lsp)
         if lsp_config.get("servers"):
             registry.register(lspTool)
+        approval_prompt = (currentTerminalApproval(render_value, lambda: closing or (agentApprovalSignal.get() or ctx.signal).is_set())
+                           if terminal_approval else modal_approval if broker is not None or managed_deck else None)
         permissions = await createPermissionRuntime(
             cwd, user_root, extension_sources, session, getattr(args, "permissions", emptyPermissions()),
-            ask, interactive=interactive, env=env, executionEnv=env, yolo=args.yolo,
-            approvalPrompt=modal_approval if broker is not None or managed_deck else None,
+            ask, interactive=interactive or terminal_approval, env=env, executionEnv=env, yolo=args.yolo,
+            approvalPrompt=approval_prompt,
             projectTrusted=onboarding_trust,
             readOnlyRoots=[user_root / "skills", user_root / "plugins"],
         )
         if long_task:
             permissions.setGoalMode(True)
+        task_directory = sessions_root / selected
+        saved_inputs: tuple[AcceptedInput, ...] = ()
+        if args.resume and (task_directory / "task-permissions.json").is_file():
+            saved = await conversation.worker.load_recovery_view()
+            if saved.checkpoint is not None:
+                saved_inputs = saved.checkpoint.accepted_inputs
+        permissions.bindTaskRecovery(task_directory, saved_inputs)
 
         async def persist_goal_mode(enabled: bool) -> None:
             messages = [message for message in session.messages if not (
@@ -1633,7 +1663,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
         ctx.setMode = permissions.setMode
         ctx.approveExternalRead, ctx.approveExternalWrite = permissions.approveExternalRead, permissions.approveExternalWrite
+        ctx.onFileWritten = permissions.recordFileWrite
         ctx.getShellPlan = permissions.getShellPlan
+        ctx.getLinuxShellPlan = permissions.getLinuxShellPlan
+        ctx.protectedSettings = permissions.protectedSettings
         ctx.authorizeSandboxShell = permissions.authorizeSandboxShell
         handoff = createAgentHandoff(classifier_context, call_classifier, output)
         ctx.runAgent = createAgentRunner(
@@ -2133,6 +2166,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             has_running_background=lambda: bool(background.running() or task_manager.running()),
                         ),
                     )
+                # The scheduler starts its next run only after this one returns; cancellation has already retired this generation.
+                if result.status == "cancelled" or result.status == "complete" and scheduler.is_current(generation):
+                    permissions.endTask()
                 if result.status == "complete" and scheduler.is_current(generation):
                     project_plan: dict[str, Any] = {}
                     if project_writable():
@@ -2478,6 +2514,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     output(f"已把当前会话快照分支为 {branch_id}。\n切到该分支上下文:/resume {branch_id}(当前会话不受影响)")
                 else:
                     await conversation.clear(session)
+                    permissions.endTask()
                     ctx.todos.clear()
                     if broker is not None:
                         await broker.replace_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
@@ -2842,7 +2879,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     continue
             try:
                 content = await prepareImageInput(text, model=session.model, cwd=cwd, notice=output)
-                item = await scheduler.submit(content)
+                item = await scheduler.submit(content, queue_user=queue_terminal_user)
             except Exception as exc:
                 cancel_approval()
                 if broker is not None:

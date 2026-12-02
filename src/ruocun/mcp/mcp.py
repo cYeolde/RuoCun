@@ -485,7 +485,9 @@ class McpManager:
                 result = await self._invoke(connection, method, params, ctx)
                 return result if isinstance(result, str) else format_result(result)
             return Tool(name=f"mcp__{name}__{suffix}", description=description, schema=schema, apiParameters=api,
-                        capability="network", handler=handler, persistentEffect=True)
+                        capability="network", handler=handler, persistentEffect=True,
+                        approvalScope=hashlib.sha256(json.dumps([connection.config, method], sort_keys=True,
+                            ensure_ascii=False).encode()).hexdigest() if method.startswith("resources/") else None)
 
         if "resources" in connection.capabilities:
             tools.append(capability("list_resources", f"列出 MCP server「{name}」当前暴露的全部 resource(uri + 名称,实时查询)。",

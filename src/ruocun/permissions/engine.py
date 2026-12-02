@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from pathlib import Path
 from typing import TypedDict
 
 from .bash.types import BashParser
@@ -26,7 +28,37 @@ class DecideParams(TypedDict):
 
 _SECRET = re.compile(r"\.ssh/|id_rsa|id_ed25519|id_ecdsa|authorized_keys|\.aws/|\.npmrc|\.netrc|credentials|\.(?:dao|ruocun)/config\.json|/etc/(shadow|gshadow|ssl/private|ssh/ssh_host_\w+_key)\b", re.ASCII)
 _WRITE_SENSITIVE = re.compile(r"\.gitconfig|\.git/|\.bashrc|\.zshrc|\.bash_profile|\.zprofile|/etc/")
-_AUTO_ALLOWLIST = set("Read Grep Glob ListDir TodoWrite AskUserQuestion MemoryRead Skill echo WebSearch WebFetch LSP TaskCreate TaskList TaskGet TaskUpdate TaskOutput TaskStop TaskWait CronList".split())
+_AUTO_ALLOWLIST = set("Read Grep Glob ListDir TodoWrite AskUserQuestion MemoryRead Skill echo FetchLockedWheels LSP TaskCreate TaskList TaskGet TaskUpdate TaskOutput TaskStop TaskWait CronList".split())
+
+
+def directlyRequestedSearch(original: str, argsJson: str) -> bool:
+    query = toCcIdentity("WebSearch", argsJson)
+    if query is None or re.fullmatch(r"[\w .+#-]{1,120}", query["value"]) is None:
+        return False
+    words = re.escape(query["value"].strip())
+    return bool(words and re.fullmatch(
+        rf"(?:请(?:帮我)?\s*|please\s+)?(?:搜索|检索|查找|search(?: for)?|look up)\s*{words}(?:\s*(?:的?官方文档|文档|documentation|docs))?[。.！!]?",
+        original.strip(), re.I,
+    ))
+
+
+def credentialFile(path: str | Path) -> bool:
+    """受控客户端可以使用登录信息；把这些文件内容交给模型需要独立授权。"""
+    name = Path(path).name.casefold()
+    normalized = str(path).replace("\\", "/").casefold()
+    return (name in {".env", ".git-credentials", ".pypirc", ".npmrc", ".netrc", "_netrc"}
+            or name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"}
+            or bool(_SECRET.search(normalized)))
+
+
+def requiresCredentialApproval(toolName: str, raw: str, cwd: Path) -> bool:
+    if toolName not in {"Read", "Grep", "Edit", "Write", "NotebookEdit"}:
+        return False
+    try:
+        value = json.loads(raw).get("path")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(value, str) and credentialFile(os.path.realpath(cwd / value))
 
 
 def _rejectConstant(value: str) -> None:
@@ -105,9 +137,12 @@ def _base(p: DecideParams, ruleDec: Decision | None, *, ast: bool = False) -> De
 
 def decide(p: DecideParams) -> Decision:
     identity = toCcIdentity(p["toolName"], p["argsJson"])
-    result = _base(p, evaluate(p["rules"], identity) if identity else None)
+    rule = evaluate(p["rules"], identity) if identity else None
+    if p["mode"] == "plan" and p["toolName"] in {"FetchLockedWheels", "PushBranch"}:
+        return "deny"
+    result = _base(p, rule)
     if result == "ask" and p["mode"] == "auto":
-        if isDangerousCall(p["toolName"], p["argsJson"]) or _isSensitiveTargetCall(p):
+        if rule == "ask" or isDangerousCall(p["toolName"], p["argsJson"]) or _isSensitiveTargetCall(p):
             return "ask"
         if p["toolName"] in _AUTO_ALLOWLIST or _autoEditAllow(p):
             return "allow"
