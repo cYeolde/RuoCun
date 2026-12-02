@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from ..config import compat
 from ..config.profiles import outputLimitFor
+from ..session.usage_scope import dispatched, observe_attempt, received
 from . import responses
 from .sse import SSEStreamParser
 from .types import ChatMessage, StreamChatOptions, StreamDelta
@@ -161,17 +162,17 @@ def buildRequestBody(
 
 def normalizeUsage(raw: dict[str, Any]) -> dict[str, Any]:
     """优先采用原生缓存字段，缺失时用 details.cached_tokens 补齐。"""
-    if "prompt_cache_hit_tokens" in raw:
+    if raw.get("prompt_cache_hit_tokens") is not None:
         return dict(raw)
     details = raw.get("prompt_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    if not isinstance(cached, int):
+    if type(cached) is not int or cached < 0:
         return dict(raw)
-    return {
-        **raw,
-        "prompt_cache_hit_tokens": cached,
-        "prompt_cache_miss_tokens": max(0, raw.get("prompt_tokens", 0) - cached),
-    }
+    result = {**raw, "prompt_cache_hit_tokens": cached}
+    prompt = raw.get("prompt_tokens")
+    if type(prompt) is int and prompt >= cached:
+        result.setdefault("prompt_cache_miss_tokens", prompt - cached)
+    return result
 
 
 @dataclass
@@ -197,6 +198,7 @@ class ChatAccumulator:
             return []  # 忽略该条不可解析的 SSE 数据。
         if not isinstance(parsed, dict):
             return []
+        received(parsed.get("model"), parsed.get("created"), parsed.get("usage"))
         error = parsed.get("error")
         if error is not None:
             raise SseError(f"SSE error from API: {error}")
@@ -361,6 +363,7 @@ def urllib_transport(
     return HttpResponse(status, resp_headers, chunks())
 
 
+@observe_attempt()
 def runStreamAttempt(
     opts: StreamChatOptions, *,
     transport: Transport | None = None,
@@ -392,6 +395,7 @@ def runStreamAttempt(
     body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
     if state_out is not None:
         state_out["body"] = body
+    dispatched(str(body.get("model", opts["model"])), opts["baseUrl"])
     response = send(url, headers, body_bytes)
     if not 200 <= response.status < 300:
         raise ApiError(

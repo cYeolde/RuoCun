@@ -4,7 +4,7 @@
 
 **Coding Agent 工程参考实现**
 
-[![发布 v2.3.0](https://img.shields.io/badge/Release-v2.3.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0)
+[![发布 v2.4.0](https://img.shields.io/badge/Release-v2.4.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -78,15 +78,19 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 比如上次分页遇到空页时提前退出了。可以把经验记成「空页仍有下一页游标时，继续翻页」，并附上空页后成功读到下一页的测试证据。遇到相似任务，先核对当前接口是否仍遵循这个规则，再跑相应用例确认。
 
-v2.3.0 默认使用新版记忆实现，普通 CLI 启动时仍加载已有记忆。用 `/memory project enable` 在当前工作区开启工程记忆，跨会话复用规则、失败线索和验证结果。用 `/memory project status` 查看来源范围、占用和检索状态。[记忆设计与操作](docs/memory-design.md)
+从 v2.3.0 起，默认使用新版记忆实现，普通 CLI 启动时仍加载已有记忆。用 `/memory project enable` 在当前工作区开启工程记忆，跨会话复用规则、失败线索和验证结果。用 `/memory project status` 查看来源范围、占用和检索状态。[记忆设计与操作](docs/memory-design.md)
+
+## v2.4.0 的桌面终端
+
+使用 DeepSeek 官方 Flash、Pro 时，可在底部查看本轮估算费用和会话累计缓存命中率。默认收起思考和工具详情，按 `Ctrl+O` 展开或收起。网页搜索会说明来源受限的原因，新闻查询还会尝试匹配的发布方订阅源。[更新日志](CHANGELOG.md)
 
 ## 快速开始
 
-当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.3.0-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-2.4.0-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 

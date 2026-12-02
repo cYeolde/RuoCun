@@ -26,6 +26,12 @@ from ..session.contract import (
 )
 from ..session.recovery import AgentContinuation, repairToolPairs
 from ..session.sqlite_port import CommitUnconfirmedError, RollbackError
+from ..session.usage_scope import (
+    original_task_turn,
+    owner_fields,
+    task_usage_owners,
+    track_model_task,
+)
 from ..tools.agent import AgentFailure
 from ..tools.types import ToolRejected
 from .agent_hooks import startAgentHooks, stopAgentHooks
@@ -514,6 +520,10 @@ class TaskManager:
         if continuation is not None:
             data.update(decision_ref=continuation.decision_id, continuation_of=asdict(continuation.previous.run_ref),
                         phase="continuation-running")
+        owners = task_usage_owners()
+        if not owners and continuation:
+            owners = task_usage_owners(continuation.previous.snapshot)
+        data.update(owner_fields(owners))
         return _Execution(task, RunRecord(ref, kind, "running", False, data), prepared, parent, request, material)
 
     async def launch(self, prepared: PreparedAgentRun, *, description: str, parent: ToolRef,
@@ -727,7 +737,9 @@ class TaskManager:
         task = execution.task
         self._tasks[task.id] = task
         self._runs[task.runId] = execution
-        execution.executor = asyncio.create_task(self._execute(execution), name="ruocun-agent-" + task.runId)
+        with original_task_turn(task_usage_owners(execution.record.snapshot)):
+            execution.executor = asyncio.create_task(self._execute(execution), name="ruocun-agent-" + task.runId)
+            track_model_task(execution.executor)
 
     async def _publish(self, execution: _Execution, event: EventType, status: ExecutionStatus, *,
                        result: str | None = None, summary: str | None = None, attention: str | None = None,

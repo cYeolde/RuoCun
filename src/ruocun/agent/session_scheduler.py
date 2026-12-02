@@ -16,6 +16,7 @@ from typing import Literal, Protocol
 from ..client.types import ContentPart
 from ..session.contract import AcceptedInput
 from ..session.inputs import originalInput
+from ..session.usage_scope import bind_background_turns, task_usage_owners
 from .background_runtime import BackgroundRuntime
 from .background_types import WaitHandle
 
@@ -53,8 +54,10 @@ class SessionScheduler:
         notice: Callable[[str], None] | None = None,
         background_runtime: BackgroundRuntime | None = None,
         deliver_background: Callable[[], Awaitable[None]] | None = None,
+        on_combined_inputs: Callable[[list[str]], None] | None = None,
     ) -> None:
         self._queued, self._queue, self._consume = queued_inputs, queue_user, consume_user
+        self._on_combined_inputs = on_combined_inputs
         self._discard, self._persist_state, self._run = discard_queued, set_state, run
         self._notice = notice
         self._background, self._deliver_background = background_runtime, deliver_background
@@ -224,8 +227,9 @@ class SessionScheduler:
         self._scheduled = True
         self._pump_task = asyncio.create_task(self._pump())
 
-    async def _boundary(self, generation: int) -> bool:
+    async def _boundary(self, generation: int, *, starting: bool = False) -> bool:
         accepted = False
+        inputs: list[str] = []
         while self.is_current(generation):
             async with self._control:
                 if not self.is_current(generation):
@@ -233,8 +237,17 @@ class SessionScheduler:
                 queued = sorted(self._queued(), key=lambda item: item.seq)
                 if not queued:
                     break
-                accepted = await self._consume(queued[0].input_id) or accepted
+                if await self._consume(queued[0].input_id):
+                    inputs.append(queued[0].input_id)
+                    accepted = True
+        if len(inputs) > 1 and self._on_combined_inputs is not None:
+            self._on_combined_inputs(inputs)
         if self.is_current(generation) and self._has_events() and self._deliver_background is not None:
+            if self._background is not None:
+                owners = self._background.pending_usage_turns()
+                if owners:
+                    foreground = () if starting and not accepted else task_usage_owners()
+                    bind_background_turns(tuple(dict.fromkeys((*foreground, *owners))))
             await self._deliver_background()
             accepted = True
         return accepted and self.is_current(generation)
@@ -257,7 +270,7 @@ class SessionScheduler:
 
         try:
             await self._set_state("running")
-            work = await self._boundary(generation)
+            work = await self._boundary(generation, starting=True)
             if work and self.is_current(generation):
                 self.counters["runCalls"] += 1
                 result = await self._run(signal, boundary, generation)

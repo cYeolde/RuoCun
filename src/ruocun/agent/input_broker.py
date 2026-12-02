@@ -45,6 +45,8 @@ from ..skills.control import SkillControls
 from ..tui.app.agent_tasks_panel import AgentTasksPanel
 from ..tui.app.app import App, HistoryPanel, clean_text
 from ..tui.app.modals import Modal, SecretValidationModal, TrustModal
+from ..tui.app.status import render_status
+from ..tui.app.turn_details import TurnDetailsPanel
 from ..tui.app.types import TranscriptItem
 from ..tui.background import bgFromEnv, fromRGB, resolveBackground
 from ..tui.brand import DISPLAY_NAME
@@ -151,7 +153,7 @@ class InputBroker:
         self.on_background: Callable[[], Awaitable[int]] | None = None
         self._handoff_task: asyncio.Task[None] | None = None
         self._list_agent_tasks: Callable[[], Sequence[BgTask]] | None = None
-        self._panel: AgentTasksPanel | HistoryPanel | None = None
+        self._panel: AgentTasksPanel | HistoryPanel | TurnDetailsPanel | None = None
         self._state, self._queued = "idle", 0
         self._exit_armed_at: float | None = None
         self._exit_timer: asyncio.TimerHandle | None = None
@@ -204,8 +206,9 @@ class InputBroker:
             layout=Layout(HSplit([
                 ConditionalContainer(Window(FormattedTextControl(self._live_text),
                                             height=Dimension(min=0, max=12), wrap_lines=True, dont_extend_height=True),
-                                     filter=Condition(lambda: not self._panel_active() and
-                                         bool(self._view.live.content or self._view.live.reasoning or self._view.live.tools))),
+                                     filter=Condition(lambda: self._approval is None and self._panel is None and
+                                         bool(self._state == "running" or self._view.live.content or
+                                              self._view.live.reasoning or self._view.live.tools or self._view.live.shell_tail))),
                 ConditionalContainer(
                     Frame(Window(self._control, height=Dimension(min=1, max=6), wrap_lines=True,
                                  style="class:input", get_line_prefix=lambda line, wrap: "› ", dont_extend_height=True),
@@ -214,12 +217,14 @@ class InputBroker:
                 ConditionalContainer(Frame(Window(self._panel_control, style="class:input", dont_extend_height=True),
                                            style="class:input-frame"), filter=Condition(self._panel_active)),
                 ConditionalContainer(HSplit([
-                    Frame(Window(FormattedTextControl(self._dialog_text), wrap_lines=True, dont_extend_height=True), style="class:input-frame"),
+                    Frame(Window(FormattedTextControl(self._dialog_text), wrap_lines=True, dont_extend_height=True),
+                          style="class:dialog-frame"),
                     Window(self._answer_control, height=1, style="class:input",
                            get_line_prefix=lambda line, wrap: "› "),
                 ]), filter=Condition(lambda: self._approval is not None)),
                 Window(FormattedTextControl(self._status_text), height=1),
-                ConditionalContainer(Window(FormattedTextControl(self._status_bar), height=1),
+                ConditionalContainer(Window(FormattedTextControl(self._status_bar), height=Dimension(min=1, max=4),
+                                            wrap_lines=True, dont_extend_height=True),
                                      filter=Condition(lambda: bool(self._status_info))),
             ]), focused_element=self._control),
             key_bindings=self._bindings(), input=self._input, output=self._output,
@@ -254,10 +259,10 @@ class InputBroker:
                     self._request_exit()
             self._mode_task = asyncio.create_task(cycle())
 
-        @keys.add("c-o", filter=draft)
+        @keys.add("c-o", filter=Condition(lambda: self._approval is None and not self._closing and
+                                          (self._panel is None or isinstance(self._panel, TurnDetailsPanel))))
         def expand(event: KeyPressEvent) -> None:
-            self._view.toggle_expanded()
-            self.app.invalidate()
+            self._set_panel(None if self._panel is not None else TurnDetailsPanel(self._view))
 
         @keys.add("c-t", filter=Condition(lambda: self._approval is None and self._list_agent_tasks is not None and not self._closing))
         def task_panel(event: KeyPressEvent) -> None:
@@ -420,7 +425,7 @@ class InputBroker:
     def _panel_active(self) -> bool:
         return self._panel is not None and self._approval is None
 
-    def _set_panel(self, panel: AgentTasksPanel | HistoryPanel | None) -> None:
+    def _set_panel(self, panel: AgentTasksPanel | HistoryPanel | TurnDetailsPanel | None) -> None:
         self._panel = panel
         self.app.layout.focus(self._panel_control if panel is not None else self._control)
         self.app.invalidate()
@@ -561,7 +566,7 @@ class InputBroker:
         if key != self._static_rows_key:
             if owned_replay:
                 # 历史回放须按原顺序插入普通通知和渲染后的消息。
-                replay = "".join(self._view.render_item(entry) + "\n" if isinstance(entry, TranscriptItem) else entry
+                replay = "".join(self._view.transcript_text(entry) if isinstance(entry, TranscriptItem) else entry
                                  for entry in self._viewport_entries)
             else:
                 replay = self._view.replay()
@@ -693,29 +698,17 @@ class InputBroker:
         background = self.background
         return Style.from_dict({"input-frame": semHex("dim" if self._state == "running" else "jade", background),
                                 "input": f"{semHex('ink', background)} bg:{semHex('panel', background)}",
-                                "permission-status": f"{semHex('jade', background)} bold"})
+                                "permission-status": f"{semHex('jade', background)} bold",
+                                "usage-status": semHex("ink", background),
+                                "dialog-frame": (f"{semHex('gold', background)} bold" if self._modal and self._modal.kind == "approval"
+                                                 else semHex("jade", background))})
 
     def _live_text(self) -> ANSI:
         size = self._output.get_size()
-        return ANSI(self._view.live_text(size.columns, size.rows, int(monotonic() * 10)))
+        return ANSI(self._view.live_text(size.columns, size.rows, int(monotonic() * 10), working=self._state == "running"))
 
     def _status_bar(self) -> FormattedText:
-        info = self._status_info
-        def count(name: str) -> str:
-            value = info.get(name, 0)
-            number = float(value) if isinstance(value, (float, int)) else 0
-            return str(int(number)) if number < 1000 else f"{number / 1000:.1f}k" if number < 10000 else f"{number / 1000:.0f}k"
-        mode = str(info.get("permMode", "default"))
-        prefix = t("mode." + mode)
-        prefix += " · " if mode == "plan" else t("ui.modeShortcut")
-        text = str(info.get("model", "")).rsplit("/", 1)[-1]
-        cost_value = info.get("costCNY", 0)
-        cost = float(cost_value) if isinstance(cost_value, (float, int)) else 0.0
-        text += f" · ￥{cost:.3f}" if cost < 1 else f" · ￥{cost:.2f}"
-        text += f" · {t('ui.status.context')} {count('contextUsed')}/{count('contextWindow')}"
-        if branch := info.get("branch"):
-            text += " · ⎇ " + str(branch)
-        return FormattedText([("class:permission-status", prefix), ("", clean_text(text))])
+        return render_status(self._status_info, self._output.get_size().columns)
 
     def _before_render(self, app: Application[None]) -> None:
         size = self._output.get_size()
@@ -776,7 +769,7 @@ class InputBroker:
                 formatted: list[str] = []
                 for entry in self._viewport_entries:
                     if isinstance(entry, TranscriptItem):
-                        formatted.append(self._view.render_item(entry) + "\n")
+                        formatted.append(self._view.transcript_text(entry))
                     else:
                         if formatted:
                             print_formatted_text(self._output, ANSI("".join(formatted)), _OUTPUT_STYLE)
@@ -795,7 +788,8 @@ class InputBroker:
                 self.app.invalidate()
 
     def _commit_item(self, item: TranscriptItem) -> None:
-        self._commit_render(self._view.render_item(item) + "\n", item=item)
+        if text := self._view.transcript_text(item):
+            self._commit_render(text, item=item)
 
     def _commit_render(self, text: str, *, item: TranscriptItem | None = None) -> None:
         if self._motion is not None:
@@ -868,6 +862,8 @@ class InputBroker:
             raise self._render_error
 
     def _status_text(self) -> str:
+        if self._modal is not None and self._modal.kind == "approval":
+            return t("ui.turn.needsApproval")
         if self._exit_armed_at is not None and 0 <= monotonic() - self._exit_armed_at <= 2:
             return t("ui.hint.ctrlcExit")
         labels = {"idle": "就绪", "running": "运行中", "waiting": "等待中", "paused": "已暂停",
@@ -878,8 +874,9 @@ class InputBroker:
         status = (labels if getLang() == "zh" else english).get(self._state, self._state)
         if self._input_notice:
             return self._input_notice
-        return (f"{status} · 排队 {self._queued} · Esc 清队列/暂停 · Ctrl+C 退出" if getLang() == "zh" else
-                f"{status} · Queued {self._queued} · Esc clear queue/pause · Ctrl+C exit")
+        hint = "Ctrl+O " + t("ui.turn.details")
+        return (f"{status} · 排队 {self._queued} · {hint} · Esc 清队列/暂停 · Ctrl+C 退出" if getLang() == "zh" else
+                f"{status} · Queued {self._queued} · {hint} · Esc clear queue/pause · Ctrl+C exit")
 
     def _protocol_event(self, kind: str, **data: object) -> None:
         if self._queries is not None:

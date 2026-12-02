@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 from ..config.compat import resolve_env
+from ..session.usage_scope import dispatched, observe_attempt, received
 from . import client, responses
 from .types import ChatMessage, StreamChatOptions, StreamDelta
 
@@ -422,6 +423,7 @@ def _recoverable(
     return isRetryable(err)
 
 
+@observe_attempt()
 def _nonStreamingFallback(
     opts: StreamChatOptions, transport: client.Transport,
     env: Mapping[str, str] | None,
@@ -445,6 +447,7 @@ def _nonStreamingFallback(
         "Authorization": f"Bearer {opts['apiKey']}",
     }
     body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
+    dispatched(str(body.get("model", opts["model"])), opts["baseUrl"])
     response = transport(url, headers, body_bytes)
     if not 200 <= response.status < 300:
         raise client.ApiError(
@@ -475,6 +478,7 @@ def _nonStreamingFallback(
                 cast("dict[str, Any]", usage_raw))
     else:
         chat_data = cast("dict[str, Any]", data)
+    received(data.get("model"), data.get("created", data.get("created_at")), chat_data.get("usage"))
     choices = chat_data.get("choices")
     choice: dict[str, Any] = (
         cast("dict[str, Any]", choices[0])

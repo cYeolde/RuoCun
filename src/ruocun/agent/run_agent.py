@@ -41,6 +41,7 @@ from ..session.contract import (
 )
 from ..session.conversation import Conversation
 from ..session.session import Session
+from ..session.usage_scope import owner_fields, task_usage_owners
 from ..tools.agent import AgentFailure, AgentRequest
 from ..tools.registry import ToolRegistry, ToolSnapshot
 from ..tools.tool_batch import UnknownToolOutcome
@@ -520,7 +521,7 @@ def createAgentRunner(
         isolation = task.isolation or definition.isolation
         eligible = manager is not None and ((isolation is None and tree is None) or (isolation == "remote" and tree is not None))
         record = RunRecord(run_ref, "fork" if task.fork else "agent", "running", False, {
-            "parent_tool_ref": asdict(parent_ref), "foreground": True, "model": child.model,
+            "parent_tool_ref": asdict(parent_ref), "foreground": True, "model": child.model, **owner_fields(task_usage_owners()),
             "agentType": definition.agent_type, "description": conversation.redact(task.task[:50]), "cwd": child_ctx.cwd,
             "workspaceRoot": child_ctx.workspaceRoot, "startedAt": time_ns() // 1_000_000,
             "output_start": len(child.messages), "output_raw_offset": agentOutputOffset(child.messages, inherited),

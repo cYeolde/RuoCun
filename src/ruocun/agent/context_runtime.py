@@ -101,12 +101,14 @@ class ContextManager:
         request: Request | None = None, cache_sink: CacheAuditSink | None = None,
         permission_mode: Callable[[], str] | None = None,
         usage_session: Session | None = None,
+        usage_report: Callable[[], str] | None = None,
     ) -> None:
         self.session, self.journal, self.ctx = session, journal, ctx
         self.options, self.env, self.notify = options, env, notify
         self.cache_sink = cache_sink
         self.permission_mode = permission_mode
         self.usage_session = usage_session if usage_session is not None else session
+        self.usage_report = usage_report
         self.request = request if request is not None else self._request
         initial = resolve_env("CONTEXT_WINDOW", env)
         self._manually_set = math.isfinite(_number(initial))
@@ -480,9 +482,18 @@ class ContextManager:
                   else "未设提醒阈值")
         turns = "不限" if self.max_turns == math.inf else _numberText(self.max_turns)
         policy = "达到预算硬停" if self.budget_hard else "默认提醒不停"
-        return (f"累计token（可能含历史）:输入 {usage['promptTokens']} tok(cache 命中 {usage['cacheHitTokens']},"
-                f"命中率 {self.session.cacheHitRatio() * 100:.1f}%)· 输出 {usage['completionTokens']} tok\n"
-                f"本次进程费用:约 {formatCNY(self.session.costCNY())}（历史费用不完整）\n"
+        if self.usage_report is not None:
+            return (self.usage_report() + f"\n本次进程预算（按已知估算额） {budget} · {policy} · 主轮数上限 {turns}")
+        hits, covered = self.session.knownCacheTokens()
+        if covered:
+            cache = f"cache 命中 {hits},命中率 {hits / covered:.1%}"
+            if covered < usage["promptTokens"]:
+                cache += f"，仅覆盖 {covered} 个已报告输入 token"
+        else:
+            cache = "命中率未上报" if usage["promptTokens"] else "命中率 —"
+        history = "（历史费用不完整）" if self.session.hasHistoricalUsage() else ""
+        return (f"累计token（可能含历史）:输入 {usage['promptTokens']} tok({cache})· 输出 {usage['completionTokens']} tok\n"
+                f"本次进程费用:约 {formatCNY(self.session.costCNY())}{history}\n"
                 f"本次进程预算:{budget} · {policy} · 主轮数上限 {turns}")
 
     def _contextReport(self) -> str:

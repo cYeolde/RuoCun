@@ -18,6 +18,7 @@ from ..memory.memory_audit import ReflectAudit
 from ..session.contract import RunRef, ToolRef
 from ..session.conversation import Conversation
 from ..session.session import Session
+from ..session.usage_scope import track_model_task
 from .controlled_learning import hasLearningEvidence
 from .reflect_cadence import CadenceState, applyOutcome, initCadence, tickCadence
 
@@ -153,6 +154,7 @@ class ReflectionRuntime:
             self.analysis_cancelled = cancelled if cancelled is not None else lambda: False
             self.identity = identity
             self.task = asyncio.create_task((analyze or self.analyze)(messages), name="ruocun-controlled-learning")
+            track_model_task(self.task)
             # 普通 /exit 会触发退出取消，先在当前配对边界收尾，
             # 让已完成的经验有机会保存。
             await asyncio.wait({self.task})
@@ -174,6 +176,7 @@ class ReflectionRuntime:
         messages = copy.deepcopy(self.session.messages[:length] if fork and length > 0 else self.session.messages)
         self.identity = identity
         self.task = asyncio.create_task(self.analyze(messages), name="ruocun-reflection")
+        track_model_task(self.task)
         if provider != "deepseek" and (compaction_imminent or resolve_env("REFLECT_SYNC", self.env) == "1"):
             await asyncio.wait({self.task})
             await self.drain()

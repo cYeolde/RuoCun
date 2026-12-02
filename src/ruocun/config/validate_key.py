@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
 
 from ..client.responses import buildResponsesRequest, usesResponses
+from ..session import usage_scope
 from .profiles import DEFAULTS, Provider
 
 Fetch = Callable[[str, dict[str, str], dict[str, Any] | None], Awaitable[tuple[int, bytes]]]
@@ -38,7 +39,6 @@ async def validateCredential(cred: Mapping[str, Any], fetchImpl: Fetch = _fetch)
         base = str(cred["baseUrl"])
         provider = cred.get("provider")
         headers = {"Authorization": f"Bearer {cred['key']}"}
-        body = None
         if cred.get("model") or provider in {"volcengine", "qianfan", "zhipu"}:
             model = cred.get("model") or DEFAULTS[cast(Provider, provider)]["model"]
             responses = usesResponses(base, model)
@@ -49,9 +49,21 @@ async def validateCredential(cred: Mapping[str, Any], fetchImpl: Fetch = _fetch)
                 body.pop("stream", None)
             url = base + ("/responses" if responses else "/chat/completions")
             headers["Content-Type"] = "application/json"
+            with usage_scope.maintained_attempt():
+                usage_scope.dispatched(str(body["model"]), base)
+                status, raw = await fetchImpl(url, headers, body)
+                if 200 <= status < 300:
+                    try:
+                        result = json.loads(raw)
+                    except (UnicodeDecodeError, ValueError):
+                        result = None
+                    if isinstance(result, dict):
+                        usage_scope.received(result.get("model"), result.get("created", result.get("created_at")),
+                                             result.get("usage"))
+                else:
+                    usage_scope.mark_rejected(status)
         else:
-            url = base + "/models"
-        status, _ = await fetchImpl(url, headers, body)
+            status, _ = await fetchImpl(base + "/models", headers, None)
     except Exception:
         return {"ok": False, "reason": "unreachable"}
     if 200 <= status < 300:

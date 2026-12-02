@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 from ..client.types import ImageData
 from ..skills.types import Skill
+from .web_response import WebAccess
 
 if TYPE_CHECKING:
     from ..agent.agent_defs import AgentDefinition
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.cache_audit import CacheAuditSink
     from .agent import AgentRequest
+    from .fetch_extract import PageExtraction
     from .managed_shell import ManagedShellManager
     from .registry import ToolRegistry, ToolSnapshot
     from .tool_audit import ToolAuditSink
@@ -95,11 +97,12 @@ class ToolContext:
     onFileAccessed: Callable[[str], None] | None = None
     onSkillsInstalled: Callable[[Literal["user", "project"]], None] | None = None
     fetchImpl: FetchImpl | None = None
-    extractFromPage: Callable[[str, str], Awaitable[str]] | None = None
+    extractFromPage: Callable[[str, str], Awaitable[str | PageExtraction]] | None = None
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
     sandboxEnabled: bool = False
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
+    webAccess: WebAccess = field(default_factory=WebAccess)
 
 
 @dataclass(frozen=True)

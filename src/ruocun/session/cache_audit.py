@@ -15,6 +15,7 @@ from typing import Literal, NotRequired, Protocol, TypedDict
 
 from ..client.types import Usage
 from ..config.compat import resolve_env
+from .turn_usage import cache_counts
 
 
 class CacheAuditInput(TypedDict):
@@ -44,10 +45,10 @@ class CacheAuditEvent(TypedDict):
     turn: int
     model: str
     prompt: int
-    hit: int
-    miss: int
+    hit: int | None
+    miss: int | None
     completion: int
-    ratio: float
+    ratio: float | None
     fp: dict[str, str]
     changed: list[str]
     delta: NotRequired[dict[str, CacheAuditDelta]]
@@ -134,11 +135,13 @@ class _Sink:
             }
         usage = inp["usage"]
         prompt = usage.get("prompt_tokens", 0)
-        hit = usage.get("prompt_cache_hit_tokens", 0)
+        known = cache_counts(usage)
+        hit, miss = (known[0], known[1] - known[0]) if known is not None else (None, None)
+        ratio = known[0] / known[1] if known and known[1] else None
         event: CacheAuditEvent = {
             "agent": inp["agent"], "depth": inp["depth"], "turn": inp["turn"], "model": inp["model"],
-            "prompt": prompt, "hit": hit, "miss": usage.get("prompt_cache_miss_tokens", 0),
-            "completion": usage.get("completion_tokens", 0), "ratio": hit / prompt if prompt > 0 else 0,
+            "prompt": prompt, "hit": hit, "miss": miss,
+            "completion": usage.get("completion_tokens", 0), "ratio": ratio,
             "fp": {key: _cheapHash(value) for key, value in current.items()},
             "changed": changed, "ts": int(time.time() * 1000),
         }
@@ -186,16 +189,17 @@ def formatCacheReport(events: list[CacheAuditEvent], ttlMs: float = 5 * 60 * 100
     for event in events:
         sub_id = f"#{event['subId']}" if event.get("subId") else ""
         who = "main" if event["agent"] == "main" else f"{event['agent']}{sub_id}@{event['depth']}"
-        percent = _fixed(event["ratio"] * 100, 0).rjust(3)
+        ratio = event["ratio"]
+        percent = _fixed(ratio * 100, 0).rjust(3) + "%" if ratio is not None else "未上报"
         changed = event.get("changed", [])
         timestamp = event.get("ts", 0)
         idle = timestamp - previous_ts if previous_ts else 0
         flag = ""
         if changed:
             flag = f"⚠ 破:{'/'.join(changed)}"
-        elif event["ratio"] < .3 and event["prompt"] >= 4000 and idle > ttlMs:
+        elif ratio is not None and ratio < .3 and event["prompt"] >= 4000 and idle > ttlMs:
             flag = f"· TTL过期(空闲{_fixed(idle / 60000, 1)}min)"
-        rows.append(f"  t{event['turn']} {who.ljust(12)} {str(event['prompt']).rjust(7)}tok 命中{percent}% {flag}")
+        rows.append(f"  t{event['turn']} {who.ljust(12)} {str(event['prompt']).rjust(7)}tok 命中{percent} {flag}")
         previous_ts = timestamp
     return (f"缓存审计(记录 {len(events)}):\n" + "\n".join(rows)
             + "\n(⚠破=某前缀维变化;TTL过期=四维稳但空闲超时,非bug。详查 cache.jsonl 的 delta)")
