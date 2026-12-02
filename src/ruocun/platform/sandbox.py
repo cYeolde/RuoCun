@@ -123,6 +123,8 @@ def linuxSandboxArgs(cwd: str, command: str, environ: Mapping[str, str],
             args.extend(("--tmpfs", path, "--remount-ro", path))
         else:
             args.extend(("--ro-bind", "/dev/null", path))
+    # 仅冻结容纳各挂载点的根文件系统，项目和 /tmp 仍由各自的可写挂载提供。
+    args.extend(("--remount-ro", "/"))
     for name, value in _posix_environment(environ, "/tmp").items():
         args.extend(("--setenv", name, value))
     return [*args, "/bin/sh", "-c", command]

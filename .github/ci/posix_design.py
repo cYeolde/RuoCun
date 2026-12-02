@@ -38,7 +38,8 @@ def main() -> int:
         workspace.mkdir()
         (root / "neighbor.txt").write_text("synthetic", encoding="utf-8")
         (workspace / ".env").write_text("fixture-private", encoding="utf-8")
-        command = ("printf '合成 POSIX 🙂' > accepted.txt && test -z \"$SYNTHETIC_API_KEY\" && "
+        command = ("printf '合成 POSIX 🙂' > accepted.txt && printf ok > \"$TMPDIR/writable\" && "
+                   "test -z \"$SYNTHETIC_API_KEY\" && "
                    "test -z \"$(cat .env 2>/dev/null)\" && ! cat ../neighbor.txt 2>/dev/null && "
                    "! (printf outside > ../blocked.txt) 2>/dev/null")
         plan = buildShellPlan(command, str(workspace), environ={"HOME": tmp, "PATH": "/usr/bin:/bin",
