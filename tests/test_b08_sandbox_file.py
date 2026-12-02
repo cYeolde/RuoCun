@@ -42,6 +42,8 @@ def test_source_sandbox_platform_file_routes_and_missing_binaries():
     assert mac["args"][0] == "-p"
     profile = mac["args"][1]
     assert "(deny file-read*)" in profile and '(subpath "/usr/lib")' in profile
+    assert '(allow file-read-data (literal "/"))' in profile and '(subpath "/")' not in profile
+    assert '(literal "/private/var/select/sh")' in profile
     assert '(subpath "/tmp/a\\\"b")' in profile
     assert '(subpath "/private/var/folders")' not in profile and '(subpath "/private/tmp")' not in profile
     for platform, executable in (("linux", "bwrap"), ("darwin", "sandbox-exec")):
