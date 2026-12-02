@@ -10,12 +10,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
-from .web_network import FetchImpl
+    from .web_network import FetchImpl
 
 
 class _VerificationForm(HTMLParser):
