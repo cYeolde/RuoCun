@@ -52,6 +52,7 @@ from ..hooks.hooks import (
     HookFileRef,
     HookOutcome,
     HookRuntime,
+    HookSpec,
     RunCtx,
     hooksReport,
     loadHooks,
@@ -117,7 +118,7 @@ from ..session.checkpoint import (
     readCheckpointEnabled,
 )
 from ..session.context_window import parseContextWindow
-from ..session.contract import AcceptedInput, RunRecord, RunRef
+from ..session.contract import AcceptedInput, RecoveryView, RunRecord, RunRef
 from ..session.conversation import Conversation
 from ..session.inputs import modelInput, originalInput
 from ..session.log import findResumable, listSessions, loadState
@@ -172,11 +173,17 @@ from .controlled_learning import (
 )
 from .deck_bridge import DeckBridge, DeckOptions, deck_managed
 from .files import filesReport
-from .foreground_recovery import recoverForegroundBatch, recoveryBinding
+from .foreground_recovery import (
+    describeForegroundRecovery,
+    matchForegroundRecovery,
+    recoverForegroundBatch,
+    recoveryBinding,
+)
 from .input_broker import InputBroker
 from .loop import TurnResult, run_turn, sanitizeHistoryForResume
 from .project_commands import projectCommand
 from .project_learning import capture_project_turn
+from .recovery_inspection import inspectRecovery
 from .reflect_persist import applyReflectResult
 from .reflect_prompts import CHALLENGER_PROMPT, REFOCUSER_PROMPT
 from .reflect_result import ReflectResult
@@ -788,6 +795,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     event_loop = asyncio.get_running_loop()
     revoke_recovery: Callable[[], None] | None = None
     recovered_batches = 0
+    claimed_recovery_input: str | None = None
 
     def cancel_approval() -> None:
         # 只结束当前输入所有者的审批等待，其他任务和输入读取者保持原有调度。
@@ -801,7 +809,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if managed_deck:
             event_loop.call_soon_threadsafe(deck_stop.set)
             return
-        if active:
+        if active or recovered_batches or claimed_recovery_input is not None:
             try:
                 if revoke_recovery is not None:
                     revoke_recovery()
@@ -838,7 +846,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     async def pause() -> None:
         nonlocal preserve_pause, recovered_batches
         preserve_pause = True
-        if (active or recovered_batches) and revoke_recovery is not None:
+        if (active or recovered_batches or claimed_recovery_input is not None) and revoke_recovery is not None:
             revoke_recovery()
             recovered_batches = 0
         cancelled.set()
@@ -856,7 +864,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     async def escape() -> bool:
         if scheduler is None:
+            if active or claimed_recovery_input is not None:
+                await pause()
+                return True
             return False
+        if claimed_recovery_input is not None and scheduler.status().state == "idle":
+            permissions.endTask()
+            cancelled.set()
+            return True
         if await scheduler.clear_pending():
             output("[等待输入已清除]")
             return False
@@ -1484,18 +1499,125 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         task_directory = sessions_root / selected
         saved_inputs: tuple[AcceptedInput, ...] = ()
         if args.resume and (task_directory / "task-permissions.json").is_file():
-            saved = await conversation.worker.load_recovery_view()
-            if saved.checkpoint is not None:
-                saved_inputs = saved.checkpoint.accepted_inputs
+            task_view = await conversation.worker.load_recovery_view()
+            if task_view.checkpoint is not None:
+                saved_inputs = task_view.checkpoint.accepted_inputs
         permissions.bindTaskRecovery(task_directory, saved_inputs)
         revoke_recovery = permissions.endTask
+
+        def foreground_binding() -> str:
+            return recoveryBinding(account["key"], os.path.normcase(str(cwd)), session.model, account["provider"],
+                                   account["baseUrl"], profile_config.get("activeProfile"), permissions.getMode(),
+                                   permissions.getRules(), ctx.sandboxEnabled, long_task)
+
+        async def read_hooks(project_trusted: bool) -> list[HookSpec]:
+            if args.no_hooks:
+                return []
+            refs = [HookFileRef(user_root / "hooks.json")]
+            if project_trusted:
+                refs.append(HookFileRef(cwd / ".ruocun/hooks.json"))
+            return await asyncio.to_thread(loadHooks, refs)
+
+        async def may_inspect_without_hooks() -> bool:
+            if args.no_hooks:
+                return True
+            project_trusted = (onboarding_trust if onboarding_trust is not None else
+                               await trust.shouldTrustProject(cwd, userRoot=user_root, environ=env))
+            return not await read_hooks(project_trusted)
+
+        context_manager: ContextManager = ContextManager(
+            session, conversation, ctx, options, env, output, request=request, cache_sink=cache_sink,
+            permission_mode=permissions.getMode, usage_report=accounting.report,
+        )
         recovery = RecoveryController(conversation, session, background, shell_manager, workspace_root=cwd,
                                       may_read_file=permissions.mayReadForRecovery)
         await recovery.recover()
-        recovery_needed_decision = conversation.blocked
+        resume_on_open = (args.resume and not args.prompt and not managed_deck and account_available
+                          and conversation.was_running_at_open)
+        inspection_requests = 0
+
+        def verified_recovery(view: RecoveryView) -> tuple[AcceptedInput, int] | None:
+            if (conversation.blocked or ctx.toolHooks is not None or background.running()
+                    or background.recoveredWait is not None):
+                return None
+            return recoverForegroundBatch(view, session.messages, foreground_binding(),
+                                          context_manager.max_turns - inspection_requests)
+
+        async def finish_recovery(input_id: str, summary: str) -> None:
+            await conversation.worker.enqueue_finish_recovery_attempt(input_id, conversation.redact(summary)).wait()
+
         if shell_manager.retirement_errors:
             output(f"有 {len(shell_manager.retirement_errors)} 个旧无沙箱任务的材料待清理，将在恢复会话时重试。")
+        if resume_on_open:
+            view = await conversation.background_view()
+            saved = matchForegroundRecovery(view, session.messages, foreground_binding())
+            if view.recovery_attempt is not None:
+                attempt = view.recovery_attempt
+                output("[接续收尾] " + (attempt.summary or "上次自动接续中断，次数已用完。已有结果保存在原会话。"))
+                if conversation.blocked and not terminal_session:
+                    for evidence_line in await recovery.startup_evidence():
+                        output(evidence_line)
+                    return 74
+                resume_on_open = False
+            elif (saved is not None and permissions.canResumeAcceptedTask(saved.original.input_id)
+                  and verified_recovery(view) is None
+                  and await may_inspect_without_hooks()
+                  and await conversation.worker.enqueue_claim_recovery_attempt(saved.original.input_id).wait()):
+                claimed_recovery_input = saved.original.input_id
+                inspection_context, progress = describeForegroundRecovery(saved, view, session.messages)
+
+                def limit_reason(previous: int) -> str | None:
+                    nonlocal inspection_requests
+                    if saved.turns + previous >= context_manager.max_turns:
+                        return "已达最大轮数，无法继续只读核验。"
+                    if context_manager.budget_hard and session.overBudget():
+                        return "已达显式硬预算上限，无法继续只读核验。"
+                    inspection_requests = previous + 1
+                    return None
+
+                output("[只读接续] 正在核验现有文件和已保存的结果。")
+                accounting.accept(claimed_recovery_input)
+                active = True
+                try:
+                    with observationScope(sessionId=selected, identity="main", depth=0), spanScope("recovery-inspection"):
+                        inspection_report = await inspectRecovery(
+                            request=lambda opts, context: wrapRequest(streamChatResilient)(opts, env=env, context=context),
+                            options={**options, "model": session.model}, workspace=cwd,
+                            may_read_file=permissions.mayReadForRecovery, handoff=inspection_context, signal=cancelled,
+                            redact=conversation.redact, limit_reason=limit_reason,
+                        )
+                    if not cancelled.is_set():
+                        await recovery.recover()
+                finally:
+                    active = False
+                    accounting.bind(None)
+                reviewed_view = await conversation.background_view()
+                if (cancelled.is_set() or not permissions.canResumeAcceptedTask(claimed_recovery_input)
+                        or context_manager.budget_hard and session.overBudget()
+                        or verified_recovery(reviewed_view) is None):
+                    evidence = await recovery.startup_evidence() if conversation.blocked else ()
+                    if cancelled.is_set():
+                        reason = "本次自动接续已取消。"
+                    elif conversation.blocked:
+                        reason = "原操作或材料仍待核实，自动接续到此停止。"
+                    elif context_manager.budget_hard and session.overBudget():
+                        reason = "已达显式硬预算上限，自动接续到此停止。"
+                    elif not permissions.canResumeAcceptedTask(claimed_recovery_input):
+                        reason = "原任务授权已失效，自动接续到此停止。"
+                    else:
+                        reason = "原工具批缺少自动续跑所需的回执或恢复上下文，自动接续到此停止。"
+                    summary = f"{progress}\n{reason}\n[模型核验说明] {inspection_report}"
+                    await finish_recovery(claimed_recovery_input, summary)
+                    claimed_recovery_input = None
+                    output("[接续收尾] " + summary)
+                    if evidence:
+                        for evidence_line in evidence:
+                            output(evidence_line)
+                    else:
+                        output("输入 /recovery 可查看已保存的恢复记录。")
+                    return 130 if cancelled.is_set() else 74
         if conversation.blocked:
+            resume_on_open = False
             output("会话存在未决操作或缺失材料，已暂停模型执行。输入 /recovery 核对并明确处理，原操作不会自动重放。")
             for evidence_line in await recovery.startup_evidence():
                 output(evidence_line)
@@ -1642,21 +1764,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 messages.append({"role": "system", "content": directive})
             if messages != session.messages:
                 await conversation.replace_context(session, messages, reset_prompt=False)
-        hook_specs = []
-        if not args.no_hooks:
-            hook_refs = [HookFileRef(user_root / "hooks.json")]
-            if project_config_trusted:
-                hook_refs.append(HookFileRef(cwd / ".ruocun/hooks.json"))
-            hook_specs = await asyncio.to_thread(loadHooks, hook_refs)
-            if hook_specs:
-                ctx.toolHooks = HookRuntime(hook_specs, env, audit_dir=sessions_root / selected,
-                                            redact=conversation.redact)
-                prompt_hooks_enabled = bool(ctx.toolHooks.matching("UserPromptSubmit", RunCtx(str(cwd))))
-
-        def foreground_binding() -> str:
-            return recoveryBinding(account["key"], os.path.normcase(str(cwd)), session.model, account["provider"],
-                                   account["baseUrl"], profile_config.get("activeProfile"), permissions.getMode(),
-                                   permissions.getRules(), ctx.sandboxEnabled, long_task)
+        hook_specs = await read_hooks(project_config_trusted)
+        if hook_specs:
+            ctx.toolHooks = HookRuntime(hook_specs, env, audit_dir=task_directory, redact=conversation.redact)
+            prompt_hooks_enabled = bool(ctx.toolHooks.matching("UserPromptSubmit", RunCtx(str(cwd))))
         if broker is not None:
             checkpoint_enabled = readCheckpointEnabled(user_root / "settings.json",
                                                        cwd / ".ruocun/settings.json" if project_config_trusted else None)
@@ -1844,9 +1955,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if broker is not None:
             broker.on_cycle_mode = cycle_mode
         options["tools"] = api_tools()
-        context_manager = ContextManager(session, conversation, ctx, options, env, output,
-                                         request=request, cache_sink=cache_sink, permission_mode=permissions.getMode,
-                                         usage_report=accounting.report)
         accounting.changed = update_terminal_status if broker is not None else None
         background.subscribe(update_terminal_status)
         update_terminal_status()
@@ -2026,7 +2134,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         raise RuntimeError("Shell停止未确认，保留原运行记录。")
 
         async def run(signal_event: threading.Event, boundary: Callable[[], Awaitable[None]], generation: int) -> TurnResult:
-            nonlocal controlled_signal, recovered_batches
+            nonlocal controlled_signal, recovered_batches, claimed_recovery_input
             nonlocal active, cancelled, streamed, last_result, exit_code, preserve_pause, prompt_language
             assert scheduler is not None
             current_scheduler = scheduler
@@ -2035,10 +2143,23 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             first_recovered_request = bool(resumed_batches)
             if not account_available:
                 return TurnResult("failed", "缺少可用账户，请先配置账户。")
+            cancelled = ctx.signal = signal_event
+            if resumed_batches and claimed_recovery_input is None:
+                if signal_event.is_set() or not permissions.hasAcceptedTask(current_input_id):
+                    return TurnResult("cancelled", "自动接续已取消，已有结果保存在原会话。")
+                if not await conversation.worker.enqueue_claim_recovery_attempt(current_input_id).wait():
+                    return TurnResult("failed", "自动接续次数已使用，已有结果保存在原会话。")
+                claimed_recovery_input = current_input_id
+            if resumed_batches and (signal_event.is_set() or not permissions.hasAcceptedTask(current_input_id)):
+                summary = "自动接续已取消，已有结果保存在原会话。"
+                assert claimed_recovery_input is not None
+                await finish_recovery(claimed_recovery_input, summary)
+                claimed_recovery_input = None
+                output("[接续收尾] " + summary)
+                return TurnResult("cancelled", summary)
             if terminal_session and (language := getLang()) != prompt_language:
                 await refresh_system_prompt()
                 prompt_language = language
-            cancelled = ctx.signal = signal_event
             controlled_sources.clear()
             preserve_pause = False
             active, streamed = True, False
@@ -2256,6 +2377,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 finally:
                     active = False
             last_result = result
+            if resumed_batches and claimed_recovery_input is not None:
+                summary = ("原回合已继续完成，结果保存在原会话。" if result.status == "complete" else
+                           f"原回合未能继续完成，已有结果保存在原会话。{result.error or ''}")
+                await finish_recovery(claimed_recovery_input, summary)
+                output("[接续收尾] " + summary)
+                claimed_recovery_input = None
             if broker is not None:
                 await broker.drain_render()
             elif streamed:
@@ -2341,11 +2468,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             raise CliError("Deck 托管桥未启动，请检查本地面板配置。")
         if managed_deck:
             scheduler.subscribe(lambda _status: deck_stop.set() if conversation.blocked else None)
-        if (args.resume and not args.prompt and not managed_deck and account_available
-                and conversation.was_running_at_open and not recovery_needed_decision and not conversation.blocked
-                and ctx.toolHooks is None and not background.running() and background.recoveredWait is None):
+        if resume_on_open and not cancelled.is_set():
+            if claimed_recovery_input is not None:
+                await recovery.recover()
             view = await conversation.worker.load_recovery_view()
-            candidate = recoverForegroundBatch(view, session.messages, foreground_binding(), context_manager.max_turns)
+            candidate = None if cancelled.is_set() else verified_recovery(view)
             if candidate is not None:
                 original, turns = candidate
                 if permissions.resumeAcceptedTask(original.input_id):
@@ -2353,8 +2480,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     original_content = originalInput(original.payload)
                     current_original = conversation.redact(original_content) if isinstance(original_content, str) else None
                     accounting.accept(current_input_id)
-                    recovered_batches = turns
+                    recovered_batches = turns + inspection_requests
                     output("[自动恢复] 恢复证据齐备，继续未完成的回合。")
+        if claimed_recovery_input is not None and (not recovered_batches or cancelled.is_set()):
+            summary = "只读核验后恢复条件发生变化。自动接续已停止，已有结果保存在原会话。"
+            await finish_recovery(claimed_recovery_input, summary)
+            claimed_recovery_input = None
+            output("[接续收尾] " + summary)
+            if conversation.blocked:
+                for evidence_line in await recovery.startup_evidence():
+                    output(evidence_line)
+            return 130 if cancelled.is_set() else 74
         await scheduler.recover(conversation.foreground_state, resume_turn=bool(recovered_batches))
         output(f"RuoCun · {session.model}\n会话：{selected}\n目录：{cwd}")
         if controlled_learning:

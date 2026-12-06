@@ -304,6 +304,9 @@ class PermissionRuntime:
         self._task, self._pendingTask = self._pendingTask, None
         return True
 
+    def canResumeAcceptedTask(self, input_id: str) -> bool:
+        return self._pendingTask is not None and self._pendingTask.active and self._pendingTask.input_id == input_id
+
     def hasAcceptedTask(self, input_id: str) -> bool:
         return bool(input_id and self._task.active and self._task.input_id == input_id)
 
@@ -312,12 +315,21 @@ class PermissionRuntime:
         if not relative_path or Path(relative_path).is_absolute():
             return False
         absolute = self.cwd / relative_path
+        rules = self.getRules()
+        # Windows 文件路径不区分大小写。恢复核验对 ask/deny 同时比较规范路径拼法。
+        restrictions = [parseRule(rule) for decision in ("ask", "deny") for rule in rules[decision]]
         for path in (relative_path, str(absolute)):
             raw = json.dumps({"path": path})
             identity = toCcIdentity("Read", raw)
             if (requiresCredentialApproval("Read", raw, self.cwd) or identity is None
-                    or evaluate(self.getRules(), identity) in {"ask", "deny"}):
+                    or evaluate(rules, identity) in {"ask", "deny"}):
                 return False
+            if os.name == "nt":
+                normalized: CallIdentity = {"ccTool": "Read", "value": path.replace("\\", "/").casefold()}
+                if any(ruleMatches({"tool": "Read", "specifier": rule["specifier"].replace("\\", "/").casefold()},
+                                   normalized) for rule in restrictions
+                       if rule["tool"] == "Read" and "specifier" in rule):
+                    return False
         effect = FileEffect.for_tool("Read", json.dumps({"path": str(absolute)}), self.cwd)
         return effect is not None and (self._pendingTask is None or not self._pendingTask.blocks(effect))
 

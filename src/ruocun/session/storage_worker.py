@@ -198,6 +198,12 @@ class StorageWorker:
         saved = copy.deepcopy(marker)
         return self._enqueue_write(lambda port, owner: port.mark_foreground_recovery(owner, saved))
 
+    def enqueue_claim_recovery_attempt(self, input_id: str) -> OperationHandle[bool]:
+        return self._enqueue_write(lambda port, owner: port.claim_recovery_attempt(owner, input_id))
+
+    def enqueue_finish_recovery_attempt(self, input_id: str, summary: str) -> OperationHandle[None]:
+        return self._enqueue_write(lambda port, owner: port.finish_recovery_attempt(owner, input_id, summary))
+
     def enqueue_result_and_event(
         self, tool_ref: ToolRef, result: ToolResult,
         run_update: RunRecord | None, event: OutboxEvent | None,

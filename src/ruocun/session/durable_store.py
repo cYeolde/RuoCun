@@ -42,6 +42,7 @@ from .contract import (
     OwnerConflictError,
     OwnerFencedError,
     ProcessIdentity,
+    RecoveryAttempt,
     RecoveryDecision,
     RecoveryReceipt,
     RecoveryView,
@@ -172,6 +173,19 @@ def _put_meta(con: "sqlite3.Connection", key: str, value: Any) -> None:
         "ON CONFLICT(key) DO UPDATE SET json=excluded.json",
         (key, _dumps(value)),
     )
+
+
+def _recovery_attempt_key(input_id: str) -> str:
+    return "foreground_recovery_attempt:" + input_id
+
+
+def _decode_recovery_attempt(input_id: str, saved: Any) -> RecoveryAttempt:
+    if isinstance(saved, dict) and type(saved.get("owner_epoch")) is int:
+        if saved.get("state") == "claimed" and saved.get("summary") is None:
+            return RecoveryAttempt(input_id, "claimed")
+        if saved.get("state") == "finished" and isinstance(saved.get("summary"), str):
+            return RecoveryAttempt(input_id, "finished", saved["summary"])
+    raise CorruptDatabaseError("自动接续记录格式无效。")
 
 
 def _decode_process_identity(data: dict[str, Any]) -> ProcessIdentity:
@@ -879,6 +893,44 @@ class DurableStore:
             if any(_read_tool(con, ToolRef("main", call_id)) is not None for call_id in marker["calls"]):
                 return
             _put_meta(con, "foreground_recovery", {**marker, "owner_epoch": owner.owner_epoch})
+
+        self._atomic(owner, body)
+
+    def claim_recovery_attempt(self, owner: DbOwner, input_id: str) -> bool:
+        """先持久化占用原输入的唯一一次自动接续，再允许运行。"""
+        def body(con: "sqlite3.Connection") -> bool:
+            marker = _read_meta(con, "foreground_recovery")
+            raw = _read_meta(con, "checkpoint")
+            if (not isinstance(marker, dict) or marker.get("input") != input_id
+                    or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
+                    or not isinstance(raw, dict)):
+                return False
+            checkpoint = _decode_checkpoint(raw)
+            latest = next((entry for entry in reversed(checkpoint.accepted_inputs)
+                           if entry.state == "consumed"), None)
+            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                return False
+            key = _recovery_attempt_key(input_id)
+            if con.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone() is not None:
+                return False
+            _put_meta(con, key, {"state": "claimed", "owner_epoch": owner.owner_epoch})
+            return True
+
+        return self._atomic(owner, body)
+
+    def finish_recovery_attempt(self, owner: DbOwner, input_id: str, summary: str) -> None:
+        """存储接续摘要，保留原工具记录及已经使用的尝试次数。"""
+        def body(con: "sqlite3.Connection") -> None:
+            key = _recovery_attempt_key(input_id)
+            saved = _read_meta(con, key)
+            if not isinstance(saved, dict) or saved.get("owner_epoch") != owner.owner_epoch:
+                raise StoreError("自动接续没有匹配的执行所有者。")
+            attempt = _decode_recovery_attempt(input_id, saved)
+            if attempt.state == "finished":
+                if attempt.summary != summary:
+                    raise StoreError("自动接续收尾与已保存摘要不一致。")
+                return
+            _put_meta(con, key, {**saved, "state": "finished", "summary": summary})
 
         self._atomic(owner, body)
 
@@ -1598,6 +1650,12 @@ class DurableStore:
                 _decode_checkpoint(checkpoint_raw)
                 if isinstance(checkpoint_raw, dict) else None
             )
+            marker = _read_meta(con, "foreground_recovery")
+            attempt = None
+            if isinstance(marker, dict) and isinstance(input_id := marker.get("input"), str):
+                saved = _read_meta(con, _recovery_attempt_key(input_id))
+                if saved is not None:
+                    attempt = _decode_recovery_attempt(input_id, saved)
             return RecoveryView(
                 owner=owner,
                 checkpoint=checkpoint,
@@ -1606,7 +1664,8 @@ class DurableStore:
                 pending_events=tuple(_pending_events(con)),
                 missing_attachments=tuple(self._missing_attachments(con)),
                 decisions=tuple(_loads(row[0]) for row in con.execute("SELECT json FROM decisions ORDER BY rowid")),
-                foreground_recovery=_read_meta(con, "foreground_recovery"),
+                foreground_recovery=marker,
+                recovery_attempt=attempt,
             )
 
         return transaction(con, read, readonly=True)

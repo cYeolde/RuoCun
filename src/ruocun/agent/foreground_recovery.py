@@ -6,9 +6,11 @@ import hashlib
 import hmac
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from ..session.contract import AcceptedInput, RecoveryView
+from ..session.inputs import isHumanSubmission, originalInput
 from ..session.messages import projectToolResult
 
 
@@ -17,14 +19,22 @@ def recoveryBinding(key: str, *settings: Any) -> str:
     return hmac.new(key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
-def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]], binding: str,
-                           max_turns: float) -> tuple[AcceptedInput, int] | None:
+@dataclass(frozen=True)
+class ForegroundRecovery:
+    original: AcceptedInput
+    turns: int
+    latest: int
+    calls: list[str]
+    owner_epoch: int
+
+
+def matchForegroundRecovery(view: RecoveryView, messages: Sequence[dict[str, Any]],
+                            binding: str) -> ForegroundRecovery | None:
     marker = view.foreground_recovery
-    if (not isinstance(marker, dict) or marker.get("binding") != binding or view.pending_events
-            or view.missing_attachments or any(run.status == "unknown" for run in view.runs)):
+    if not isinstance(marker, dict) or marker.get("binding") != binding or view.checkpoint is None:
         return None
-    turns, calls = marker.get("turns"), marker.get("calls")
-    if type(turns) is not int or not 0 < turns < max_turns or not isinstance(calls, list) or not calls:
+    turns, calls, epoch = marker.get("turns"), marker.get("calls"), marker.get("owner_epoch")
+    if type(turns) is not int or turns <= 0 or type(epoch) is not int or not isinstance(calls, list) or not calls:
         return None
     if not all(isinstance(call, str) for call in calls) or len(set(calls)) != len(calls):
         return None
@@ -35,6 +45,20 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
     assistant_calls = messages[latest].get("tool_calls", [])
     if [call.get("id") for call in assistant_calls] != calls:
         return None
+    original = next((item for item in reversed(view.checkpoint.accepted_inputs) if item.state == "consumed"), None)
+    if original is None or original.input_id != marker.get("input") or not isHumanSubmission(original.payload):
+        return None
+    return ForegroundRecovery(original, turns, latest, calls, epoch)
+
+
+def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]], binding: str,
+                           max_turns: float) -> tuple[AcceptedInput, int] | None:
+    saved = matchForegroundRecovery(view, messages, binding)
+    if (saved is None or saved.turns >= max_turns or view.pending_events or view.missing_attachments
+            or any(run.status == "unknown" for run in view.runs)):
+        return None
+    calls, latest = saved.calls, saved.latest
+    assistant_calls = messages[latest].get("tool_calls", [])
     records = {record.tool_ref.tool_call_id: record for record in view.tool_records if record.tool_ref.scope == "main"}
     runs = {run.run_ref: run for run in view.runs}
     supported = False
@@ -44,7 +68,7 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
         script = fn.get("arguments")
         if (record is None or record.intent is None or record.state != "result_committed"
                 or record.result is None or record.decision_ref is not None or record.name != fn.get("name")
-                or record.intent.owner_epoch != marker.get("owner_epoch") or not isinstance(script, str)
+                or record.intent.owner_epoch != saved.owner_epoch or not isinstance(script, str)
                 or hashlib.sha256(script.encode("utf-8")).hexdigest() != record.intent.args_digest):
             return None
         if record.name in {"Write", "Edit"}:
@@ -68,8 +92,33 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
         result = records[call].result
         if result is None or projected[call].get("content") != projectToolResult(result, call).get("content"):
             return None
-    checkpoint = view.checkpoint
-    if checkpoint is None:
-        return None
-    latest_input = next((item for item in reversed(checkpoint.accepted_inputs) if item.state == "consumed"), None)
-    return (latest_input, turns) if latest_input is not None and latest_input.input_id == marker.get("input") else None
+    return saved.original, saved.turns
+
+
+def describeForegroundRecovery(saved: ForegroundRecovery, view: RecoveryView,
+                               messages: Sequence[dict[str, Any]]) -> tuple[str, str]:
+    """从原任务的已保存工具记录提取有限交接信息。"""
+    requested = originalInput(saved.original.payload)
+    if isinstance(requested, list):
+        requested = "\n".join(str(part.get("text", "")) for part in requested if part.get("type") == "text")
+    first = next((index for index in range(saved.latest, -1, -1) if messages[index].get("role") == "user"), 0)
+    batch_ids = {call.get("id") for message in messages[first:saved.latest + 1]
+                 for call in message.get("tool_calls", [])}
+    records = [record for record in view.tool_records
+               if record.tool_ref.scope == "main" and record.tool_ref.tool_call_id in batch_ids]
+    completed = [record for record in records if record.state == "result_committed" and record.result is not None]
+    progress = f"原回合已保存 {len(completed)} 条工具结果。"
+    if completed:
+        progress += " 涉及工具：" + "、".join(sorted({record.name for record in completed})) + "。"
+    lines = [f"原任务：{requested[:4000]}", progress]
+    for record in completed[-6:]:
+        assert record.result is not None
+        content = projectToolResult(record.result, record.tool_ref.tool_call_id).get("content", "")
+        lines.append(f"已保存 {record.name} 的回执：{str(content)[:850]}")
+    for record in [item for item in records if item.state != "result_committed"][-8:]:
+        path = str((record.file_evidence or {}).get("relative_path", ""))[:500]
+        reason = (record.file_observation or {}).get("reason", "执行结果待核实。")
+        lines.append(f"未决 {record.name} {path}：{reason}")
+    if view.missing_attachments:
+        lines.append("原任务有缺失的附件。")
+    return "\n".join(lines), progress

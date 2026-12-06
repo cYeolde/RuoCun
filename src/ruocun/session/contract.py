@@ -333,6 +333,15 @@ class RecoveryReceipt:
 
 
 @dataclass(frozen=True)
+class RecoveryAttempt:
+    """原输入的一次自动接续。已占用的次数在进程退出后仍然有效。"""
+
+    input_id: str
+    state: Literal["claimed", "finished"]
+    summary: str | None = None
+
+
+@dataclass(frozen=True)
 class RecoveryView:
     """从同一一致视图读取可恢复的检查点、执行和待处理信息。"""
 
@@ -344,6 +353,7 @@ class RecoveryView:
     missing_attachments: tuple[str, ...]
     decisions: tuple[dict[str, Any], ...] = ()
     foreground_recovery: dict[str, Any] | None = None
+    recovery_attempt: RecoveryAttempt | None = None
 
 
 @dataclass(frozen=True)
@@ -402,6 +412,10 @@ class StoragePort(Protocol):
                                 observation: dict[str, str]) -> None: ...
 
     def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None: ...
+
+    def claim_recovery_attempt(self, owner: DbOwner, input_id: str) -> bool: ...
+
+    def finish_recovery_attempt(self, owner: DbOwner, input_id: str, summary: str) -> None: ...
 
     def commit_result_and_event(
         self,
@@ -532,6 +546,7 @@ __all__ = [
     "checkpoint_operation_id",
     "checkpoint_request_digest",
     "RecoveryView",
+    "RecoveryAttempt",
     "RecoveryDecision",
     "RecoveryReceipt",
     "RuntimeRecord",

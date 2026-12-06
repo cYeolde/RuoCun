@@ -191,6 +191,9 @@ class RecoveryController:
                 'decisions': list(view.decisions),
                 'blocked': self.conversation.blocked,
             }
+            if (attempt := view.recovery_attempt) is not None:
+                report['automaticContinuation'] = {'inputId': attempt.input_id, 'state': attempt.state,
+                                                   'summary': attempt.summary}
             return self.conversation.redact(json.dumps(report, ensure_ascii=False, indent=2)) + (
                 '\n核实未决工具：/recovery resolve <scope> <toolCallId> <说明>'
                 '\n核实执行：/recovery decide <taskId> <completed|failed|canceled> <证据>'
