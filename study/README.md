@@ -27,6 +27,8 @@
 
 后续章节讲解约定：先说本章解决什么问题，再给出时序流程并沿流程口述；面经保留原题全文，答案覆盖判断、处理和验证；指出设计取舍，区分上游实现与本 fork 的改进。
 
+[第 12 章 · 子代理](chapters/12-subagents.md)：按分工、派发、通信、报告与验收解释，包含面经原题和工作树/报告的设计评议。
+
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 
 ## 一条请求如何穿过系统
