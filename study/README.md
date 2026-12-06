@@ -37,6 +37,8 @@
 
 [第 15 章 · 前缀缓存](chapters/15-prefix-cache.md)：按请求布局、服务复用、用量核对与成本统计解释，保留面经原题，指出未知用量及 TTL 诊断的问题。
 
+[第 16 章 · 记忆使用](chapters/16-memory-use.md)：对应简历的长期记忆能力，区分正文版本与来源版本、召回候选与当前验证，包含原题面经及设计评议。
+
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 
 ## 一条请求如何穿过系统
