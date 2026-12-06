@@ -1245,6 +1245,11 @@ class DurableStore:
         return transaction(self._require_con(), lambda: read_archive(
             self._require_con(), scope, identity, offset=offset, limit=limit), readonly=True)
 
+    def archive_query(self, request: dict[str, Any], scope: str = "main") -> dict[str, Any]:
+        from .archive_query import query_archive
+        return transaction(self._require_con(), lambda: query_archive(
+            self._require_con(), self._session_id, scope, request), readonly=True)
+
     def archive_export(self, scope: str = "main", *, offset: int = 0, limit: int = 100,
                        versions: bool = False) -> dict[str, Any]:
         from .archive import export_archive

@@ -145,6 +145,9 @@ class _Journal:
         return await self.owner.conversation.worker.archive_read(identity, self.record.run_ref.run_id,
                                                                   offset=offset, limit=limit)
 
+    async def archive_query(self, request: dict[str, Any]) -> dict[str, Any]:
+        return await self.owner.conversation.worker.archive_query(request, self.record.run_ref.run_id)
+
     async def replace_context(self, session: Session, messages: list[dict[str, Any]], *, reset_prompt: bool = True) -> None:
         await self.owner._save(self.execution, messages)
         session.messages = messages

@@ -694,6 +694,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     async def read_current_archive(identity: str, offset: int, limit: int) -> dict[str, Any]:
         return await conversation.worker.archive_read(identity, offset=offset, limit=limit)
     ctx.archiveRead = read_current_archive
+    async def query_current_archive(request: dict[str, Any]) -> dict[str, Any]:
+        return await conversation.worker.archive_query(request)
+    ctx.archiveQuery = query_current_archive
     async def refresh_system_prompt(*, sanitize: bool = False) -> None:
         history = sanitizeHistoryForResume(session.messages) if sanitize else session.messages
         prompt = system_prompt(session.model)

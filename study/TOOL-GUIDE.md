@@ -37,7 +37,7 @@
 | `EnterPlanMode` / `ExitPlanMode` | 切换只读规划和执行状态；派发时会重查当前模式。 |
 | `AskUserQuestion` / `SendUserMessage` / `NotifyUser` | 询问用户 / 向终端发正文或附件 / 发尽力而为的终端提示。 |
 | `MemoryRead` / `MemoryWrite` | 读取或写入长期记忆；旧记忆需要核对当前项目事实。 |
-| `ArchiveRead` | 从会话归档取原始记录，不是重新执行旧工具。 |
+| `ArchiveRead` | 从当前范围归档取原始记录；本 fork 支持 list/search 找 ID，messages/groups 完整消息或调用组分页，text 保留字符分页。不会重跑旧工具。 |
 | `EnterWorktree` / `ExitWorktree` | 进入或退出隔离工作树；目录变化影响后续相对路径。 |
 | `CronCreate` / `CronDelete` / `CronList` / `Schedule` | 在支持的平台管理系统日程或调度；与只在当前会话运行的 `/loop` 不同。 |
 

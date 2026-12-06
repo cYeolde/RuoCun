@@ -101,6 +101,7 @@ class ToolContext:
     extractFromPage: Callable[[str, str], Awaitable[str]] | None = None
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
+    archiveQuery: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)

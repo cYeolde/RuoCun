@@ -339,6 +339,9 @@ class StorageWorker:
                            limit: int = 4096) -> dict[str, Any]:
         return cast(dict[str, Any], await self._archive_read("archive_read", identity, scope, offset=offset, limit=limit))
 
+    async def archive_query(self, request: dict[str, Any], scope: str = "main") -> dict[str, Any]:
+        return cast(dict[str, Any], await self._archive_read("archive_query", request, scope))
+
     async def archive_export(self, scope: str = "main", *, offset: int = 0, limit: int = 100,
                              versions: bool = False) -> dict[str, Any]:
         return cast(dict[str, Any], await self._archive_read("archive_export", scope, offset=offset, limit=limit, versions=versions))

@@ -31,7 +31,7 @@
 
 [第 13 章 · 上下文压缩](chapters/13-context-compaction.md)：按预算、日志裁剪、配对切点、摘要和提交解释，保留面经原题并说明估算及摘要的局限。
 
-[第 14 章 · 归档回查](chapters/14-archive-retrieval.md)：从摘要找回原话，再核对调用与结果，包含面经原题及分页、检索的设计评议。
+[第 14 章 · 归档回查](chapters/14-archive-retrieval.md)：包含面经原题；本 fork 已为 ArchiveRead 增加范围内索引/字面搜索及完整消息/调用组分页。
 
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 

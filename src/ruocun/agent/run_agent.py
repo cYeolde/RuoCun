@@ -129,6 +129,9 @@ class _AgentJournal:
         return await self.conversation.worker.archive_read(identity, self.record.run_ref.run_id,
                                                             offset=offset, limit=limit)
 
+    async def archive_query(self, request: dict[str, Any]) -> dict[str, Any]:
+        return await self.conversation.worker.archive_query(request, self.record.run_ref.run_id)
+
     async def model_boundary(self) -> None:
         if self.recoverable or self.foreground is not None:
             session = self.prepared.session
@@ -330,7 +333,7 @@ def prepareAgentRun(
                         subagentDepth=parent_ctx.subagentDepth + 1, runAgent=None, forkToolSnapshot=None,
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,
                         sendToTask=None, resumeAgent=None, messageParent=None,
-                        archiveRead=None,
+                        archiveRead=None, archiveQuery=None,
                         setMode=None if mode == "plan" else permit.setMode, askChoice=None,
                         requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
                         getShellPlan=permit.getShellPlan,
@@ -386,6 +389,7 @@ async def runPreparedAgent(
             yield
 
     prepared.ctx.archiveRead = getattr(journal, "archive_read", None)
+    prepared.ctx.archiveQuery = getattr(journal, "archive_query", None)
     context = ContextManager(prepared.session, cast(ContextJournal, journal), prepared.ctx,
                              prepared.options, dict(prepared.env), lambda _message: None,
                              request=request or request_model, permission_mode=permit.getMode)
