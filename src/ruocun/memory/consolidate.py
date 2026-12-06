@@ -8,15 +8,17 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from threading import Event
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict
 
 from ..client.types import StreamChatOptions
 from ..tools.types import ToolRejected
+from .coordination import memoryLease
 from .distill import ModelCall
 from .memory_audit import ConsolidationAudit
 from .secrets import findSecrets
 from .store import MemoryEntry, MemoryStore, dedupKey, slug
-from .types import Memory, MemoryType, Scope, newMemory
+from .types import Memory, Scope
+from .validate import validateMemory
 
 
 class CanonicalMemory(TypedDict):
@@ -161,7 +163,8 @@ def _canonical(
     return replace(base, name=name, title=proposal["title"] or base.title, text=proposal["text"],
                    created=base.created if existing else today, lastUsed=today,
                    importance=max(base.importance, importance) if existing else importance,
-                   confidence=confidence, uses=base.uses + 1 if existing else 0)
+                   confidence=confidence, uses=base.uses,
+                   revision=base.revision + 1 if existing else 1)
 
 
 def _cancelled(signal: Event | None) -> bool:
@@ -197,22 +200,28 @@ async def applyConsolidationPlan(
                 continue
             base = expected.memory if expected is not None else targets[0].memory
         else:
-            # 计划中的旧记录均未解析到时，仍可按计划独立新增一条。
-            if expected is not None or name in used or any(
-                entry.memory.name == name or dedupKey(entry.memory) == name for entry in current.values()
-            ):
-                continue
-            kind = proposal.get("type", "user")
-            if kind not in ("user", "feedback", "semantic", "procedural", "episodic"):
-                kind = "user"
-            base = newMemory(name=name, text=proposal["text"], type=cast(MemoryType, kind), today=today)
+            # Consolidation cannot invent a fact absent from the claimed input.
+            continue
         anchors = targets + ([expected] if expected is not None else [])
         identity = _origin(base)
         if any(entry.memory.locked or _origin(entry.memory) != identity or entry.memory.name in used
                or current.get(entry.memory.name) != entry for entry in anchors):
             continue
+        if any(entry.memory.applicability != base.applicability or entry.memory.trust != base.trust
+               for entry in anchors):
+            continue
+        if any([await validateMemory(entry.memory, store.cwd, today) in {"changed", "stale"}
+                for entry in anchors]):
+            continue
         canonical = _canonical(proposal, expected.memory.name if expected is not None else name, base, today,
                                existing=expected is not None)
+        deadlines = [entry.memory.validUntil for entry in anchors if entry.memory.validUntil]
+        canonical = replace(canonical,
+            parents=tuple(dict.fromkeys(parent for entry in anchors
+                                        for parent in (entry.memory.name, *entry.memory.parents)))[:64],
+            evidence=tuple(dict.fromkeys(proof for entry in anchors for proof in entry.memory.evidence))[:32],
+            fingerprints=tuple(dict.fromkeys(proof for entry in anchors for proof in entry.memory.fingerprints))[:32],
+            validUntil=min(deadlines) if deadlines else None)
         fields = (canonical.title, canonical.text, *identity)
         if any(value and findSecrets(value) for value in fields):
             continue
@@ -232,7 +241,7 @@ async def applyConsolidationPlan(
     return AppliedConsolidation(len(reasons), superseded, reasons)
 
 
-async def maybeConsolidate(
+async def _maybeConsolidate(
     store: MemoryStore, scope: Scope, *, today: str, now: int, options: StreamChatOptions, call: ModelCall,
     signal: Event | None = None, onAudit: Callable[[ConsolidationAudit], None] | None = None,
 ) -> None:
@@ -241,7 +250,8 @@ async def maybeConsolidate(
         return
     cfg = consolidationCfg(scope)
     try:
-        existing = await store.loadNative(scope)
+        existing = [entry for entry in await store.loadNative(scope)
+                    if scope != "knowledge" or entry.memory.origin == store.projectId]
         if len(existing) < cfg.min or _cancelled(signal):
             return
         last = await store.readConsolidationMarker(scope)
@@ -256,5 +266,19 @@ async def maybeConsolidate(
         await store.writeConsolidationMarker(scope, now, signal=signal)
         if onAudit is not None:
             onAudit({"scope": scope, "groups": result.merged, "superseded": result.superseded, "reasons": result.reasons})
+    except ToolRejected:
+        return
+
+
+async def maybeConsolidate(
+    store: MemoryStore, scope: Scope, *, today: str, now: int, options: StreamChatOptions, call: ModelCall,
+    signal: Event | None = None, onAudit: Callable[[ConsolidationAudit], None] | None = None,
+) -> None:
+    # Separate lease: model inference never holds the file mutation lock.
+    # Non-blocking acquisition avoids stalling the UI when another host is working.
+    try:
+        with memoryLease(store._writable(scope), ".consolidation.lock", blocking=False):
+            await _maybeConsolidate(store, scope, today=today, now=now, options=options,
+                                   call=call, signal=signal, onAudit=onAudit)
     except ToolRejected:
         return

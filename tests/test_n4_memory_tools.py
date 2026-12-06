@@ -1,6 +1,7 @@
 """Frozen MemoryRead and MemoryWrite tests against native Markdown files."""
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -25,19 +26,20 @@ def memory(tmp_path):
 
 @pytest.mark.parametrize(("query", "name", "text", "scope", "kind", "importance", "expected"), [
     ("emoji-skLabelNode-显示问号", "emoji-skLabelNode-显示问号", "emoji 用 SKLabelNode 会显示?,需 UIGraphicsImageRenderer",
-     "project", "procedural", 8, "[procedural·重8·命中0]\nemoji 用 SKLabelNode 会显示?,需 UIGraphicsImageRenderer"),
+     "project", "procedural", 8, "emoji 用 SKLabelNode 会显示?,需 UIGraphicsImageRenderer"),
     ("选项式", "用户偏好选项式引导", "用户偏好结构化选项,而非开放式提问", "user", "user", 5, "结构化选项"),
     ("立体声 crash", "avaudioengine-format-nil", "AVAudioEngine 用 format:nil 会自动协商为立体声,单声道 buffer 会 crash",
      "knowledge", "procedural", 5, "AVAudioEngine"),
     ("跨项目技术", "k1", "知识库里的跨项目技术事实", "knowledge", "procedural", 5, "知识库里的跨项目"),
-    ("完全无关的量子物理", None, "", "project", "semantic", 5, "(暂无记忆)"),
+    ("完全无关的量子物理", None, "", "project", "semantic", 5, "未找到"),
 ])
 def test_source_memory_read_exact_partial_and_across_scopes(memory, query, name, text, scope, kind, importance, expected):
     store, read, _, ctx, _ = memory
 
     async def scenario():
         if name is not None:
-            await store.upsert(scope, newMemory(name=name, text=text, type=kind, today="2026-06-18", importance=importance))
+            await store.upsert(scope, replace(newMemory(name=name, text=text, type=kind,
+                today="2026-06-18", importance=importance), trust="explicit"))
         assert expected in await read.handler({"query": query}, ctx)
 
     asyncio.run(scenario())
@@ -59,7 +61,7 @@ def test_procedural_write_records_knowledge_source_hash(memory):
     file, = (user / "knowledge").glob("*.md")
     saved = file.read_text(encoding="utf-8")
     assert "type: procedural" in saved and "source: package.json" in saved
-    assert "sourceHash: " in saved and "origin: project" in saved
+    assert "sourceHash: " in saved and f"origin: {store.projectId}" in saved
 
 
 @pytest.mark.parametrize("same_title", [True, False])

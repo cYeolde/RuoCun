@@ -290,6 +290,28 @@ class Conversation:
                 session.lastPromptTokens = None
                 session.lastSentLength = 0
 
+    async def refresh_memory_context(self, session: Session, messages: list[dict[str, Any]]) -> None:
+        """Refresh memory instructions and redact old memory views with provenance."""
+        from ..memory.context_view import memoryRewrite
+        async with self._checkpoint_lock:
+            self._require_paired(session)
+            original = session.messages
+            if len(messages) != len(original) or messages[0].get("role") != "system":
+                raise ValueError("记忆刷新不能改变消息位置或系统角色。")
+            calls = {call.get("id") for message in original if message.get("role") == "assistant"
+                     for call in message.get("tool_calls", [])
+                     if call.get("function", {}).get("name") == "MemoryRead"}
+            for before, after in zip(original, messages, strict=True):
+                if before == after or before.get("role") == after.get("role") == "system":
+                    continue
+                if not (before.get("role") == after.get("role") == "tool"
+                        and before.get("tool_call_id") == after.get("tool_call_id") in calls):
+                    raise ValueError("记忆刷新不能改写用户输入或其他工具回执。")
+            candidate = copy.deepcopy(messages)
+            await self._commit(session, candidate, self._accepted_inputs,
+                               archive_rewrite=memoryRewrite(original, candidate))
+            session.messages = candidate
+
     @staticmethod
     def _context_rewrite(original: list[dict[str, Any]], messages: list[dict[str, Any]]) -> ArchiveRewrite | None:
         """为已核验的上下文修改保留消息位置和对象身份，文字相同的消息各自记录。"""

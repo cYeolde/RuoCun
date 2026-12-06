@@ -17,11 +17,12 @@ from typing import Any
 
 from ..client.types import ChatMessage, StreamChatOptions
 from ..memory.distill import ModelCall, isCatalogNoise
-from ..memory.hash import contentHash
+from ..memory.identity import checkoutRoot
 from ..memory.secrets import findSecrets
 from ..memory.store import MemoryEntry, MemoryStore, slug
-from ..memory.types import newMemory
+from ..memory.types import EvidenceRef, SourceFingerprint, newMemory
 from ..memory.validate import hashMemorySource
+from ..tools.types import ToolRejected
 from .reflect_persist import ReflectApplied
 from .runtime_context import isRuntimeContext
 
@@ -136,7 +137,7 @@ def _validation_command(command: str) -> bool:
     return False
 
 
-def _evidence(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
+def _evidence(messages: Sequence[ChatMessage], *, includeFailed: bool = False) -> list[dict[str, Any]]:
     start = next((index for index in range(len(messages) - 1, -1, -1)
                   if messages[index].get("role") == "user" and not isRuntimeContext(messages[index])), None)
     if start is None:
@@ -144,7 +145,8 @@ def _evidence(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
     user = _text(messages[start])
     evidence: list[dict[str, Any]] = []
     if user.strip() and not findSecrets(user):
-        evidence.append({"id": "u0", "kind": "user", "text": user[:3000], "cue": bool(_CUES.search(user))})
+        evidence.append({"id": "u0", "kind": "user", "text": user[:3000], "cue": bool(_CUES.search(user)),
+                         "message_ref": "sha256:" + hashlib.sha256(user.encode()).hexdigest()})
     calls: dict[str, dict[str, Any]] = {}
     used: set[str] = set()
     background: dict[str, str] = {}
@@ -169,6 +171,7 @@ def _evidence(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
         if not text or findSecrets(text):
             continue
         item: dict[str, Any] = {"id": f"t{index}", "tool_call_id": identity, "tool": name, "position": index}
+        item["message_ref"] = "sha256:" + hashlib.sha256(text.encode()).hexdigest()
         if name in {"Read", "Write", "Edit"}:
             path = arguments.get("path", arguments.get("file_path"))
             if isinstance(path, str) and path and len(path) <= 256 and not findSecrets(path):
@@ -180,15 +183,18 @@ def _evidence(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
                 continue
             if registered := _BACKGROUND.match(text):
                 background[registered[1]] = command
-            if _validation_command(command) and _successful(text):
-                item.update(kind="validation", command=command, text=text[-3000:])
+            known = bool(_EXIT.findall(text)) and not any(marker in text for marker in (
+                "执行结果未确认", "outcome_unknown", "[已中断"))
+            if _validation_command(command) and (_successful(text) or includeFailed and known):
+                item.update(kind="validation", command=command, text=text[-3000:], passed=_successful(text))
                 evidence.append(item)
         elif name == "BashOutput":
             run = arguments.get("id")
             command = background.get(run) if isinstance(run, str) else None
             if (command and _validation_command(command)
-                    and text.startswith(("状态:exited", "Status: exited")) and _successful(text)):
-                item.update(kind="validation", command=command, text=text[-3000:])
+                    and text.startswith(("状态:exited", "Status: exited"))
+                    and (_successful(text) or includeFailed and bool(_EXIT.findall(text)))):
+                item.update(kind="validation", command=command, text=text[-3000:], passed=_successful(text))
                 evidence.append(item)
     return evidence
 
@@ -216,6 +222,7 @@ def _packet(messages: Sequence[ChatMessage], existing: Sequence[Mapping[str, str
 
 
 def _relative_source(cwd: Path, source: str) -> str | None:
+    root = checkoutRoot(cwd)
     relative = Path(source)
     if (".." in relative.parts or not relative.parts
             or any(part in {".ruocun", ".git"} for part in relative.parts)
@@ -223,12 +230,12 @@ def _relative_source(cwd: Path, source: str) -> str | None:
         return None
     path = relative if relative.is_absolute() else cwd / relative
     try:
-        if (path.absolute() != path.resolve() or not path.resolve().is_relative_to(cwd.resolve())
+        if (path.absolute() != path.resolve() or not path.resolve().is_relative_to(root)
                 or not path.is_file() or path.stat().st_nlink != 1):
             return None
     except OSError:
         return None
-    return path.resolve().relative_to(cwd.resolve()).as_posix()
+    return path.resolve().relative_to(root).as_posix()
 
 
 def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
@@ -237,7 +244,7 @@ def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
 
     重读旧消息时必须沿用旧边界，避免用新文件替代验证当时的字节。本过程观察工具批保存边界。
     """
-    evidence = _evidence(messages)
+    evidence = _evidence(messages, includeFailed=True)
     for check in evidence:
         identity = check.get("tool_call_id")
         if check["kind"] != "validation" or not isinstance(identity, str) or identity in snapshots:
@@ -252,13 +259,13 @@ def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
             if len(observed) >= MAX_SOURCE_FILES:
                 break
             try:
-                with (cwd / relative).open("rb") as stream:
+                with (checkoutRoot(cwd) / relative).open("rb") as stream:
                     raw = stream.read(MAX_SOURCE_BYTES + 1)
             except OSError:
                 continue
             if len(raw) > MAX_SOURCE_BYTES:
                 continue
-            observed[relative] = contentHash(raw.decode("utf-8", errors="replace"))
+            observed[relative] = hashlib.sha256(raw).hexdigest()[:16]
         snapshots.setdefault(identity, observed)
 
 
@@ -331,7 +338,7 @@ async def _record(value: Any, evidence: list[dict[str, Any]], cwd: Path,
             if validation["kind"] == "validation" and isinstance(identity, str):
                 expected = validation_sources.get(identity, {}).get(source)
                 if expected == source_hash:
-                    validation_snapshot[identity] = {source: expected}
+                    validation_snapshot[identity] = dict(validation_sources[identity])
         if not validation_snapshot:
             return None
     title, summary = value["title"].strip(), value["text"].strip()
@@ -348,7 +355,8 @@ async def _record(value: Any, evidence: list[dict[str, Any]], cwd: Path,
     if len(body) > MAX_RECORD_CHARS or findSecrets(body):
         return None
     memory = {"title": title, "text": body, "type": "semantic", "importance": 5, "source": source}
-    return {"category": category, "memory": memory, "source_hash": source_hash, "citations": cited,
+    return {"category": category, "memory": memory, "condition": value["condition"].strip(),
+            "source_hash": source_hash, "citations": cited,
             "validation_sources": validation_snapshot}
 
 
@@ -404,6 +412,7 @@ def _existing_auto(entry: MemoryEntry) -> bool:
 
 async def applyControlledResult(
     result: Mapping[str, Any], store: MemoryStore, *, today: str, signal: Event | None = None,
+    sessionId: str = "",
 ) -> ReflectApplied:
     empty: ReflectApplied = {"added": 0, "merged": 0, "corrections": [], "confirmed": 0}
     records, memories = result.get("_controlled_records"), result.get("memories")
@@ -412,7 +421,7 @@ async def applyControlledResult(
             or result.get("_controlled_stamp") != _digest({"policy": POLICY, "records": records, "memories": memories})):
         return empty
     added = merged = 0
-    entries = await store.load()
+    entries = await store.loadNative("project")
     for record, memory in zip(records, memories, strict=True):
         if signal is not None and signal.is_set():
             raise InterruptedError("受控经验写入已取消。")
@@ -423,12 +432,16 @@ async def applyControlledResult(
             continue
         source = memory.get("source")
         if source != "user_stated":
-            if (not isinstance(source, str) or _relative_source(store.cwd, source) != source
+            if (not isinstance(source, str) or _relative_source(checkoutRoot(store.cwd), source) != source
                     or not record.get("source_hash") or await hashMemorySource(store.cwd, source) != record["source_hash"]
                     or not any(snapshot.get(source) == record["source_hash"]
                                for snapshot in record.get("validation_sources", {}).values())):
                 continue
         elif record.get("source_hash") is not None:
+            continue
+        observed = {path: digest for snapshot in record.get("validation_sources", {}).values()
+                    for path, digest in snapshot.items()}
+        if any([await hashMemorySource(store.cwd, path) != digest for path, digest in observed.items()]):
             continue
         title = memory.get("title")
         if not isinstance(title, str) or not title.strip() or len(title) > _LIMITS["title"]:
@@ -444,10 +457,25 @@ async def applyControlledResult(
             continue
         candidate = newMemory(name=name, title=title, text=memory["text"], type="semantic", today=today,
                               importance=5, source=source, sourceHash=record.get("source_hash"))
+        citations = record.get("citations", [])
+        references = tuple(EvidenceRef(sessionId, item["evidence"].get("message_ref", item["evidence"]["id"]),
+            item["evidence"].get("tool_call_id", ""), item["evidence"]["kind"], item["quote"]) for item in citations)
+        snapshots = record.get("validation_sources", {})
+        fingerprints = tuple(SourceFingerprint(path, digest) for path, digest in sorted({
+            path: digest for snapshot in snapshots.values() for path, digest in snapshot.items()}.items()))
+        candidate = replace(candidate, origin=store.projectId, evidence=references, fingerprints=fingerprints,
+                            applicability=record.get("condition", ""),
+                            trust=("explicit" if source == "user_stated" else "evidenced") if sessionId else "candidate")
         if expected is not None:
-            candidate = replace(candidate, created=expected.memory.created, uses=expected.memory.uses)
-        if await store.publishExpected("project", candidate, expected, preserveOriginal=expected is not None, signal=signal):
+            candidate = replace(candidate, created=expected.memory.created, uses=expected.memory.uses,
+                                revision=expected.memory.revision + 1)
+        try:
+            published = await store.publishExpected("project", candidate, expected,
+                preserveOriginal=expected is not None, signal=signal)
+        except ToolRejected:
+            continue  # Explicit forget or safe version conflict is not an unknown write.
+        if published:
             added += int(expected is None)
             merged += int(expected is not None)
-            entries = await store.load()
+            entries = await store.loadNative("project")
     return {"added": added, "merged": merged, "corrections": [], "confirmed": 0}

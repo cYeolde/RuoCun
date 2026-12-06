@@ -36,6 +36,11 @@ def shouldPrune(memory: Memory, today: str, *, provisionalDays: float = 7) -> bo
         return True
     if memory.status == "superseded" and memory.validUntil and _expired(memory.validUntil, today):
         return True
+    if memory.validUntil and _expired(memory.validUntil, today):
+        return True
+    if (memory.schemaVersion >= 2 and memory.trust == "candidate" and memory.type in {"user", "feedback"}
+            and daysBetween(memory.created, today) > provisionalDays):
+        return True
 
     confidence = memory.confidence if memory.confidence is not None else 1
     low_value_user = (memory.type == "user" and confidence < 0.5
@@ -56,11 +61,14 @@ async def gcMemories(
 ) -> list[str]:
     if signal is not None and signal.is_set():
         return []
+    await store.pruneEvents(scope)
     pruned: list[str] = []
     for entry in await store.loadNative(scope, includeSuperseded=True):
         if signal is not None and signal.is_set():
             break
-        if not shouldPrune(entry.memory, today, provisionalDays=provisionalDays):
+        # Legacy uses mixed merges and reads; never treat it as test successes.
+        candidate = await store.retentionRecord(entry)
+        if not shouldPrune(candidate, today, provisionalDays=provisionalDays):
             continue
         try:
             deleted = await store.deleteExpected(entry, signal=signal)

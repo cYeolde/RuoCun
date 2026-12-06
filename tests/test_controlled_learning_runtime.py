@@ -61,11 +61,12 @@ def test_deepseek_and_compaction_do_not_force_learning_without_evidence():
     asyncio.run(scenario())
 
 
-def test_controlled_learning_is_saved_before_normal_turn_returns_and_not_duplicated():
+def test_controlled_learning_publishes_at_paired_boundary_and_not_duplicated():
     async def scenario():
         runtime, session, _, analyses, writes, notices = fixture()
         session.messages.append({"role": "user", "content": "以后这个项目必须先验证再交付，请记住这个约定。"})
         await runtime.after_turn("one", provider="deepseek")
+        await runtime.wait_idle()
         assert len(analyses) == 1 and len(writes) == 1
         assert notices and "新增1条" in notices[0]
         await runtime.after_turn("one", provider="deepseek")
@@ -81,6 +82,7 @@ def test_analysis_budget_survives_session_switch_and_does_not_stop_primary_work(
         for index in range(8):
             session.messages.append({"role": "user", "content": f"以后请记住当前项目约定{index}，不要只凭猜测。"})
             await runtime.after_turn(str(index), provider="deepseek")
+            await runtime.wait_idle()
         assert len(analyses) == len(writes) == budget["analyses"] == 6
         assert conversation.blocked is False
         assert sum("6次自动学习" in notice for notice in notices) == 1
@@ -97,6 +99,7 @@ def test_failed_analysis_halts_learning_for_this_program_without_writing():
         runtime, session, conversation, analyses, writes, notices = fixture(budget=budget, failing=True)
         session.messages.append({"role": "user", "content": "请记住：以后必须核对证据。"})
         await runtime.after_turn("one", provider="deepseek")
+        await runtime.wait_idle()
         session.messages.append({"role": "user", "content": "以后请记住另一个约定。"})
         await runtime.after_turn("two", provider="deepseek")
         assert len(analyses) == 1 and not writes and budget["halted"] == 1
@@ -125,6 +128,7 @@ def test_pause_during_learning_discards_completed_result_before_any_write():
         generation["current"] = False
         finish.set()
         await task
+        await runtime.wait_idle()
         assert writes == [] and conversation.reflection_state["phase"] == "skipped"
         assert "result" not in conversation.reflection_state and signal.is_set()
     asyncio.run(scenario())

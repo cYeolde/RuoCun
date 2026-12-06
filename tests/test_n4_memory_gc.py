@@ -87,7 +87,9 @@ def test_superseded_grace_expiry_preserves_locked_entry():
     ({"created": TODAY}, False),
     ({"importance": 7}, False),
     ({"confidence": 0.9}, False),
-    ({"type": "feedback"}, False),
+    ({"type": "feedback"}, True),
+    ({"type": "feedback", "trust": "explicit"}, False),
+    ({"type": "feedback", "schemaVersion": 1}, False),
 ])
 def test_source_provisional_window(fields, expected):
     provisional = memory(uses=0, importance=5, confidence=0.5, created=OLD_CREATED, lastUsed=TODAY)

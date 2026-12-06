@@ -175,7 +175,7 @@ def buildSystemPrompt(opts: dict[str, Any]) -> str:
         "{project_instruction_files}": opts.get("projectInstructions") or none,
         "{tools}": opts["toolSummaries"],
         "{platform}": opts.get("platform") or unknown,
-        "{memory}": opts.get("memories") or none_yet,
+        "{memory}": "<ruocun-memory>\n" + (opts.get("memories") or none_yet) + "\n</ruocun-memory>",
         "{reflect_section}": _reflect_section(mem_on, challenger_on, False),
         "{reflect_section_en}": _reflect_section(mem_on, challenger_on, True),
         "{session_guidance}": "" if interactive else _session_guidance(False),

@@ -16,7 +16,8 @@ TODAY = "2026-06-07"
 
 
 def item(name, verdict="ok", **changes):
-    memory = replace(newMemory(name=name, text=f"t-{name}", type="semantic", today=TODAY), **changes)
+    memory = replace(newMemory(name=name, text=f"t-{name}", type="semantic", today=TODAY),
+                     **{"trust": "explicit", **changes})
     return ValidatedMemory(memory, verdict)
 
 

@@ -62,6 +62,7 @@ from ..i18n.i18n import (
 )
 from ..memory.command import isMutatingMemoryCommand, memoryCommand
 from ..memory.consolidate import maybeConsolidate
+from ..memory.context_view import refreshMemoryContext
 from ..memory.gc import MemoryPruneUnconfirmed, gcMemories
 from ..memory.inject import StartupMemorySnapshot, buildStartupMemorySnapshot
 from ..memory.memory_audit import (
@@ -131,6 +132,7 @@ from ..tools.agent import AgentFailure, AgentRequest
 from ..tools.archive_read import makeArchiveReadTool
 from ..tools.config import makeConfigTool
 from ..tools.managed_shell import ManagedShellManager
+from ..tools.memory_feedback import makeMemoryFeedbackTool
 from ..tools.memory_read import makeMemoryReadTool
 from ..tools.memory_write import makeMemoryWriteTool
 from ..tools.registry import ToolRegistry
@@ -221,7 +223,7 @@ def _copy_to_clipboard(text: str) -> None:
         command = [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "clip.exe")]
         data = b"\xff\xfe" + text.encode("utf-16-le")
     subprocess.run(command, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-                   timeout=5, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                   timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
 
 
 def _registry(*, web: bool = True) -> ToolRegistry:
@@ -447,7 +449,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     cwd = args.cwd.resolve(strict=True)
     if not cwd.is_dir():
         raise CliError("工作目录必须是目录。")
-    user_root = Path.home() / ".ruocun"
+    user_root = Path(os.environ.get("RUOCUN_STATE_ROOT", str(Path.home() / ".ruocun"))).expanduser().resolve()
     if args.upgrade_session is not None:
         from ..session.upgrade import upgrade_session
 
@@ -566,9 +568,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     registry = _registry(web=not args.no_web)
     registry.register(makeConfigTool(user_root))
     registry.register(makeSkillInstallTool(user_root))
-    memory_store = MemoryStore(cwd, user_root, extension_sources)
+    memory_store = MemoryStore(cwd, user_root, extension_sources,
+                              eventRetentionDays=int(os.environ.get("RUOCUN_MEMORY_EVENT_DAYS", "90")))
     registry.register(makeMemoryReadTool(memory_store))
     registry.register(makeMemoryWriteTool(memory_store))
+    registry.register(makeMemoryFeedbackTool(memory_store))
+    if args.no_memory:
+        registry.unregisterByPrefix("Memory")
     registry.register(makeArchiveReadTool())
     tool_definitions = registry.toApiTools()
     tool_summaries = "\n".join(
@@ -597,6 +603,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         provisional_days = 7.0
     stopped_gc_scopes: dict[Scope, int | None] = {}
     for memory_scope in _GC_SCOPES:
+        if args.no_memory:
+            break
         try:
             await gcMemories(memory_store, memory_scope, memory_today, provisionalDays=provisional_days)
         except MemoryPruneUnconfirmed as exc:
@@ -901,8 +909,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     controlled_sources: dict[str, dict[str, str]] = {}
 
     def tool_saved(call: dict[str, Any], message: dict[str, Any]) -> None:
-        if (getattr(args, "memory_learning", "off") == "controlled" and not args.no_memory
-                and "__tracking_failed__" not in controlled_sources):
+        if not args.no_memory and "__tracking_failed__" not in controlled_sources:
             try:
                 observeLearningSources(session.messages, cwd, controlled_sources)
             except (OSError, ValueError, TypeError):
@@ -1069,6 +1076,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     def audit_consolidated(audit: ConsolidationAudit) -> None:
         memory_audit.consolidated({**audit, "reasons": [conversation.redact(reason) for reason in audit["reasons"]]})
+        if audit["groups"]:
+            memory_changed_notice()
 
     async def consolidate_at_start() -> None:
         opts: StreamChatOptions = {
@@ -1154,12 +1163,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     async def apply_reflection(result: dict[str, Any]) -> dict[str, Any]:
         if controlled_learning:
-            applied = await applyControlledResult(result, memory_store, today=memory_today, signal=controlled_signal)
+            applied = await applyControlledResult(result, memory_store, today=memory_store.today(),
+                                                  signal=controlled_signal, sessionId=selected)
         else:
             applied = await applyReflectResult(cast(ReflectResult, result), memory_store,
-                                              today=memory_today, signal=memory_stop)
+                                              today=memory_store.today(), signal=memory_stop, sessionId=selected)
         for correction in applied["corrections"]:
             memory_audit.corrected(correction)
+        if applied["added"] or applied["merged"] or applied["corrections"]:
+            memory_changed_notice()
         return cast(dict[str, Any], applied)
 
     reflector = ReflectionRuntime(conversation, session,
@@ -1167,6 +1179,23 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         analyze=analyze_reflection, apply=apply_reflection, audit=memory_audit.reflected, notice=output, env=env,
         controlled=controlled_learning, controlled_budget=getattr(args, "_controlled_learning_budget", None))
     current_input_id = ""
+    memory_changed = False
+
+    def memory_changed_notice() -> None:
+        nonlocal memory_changed
+        memory_changed = True
+
+    def memory_evidence() -> dict[str, Any]:
+        from .controlled_learning import _evidence
+        evidence = _evidence(session.messages, includeFailed=True)
+        return {"session": selected, "turn": current_input_id,
+                "users": [{"id": item.get("message_ref", item["id"]), "text": item["text"]}
+                          for item in evidence if item["kind"] == "user"],
+                "checks": evidence, "snapshots": copy.deepcopy(controlled_sources)}
+
+    ctx.memoryChanged = memory_changed_notice
+    ctx.memoryEvidence = memory_evidence
+    ctx.memoryStore = memory_store
 
     async def challenge(kind: str) -> str | None:
         if compat.resolve_env("REFLECT", env) == "0":
@@ -1287,7 +1316,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if controlled_learning:
                 task_memory = await buildMemoryChecks(memory_store, query, startup=startup_snapshot)
             else:
-                task_memory = await buildTaskMemory(memory_store, query, excludeFullText=startup_snapshot.full_ids,
+                task_memory = await buildTaskMemory(memory_store, query, startup=startup_snapshot,
                                                    maxItems=2, maxChars=2400)
             if task_memory.text:
                 contexts.append(task_memory.text)
@@ -1295,6 +1324,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                                                    hook_context="\n\n".join(contexts))
         if accepted and task_memory is not None:
             memory_audit.task_recalled(task_memory.ids, task_memory.statistics)
+            identities = set(task_memory.ids)
+            for entry in await memory_store.load():
+                if f"{entry.scope}/{entry.memory.name}" in identities:
+                    await memory_store.recordEvent(entry, "recalled", session=selected, reference=input_id)
         if deck is not None:
             deck.input(input_id, accepted)
         prompt_rejected = outcome.block
@@ -1986,8 +2019,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 return await switch_account(name, current_turn=lambda: current_scheduler.is_current(generation))
 
             async def model_boundary() -> None:
+                nonlocal memory_changed, memory_text, startup_snapshot
                 await boundary()
                 await reflector.drain()
+                if memory_changed:
+                    startup_snapshot = await buildStartupMemorySnapshot(memory_store)
+                    memory_text = startup_snapshot.text
+                    await refreshMemoryContext(conversation, session, system_prompt(session.model))
+                    memory_changed = False
                 if environment_notices and current_scheduler.is_current(generation):
                     notices = environment_notices[:]
                     await conversation.replace_context(session, [*session.messages, {
@@ -2011,7 +2050,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             on_delta=delta, on_tool_result=tool_result, notice=output,
                             on_assistant_saved=assistant_saved if broker is not None or deck is not None else None,
                             on_tool_message=(
-                                tool_saved if broker is not None or deck is not None or controlled_learning else None
+                                tool_saved if broker is not None or deck is not None or not args.no_memory else None
                             ),
                             accepts_delta=lambda: scheduler is not None and scheduler.is_current(generation),
                         ),
@@ -2572,6 +2611,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     await pause_settled()
                 try:
                     handled = await memoryCommand(text, memory_store)
+                    if isMutatingMemoryCommand(text):
+                        memory_changed_notice()
                 except Exception:
                     output("记忆操作结果未确认，现场已保留；请先核对原生记忆目录。")
                     return True, 1

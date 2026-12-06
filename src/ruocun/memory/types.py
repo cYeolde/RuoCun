@@ -11,6 +11,21 @@ Scope = Literal["project", "user", "knowledge"]
 
 
 @dataclass(frozen=True)
+class EvidenceRef:
+    session: str
+    message: str
+    toolCallId: str = ""
+    kind: str = "user"
+    excerpt: str = ""
+
+
+@dataclass(frozen=True)
+class SourceFingerprint:
+    path: str
+    digest: str
+
+
+@dataclass(frozen=True)
 class Memory:
     name: str
     text: str
@@ -28,6 +43,13 @@ class Memory:
     validUntil: str | None = None
     locked: bool = False
     origin: str | None = None
+    applicability: str = ""
+    trust: Literal["candidate", "explicit", "evidenced"] = "candidate"
+    evidence: tuple[EvidenceRef, ...] = ()
+    fingerprints: tuple[SourceFingerprint, ...] = ()
+    parents: tuple[str, ...] = ()
+    revision: int = 1
+    schemaVersion: int = 2
 
 
 def newMemory(

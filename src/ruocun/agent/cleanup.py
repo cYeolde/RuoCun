@@ -96,6 +96,13 @@ def cleanup(workspaceRoot: Path, days: float, now: int, *, sessions_dir: Path,
     protected: set[Path] = set()
     protected_worktrees: set[Path] = set()
     inspect_complete = True
+    try:
+        from ..memory.provenance import referencedSessions
+        state_root = (protection_root if protection_root is not None else sessions_dir.parent).parent
+        memory_sessions = referencedSessions(workspace, state_root)
+    except (OSError, ValueError):
+        memory_sessions = set()
+        inspect_complete = False
     candidates: list[Path] = []
     dependencies: dict[Path, set[Path]] = {}
 
@@ -140,7 +147,8 @@ def cleanup(workspaceRoot: Path, days: float, now: int, *, sessions_dir: Path,
                         for file in private_dir.iterdir():
                             if file.name in transcript:
                                 protected.add(file.resolve())
-                if (session_root == sessions_dir and not view["owner_alive"] and view["done"]
+                if (session_root == sessions_dir and directory.name not in memory_sessions
+                        and not view["owner_alive"] and view["done"]
                         and view["updated_at"] < cutoff):
                     candidates.append(directory)
             except (StoreError, OSError):

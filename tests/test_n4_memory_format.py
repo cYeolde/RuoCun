@@ -71,9 +71,9 @@ def test_content_hash_is_stable_and_sensitive():
 
 
 @pytest.mark.parametrize(("source", "file_content", "hash_text", "valid_until", "expected"), [
-    (None, None, None, None, "ok"),
-    ("user_stated", None, None, None, "ok"),
-    ("inferred", None, None, None, "ok"),
+    (None, None, None, None, "unchecked"),
+    ("user_stated", None, None, None, "unchecked"),
+    ("inferred", None, None, None, "unchecked"),
     ("user_stated", None, None, "2026-06-05", "stale"),
     ("inferred", None, None, "2026-06-05", "stale"),
     ("gone.txt", None, "OLD", None, "stale"),

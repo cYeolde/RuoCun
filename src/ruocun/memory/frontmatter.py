@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
-from typing import cast
+from dataclasses import asdict
+from typing import Any, cast
 
-from .types import Memory, MemoryStatus, MemoryType
+from .types import EvidenceRef, Memory, MemoryStatus, MemoryType, SourceFingerprint
 
 _FRAME = re.compile(r"\A---\n(.*?)\n---\n?(.*)\Z", re.DOTALL)
 
@@ -39,6 +41,27 @@ def parseMemoryFile(name: str, raw: str) -> Memory | None:
     if not values.get("type") or not values.get("status"):
         return None
     importance = _number(values.get("importance"))
+    try:
+        metadata = json.loads(values.get("metadata", "{}"))
+        if not isinstance(metadata, dict):
+            return None
+        evidence = tuple(EvidenceRef(**item) for item in metadata.get("evidence", []))
+        fingerprints = tuple(SourceFingerprint(**item) for item in metadata.get("fingerprints", []))
+        parents = tuple(metadata.get("parents", []))
+        if (len(evidence) > 32 or len(fingerprints) > 32 or len(parents) > 64
+                or not all(isinstance(item, str) for item in parents)
+                or not isinstance(metadata.get("applicability", ""), str)
+                or not all(isinstance(value, str) for proof in evidence for value in asdict(proof).values())
+                or not all(isinstance(value, str) for fingerprint in fingerprints
+                           for value in asdict(fingerprint).values())):
+            return None
+        revision = int(values.get("revision", "1"))
+        schema_version = int(values.get("memorySchema", "1"))
+        trust = values.get("trust", "candidate")
+        if trust not in {"candidate", "explicit", "evidenced"} or revision < 1 or schema_version not in {1, 2}:
+            return None
+    except (TypeError, ValueError, RecursionError):
+        return None
     return Memory(
         name=values.get("name") or name, title=values.get("title") or None,
         text=match[2].strip(), type=cast(MemoryType, values["type"]),
@@ -49,6 +72,9 @@ def parseMemoryFile(name: str, raw: str) -> Memory | None:
         status=cast(MemoryStatus, values["status"]), supersededBy=values.get("supersededBy") or None,
         validUntil=values.get("validUntil") or None, locked=values.get("locked") == "true",
         origin=values.get("origin") or None,
+        applicability=metadata.get("applicability", ""), trust=cast(Any, trust),
+        evidence=evidence, fingerprints=fingerprints, parents=parents, revision=revision,
+        schemaVersion=schema_version,
     )
 
 
@@ -76,4 +102,9 @@ def serializeMemory(memory: Memory) -> str:
         if value:
             lines.append(f"{key}: {value}")
     lines.append("locked: true" if memory.locked else "locked: false")
+    lines.extend((f"memorySchema: {memory.schemaVersion}", f"trust: {memory.trust}", f"revision: {memory.revision}",
+                  "metadata: " + json.dumps({"applicability": memory.applicability,
+                      "evidence": [asdict(item) for item in memory.evidence],
+                      "fingerprints": [asdict(item) for item in memory.fingerprints],
+                      "parents": memory.parents}, ensure_ascii=False, separators=(",", ":"))))
     return "---\n" + "\n".join(lines) + "\n---\n" + memory.text.strip() + "\n"

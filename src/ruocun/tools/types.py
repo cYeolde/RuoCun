@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ..hooks.hooks import HookRuntime
     from ..lsp.manager import LspManager
     from ..memory.memory_audit import MemoryAuditSink
+    from ..memory.store import MemoryStore
     from ..platform.sandbox_policy import SandboxPolicy
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.cache_audit import CacheAuditSink
@@ -102,6 +103,9 @@ class ToolContext:
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
     archiveQuery: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+    memoryEvidence: Callable[[], dict[str, Any]] | None = None
+    memoryChanged: Callable[[], None] | None = None
+    memoryStore: MemoryStore | None = None
 
 
 @dataclass(frozen=True)

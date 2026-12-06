@@ -48,6 +48,7 @@ class ReflectionRuntime:
         self.limit_noticed = False
         self.analysis_cancelled: Callable[[], bool] = lambda: False
         self.task: asyncio.Task[dict[str, Any]] | None = None
+        self.drain_lock = asyncio.Lock()
         self.identity = ""
         self.stopped = False
         try:
@@ -62,6 +63,10 @@ class ReflectionRuntime:
         return copy.deepcopy(self.conversation.reflection_state or {"cadence": initCadence()})
 
     async def drain(self, *, apply_writes: bool = True) -> None:
+        async with self.drain_lock:
+            await self._drain(apply_writes=apply_writes)
+
+    async def _drain(self, *, apply_writes: bool = True) -> None:
         """只在消息已经配对的模型或回合边界处理已完成的反思，退出时也沿用这个边界。"""
         if not self.enabled or self.stopped or self.conversation.blocked:
             return
@@ -152,8 +157,9 @@ class ReflectionRuntime:
             self.analysis_cancelled = cancelled if cancelled is not None else lambda: False
             self.identity = identity
             self.task = asyncio.create_task(self.analyze(messages), name="ruocun-controlled-learning")
-            # 普通 /exit 会触发退出取消，先在当前配对边界收尾，
-            # 让已完成的经验有机会保存。
+            # Finish controlled publication at this paired turn boundary. The UI
+            # remains async/cancellable; no background coroutine mutates a live
+            # model/tool checkpoint while a new turn is being committed.
             await asyncio.wait({self.task})
             await self.drain()
             return
@@ -183,3 +189,9 @@ class ReflectionRuntime:
         # 保存已完成的分析供恢复。
         # 公共取消信号置位后，退出流程停止发起新的记忆写入。
         await self.drain(apply_writes=False)
+
+    async def wait_idle(self) -> None:
+        """Explicit synchronization for shutdown and deterministic tests."""
+        if self.task is not None:
+            await asyncio.wait({self.task})
+        await self.drain()

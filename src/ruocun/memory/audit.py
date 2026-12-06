@@ -98,7 +98,7 @@ def formatAudit(rows: Sequence[AuditRow], today: str) -> str:
             memory = row.memory
             confidence = f"·信{memory.confidence}" if memory.confidence is not None else ""
             age = daysBetween(memory.created, today)
-            meta = f"[{row.tier}·{memory.type}·重{memory.importance}{confidence}·命中{memory.uses}·{age}天]"
+            meta = f"[{row.tier}·{memory.type}·重{memory.importance}{confidence}·旧计数{memory.uses}·{age}天]"
             reason = f"  ← {row.reason}" if row.reason else ""
             lines.append(f"  · {row.fileName or memory.name}  {meta}")
             lines.append(f"      {_snippet(memory.text)}{reason}")
@@ -110,6 +110,7 @@ def formatAudit(rows: Sequence[AuditRow], today: str) -> str:
         lines.append("发现噪音或低价值记忆，锁定或只读来源已保留。")
     else:
         lines.append("未发现明显噪音。删除某条:/memory delete <名>。")
+    lines.append("旧计数不代表验证成功；独立召回/采用/验证统计见 /memory stats。")
     return "\n".join(lines)
 
 

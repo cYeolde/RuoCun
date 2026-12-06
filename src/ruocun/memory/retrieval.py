@@ -11,9 +11,11 @@ from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
+from .budget import fitsMemoryBudget
 from .inject import StartupMemorySnapshot, _retentionScore
-from .store import MemoryEntry, MemoryStore, keepKnowledgeForProject, projectIdOf
-from .validate import Verdict, validateMemory
+from .policy import memoryViews
+from .store import MemoryEntry, MemoryStore
+from .validate import Verdict
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[\u3400-\u9fff]+")
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
@@ -102,7 +104,10 @@ def _record(entry: MemoryEntry, verdict: Verdict) -> str:
     source = f"；来源：{memory.source}" if memory.source else ""
     title = f" {memory.title}" if memory.title else ""
     warning = f"\n{_CHANGED}" if verdict == "changed" else ""
-    return f"[{entry.scope}/{memory.name}]{title}{source}\n{memory.text}{warning}"
+    conditions = f"\n适用条件：{memory.applicability}" if memory.applicability else "\n适用条件未声明，先核对。"
+    proof = "；".join(f"{item.session}/{item.message}/{item.toolCallId}" for item in memory.evidence[:3])
+    return (f"[{entry.scope}/{memory.name}·{verdict}·{memory.trust}·rev={memory.revision}]{title}{source}"
+            f"{conditions}\n{memory.text}{warning}" + (f"\n证据引用：{proof}" if proof else ""))
 
 
 async def _buildTaskMemory(
@@ -110,6 +115,7 @@ async def _buildTaskMemory(
     excludeFullText: Collection[tuple[str, str]] = (),
     onRecall: Callable[[dict[str, int]], None] | None = None,
     startup: StartupMemorySnapshot | None = None,
+    checks: bool = False, maxTokens: int = 4096,
 ) -> TaskRecallResult:
     """按当前作用域和来源规则筛选，再选择可完整放入预算的相关记录。
 
@@ -120,28 +126,20 @@ async def _buildTaskMemory(
     if type(maxItems) is not int or type(maxChars) is not int or maxItems < 0 or maxChars < 0:
         raise ValueError("任务记忆预算必须是非负整数。")
     terms = frozenset(sorted(_terms(query[:_QUERY_LIMIT]), key=lambda term: (-len(term), term))[:_TERM_LIMIT])
-    header = _HEADER if startup is None else _CHECK_HEADER
+    header = _CHECK_HEADER if checks else _HEADER
     if not terms or maxItems == 0 or maxChars < len(header):
         return _publish(TaskRecallResult(), onRecall)
-    today, project = store.today(), projectIdOf(store.cwd)
-    seen: set[tuple[str, str]] = set()
+    today = store.today()
     live: list[tuple[MemoryEntry, Verdict, frozenset[str], frozenset[str]]] = []
     stale = changed = foreign = 0
-    for entry in await store.load(("project", "user", "knowledge")):
+    statistics: dict[str, int] = {}
+    views = await memoryViews(store, statistics=statistics)
+    stale, foreign = statistics.get("stale", 0), statistics.get("foreign", 0)
+    for view in views:
+        entry, verdict = view.entry, view.verdict
         memory = entry.memory
-        key = (entry.scope, memory.name)
-        if key in seen:
-            continue
-        seen.add(key)
-        if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project):
-            foreign += 1
-            continue
-        verdict = await validateMemory(memory, store.cwd, today)
-        if verdict == "stale":
-            stale += 1
-            continue
         changed += int(verdict == "changed")
-        if startup is not None and memory.type not in ("semantic", "procedural"):
+        if checks and memory.type not in ("semantic", "procedural"):
             continue
         title = _terms(f"{memory.name} {memory.title or ''}"[:_TEXT_LIMIT])
         body = _terms(memory.text[:_TEXT_LIMIT])
@@ -180,7 +178,7 @@ async def _buildTaskMemory(
                           f"\n同版本正文已在启动记忆提供；定位摘录（仅供查找）：{entry.memory.text[:120]}{warning}")
             record = f"{record}\n记忆版本：{entry.contentDigest}"
         extra = len(record) + (2 if records else 0)
-        if used + extra > maxChars:
+        if used + extra > maxChars or not fitsMemoryBudget(header + "\n\n".join([*records, record]), maxTokens):
             continue
         records.append(record)
         selected.append(f"{entry.scope}/{entry.memory.name}")
@@ -196,10 +194,12 @@ async def buildTaskMemory(
     store: MemoryStore, query: str, *, maxItems: int = 6, maxChars: int = 6000,
     excludeFullText: Collection[tuple[str, str]] = (),
     onRecall: Callable[[dict[str, int]], None] | None = None,
+    startup: StartupMemorySnapshot | None = None, maxTokens: int = 4096,
 ) -> TaskRecallResult:
     """构建原有的任务记忆补充文本，沿用默认的选择和渲染。"""
     return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars,
-                                  excludeFullText=excludeFullText, onRecall=onRecall)
+                                  excludeFullText=excludeFullText, onRecall=onRecall,
+                                  startup=startup, maxTokens=maxTokens)
 
 
 async def buildMemoryChecks(
@@ -209,4 +209,4 @@ async def buildMemoryChecks(
 
     提示供普通模型和工具循环核对，记忆存储、用量及置信度沿用原值。
     """
-    return await _buildTaskMemory(store, query, maxItems=2, maxChars=2400, startup=startup)
+    return await _buildTaskMemory(store, query, maxItems=2, maxChars=2400, startup=startup, checks=True)

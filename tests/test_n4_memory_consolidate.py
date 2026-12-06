@@ -108,6 +108,9 @@ def test_apply_consolidation_writes_canonical_then_supersedes_same_source(store)
     async def scenario():
         family = newMemory(name="家长", title="为2岁孩子做游戏的家长", text="持续做儿童游戏,懂认知边界",
                            type="user", today=TODAY, importance=8, source="evidence.md#fact", sourceHash="abc")
+        from ruocun.memory.hash import contentHash
+        (store.cwd / "evidence.md").write_text("actual evidence", encoding="utf-8")
+        family = replace(family, sourceHash=contentHash("actual evidence"))
         technology = replace(family, name="swiftui-spritekit", title="偏好 SwiftUI+SpriteKit 做儿童游戏",
                              text="用 SwiftUI+SpriteKit", importance=5)
         other = replace(technology, name="foreign", title="其它事实", source="other.md")
@@ -144,9 +147,8 @@ def test_apply_consolidation_unknown_names_skip_without_throwing(store):
     plan = {"groups": [{"canonical": {"title": "T", "text": "X", "type": "user", "source": "inferred"},
                         "supersede": ["不存在"], "reason": "r"}]}
     result = asyncio.run(applyConsolidationPlan(store, "user", plan, [], TODAY))
-    assert (result.merged, result.superseded) == (1, 0)
-    entry, = asyncio.run(store.loadNative("user"))
-    assert entry.memory.text == "X" and entry.memory.source is None and entry.memory.sourceHash is None
+    assert (result.merged, result.superseded) == (0, 0)
+    assert not asyncio.run(store.loadNative("user"))
 
 
 def test_maybe_consolidate_small_scope_skips_request_and_marker(store):

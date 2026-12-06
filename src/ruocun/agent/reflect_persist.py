@@ -11,7 +11,7 @@ from typing import TypedDict
 from ..memory.frontmatter import parseMemoryFile, serializeMemory
 from ..memory.secrets import findSecrets
 from ..memory.store import MemoryEntry, MemoryStore, projectIdOf, routeScope, slug
-from ..memory.types import Memory, newMemory
+from ..memory.types import EvidenceRef, Memory, newMemory
 from ..tools.types import ToolRejected
 from .reflect_result import Correction, ReflectMem, ReflectResult
 
@@ -83,7 +83,8 @@ async def applyConfirmed(confirmed: Sequence[str], existing: Sequence[MemoryEntr
 
 
 async def applyReflectResult(result: ReflectResult, store: MemoryStore, *, today: str,
-                             origin: str | None = None, signal: Event | None = None) -> ReflectApplied:
+                             origin: str | None = None, signal: Event | None = None,
+                             sessionId: str = "") -> ReflectApplied:
     """由调用方为整段写入建立意图记录。个别写入失败也会向上报告，供恢复区分已确认和未确认状态。"""
     existing = await store.load()
     memories = [entry.memory for entry in existing]
@@ -92,10 +93,15 @@ async def applyReflectResult(result: ReflectResult, store: MemoryStore, *, today
         if findSecrets(memory["text"]) or findSecrets(memory["title"]):
             raise ToolRejected("反思记忆包含凭据，未写入。")
         candidate = reflectMemToCand(memory, memories, today)
+        if sessionId:
+            candidate = replace(candidate, evidence=(EvidenceRef(sessionId, "legacy-session", kind="unverified"),))
         scope = routeScope(candidate.type)
         if scope == "knowledge":
             candidate = replace(candidate, origin=origin or projectIdOf(store.cwd))
-        receipt = await store.upsert(scope, candidate, signal=signal)
+        try:
+            receipt = await store.upsert(scope, candidate, signal=signal)
+        except ToolRejected:
+            continue
         if receipt.action == "updated":
             merged += 1
         else:

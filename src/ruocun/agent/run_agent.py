@@ -17,10 +17,11 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..client.resilient import ResilientContext, ResilientResult, streamChatResilient
 from ..client.types import ChatMessage, ImageData, StreamChatOptions
-from ..config.compat import reasoning_effort, resolve_env
+from ..config.compat import DEFAULT_COMPATIBILITY, reasoning_effort, resolve_env
 from ..config.model_selection import getAgentModel
 from ..hooks.hooks import HookRuntime
 from ..hooks.journal import HookOutcomeUnknown
+from ..memory.store import MemoryStore
 from ..obs.backend import observationScope, spanScope
 from ..obs.wrap import wrapRequest
 from ..permissions.runtime import PermissionRuntime
@@ -51,7 +52,6 @@ from .bundled_agents import bundledAgentDefinitions
 from .context_runtime import ContextJournal, ContextManager
 from .fork_agent import FORK_AGENT, forkRequestMessages
 from .loop import Journal, Request, TurnResult, run_turn
-from .subagent_report import REPORT_INSTRUCTION, buildAgentReport, observeVersion
 from .resume_agent import (
     agentCheckpointSnapshot,
     agentOutputMessages,
@@ -59,6 +59,7 @@ from .resume_agent import (
     agentRecoveryMaterial,
     prepareAgentArchive,
 )
+from .subagent_report import REPORT_INSTRUCTION, buildAgentReport, observeVersion
 from .turn_options import (
     ContextHooks,
     ToolAuthorization,
@@ -333,7 +334,12 @@ def prepareAgentRun(
                         subagentDepth=parent_ctx.subagentDepth + 1, runAgent=None, forkToolSnapshot=None,
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,
                         sendToTask=None, resumeAgent=None, messageParent=None,
-                        archiveRead=None, archiveQuery=None,
+                        archiveRead=None, archiveQuery=None, memoryEvidence=None,
+                        memoryStore=(MemoryStore(working, user_root or Path.home() / ".ruocun", DEFAULT_COMPATIBILITY,
+                            agentName=definition.agent_type, agentScope=definition.memory,
+                            eventRetentionDays=parent_ctx.memoryStore.eventRetentionDays if parent_ctx.memoryStore else 90)
+                            if definition.memory else parent_ctx.memoryStore.forWorkspace(working)
+                            if parent_ctx.memoryStore else None),
                         setMode=None if mode == "plan" else permit.setMode, askChoice=None,
                         requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
                         getShellPlan=permit.getShellPlan,
@@ -393,9 +399,65 @@ async def runPreparedAgent(
     context = ContextManager(prepared.session, cast(ContextJournal, journal), prepared.ctx,
                              prepared.options, dict(prepared.env), lambda _message: None,
                              request=request or request_model, permission_mode=permit.getMode)
-    owner = agentApprovalSignal.set(prepared.ctx.signal)
     record = getattr(journal, "record", None)
     ref = record.run_ref if record is not None else None
+    from .controlled_learning import _evidence, observeLearningSources
+    from .turn_options import TurnEvents
+    memory_snapshots: dict[str, dict[str, str]] = {}
+
+    def saved_tool(_call: dict[str, Any], _message: dict[str, Any]) -> None:
+        try:
+            observeLearningSources(prepared.session.messages, Path(prepared.ctx.cwd or prepared.ctx.workspaceRoot),
+                                   memory_snapshots)
+        except (OSError, ValueError, TypeError):
+            memory_snapshots.clear()
+
+    def child_memory_evidence() -> dict[str, Any]:
+        owner_conversation = getattr(journal, "conversation", None)
+        if owner_conversation is None:
+            owner_conversation = getattr(getattr(journal, "owner", None), "conversation", None)
+        parent_session = getattr(owner_conversation, "session_id", "unbound")
+        return {"session": f"{parent_session}/agent:{ref.run_id}" if ref else "unbound-agent",
+                "turn": str(sum(message.get("role") == "user" for message in prepared.session.messages)), "users": [],
+                "checks": _evidence(prepared.session.messages, includeFailed=True),
+                "snapshots": copy.deepcopy(memory_snapshots)}
+
+    prepared.ctx.memoryEvidence = child_memory_evidence
+    memory_dirty = False
+    parent_memory_changed = prepared.ctx.memoryChanged
+
+    def child_memory_changed() -> None:
+        nonlocal memory_dirty
+        memory_dirty = True
+        if parent_memory_changed:
+            parent_memory_changed()
+
+    async def child_boundary() -> None:
+        nonlocal memory_dirty
+        if on_boundary:
+            await on_boundary()
+        if memory_dirty:
+            from ..memory.context_view import (
+                invalidateMemorySection,
+                refreshMemoryContext,
+            )
+            system = str(prepared.session.messages[0].get("content", ""))
+            await refreshMemoryContext(journal, prepared.session, invalidateMemorySection(system))
+            memory_dirty = False
+
+    prepared.ctx.memoryChanged = child_memory_changed
+    if prepared.ctx.memoryStore is not None and prepared.definition.memory:
+        from ..memory.gc import MemoryPruneUnconfirmed, gcMemories
+        try:
+            for scope in prepared.ctx.memoryStore.allowedScopes:
+                pruned = await gcMemories(prepared.ctx.memoryStore, scope, prepared.ctx.memoryStore.today(),
+                                         signal=prepared.ctx.signal)
+                if pruned:
+                    child_memory_changed()
+        except (OSError, ValueError, MemoryPruneUnconfirmed):
+            # A maintenance failure does not authorize retries of unknown effects.
+            prepared.session.messages.append({"role": "system", "content": "代理记忆清理未确认，保留现场，不重试清理。"})
+    owner = agentApprovalSignal.set(prepared.ctx.signal)
     try:
         with observationScope(identity="sub", depth=prepared.ctx.subagentDepth,
                               taskId=ref.task_id if ref else None, runId=ref.run_id if ref else None), spanScope("turn"):
@@ -409,12 +471,13 @@ async def runPreparedAgent(
                     permission_mode=permit.getMode,
                 ),
                 request=request or request_model, journal=journal, tool_batch_scope=tool_batch_scope,
-                api_tools=api_tools, on_boundary=on_boundary,
+                api_tools=api_tools, on_boundary=child_boundary,
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
                 ),
                 policy=TurnPolicy(max_turns=prepared.max_turns, reasoning_effort=prepared.reasoning_effort),
                 feedback=ToolFeedbackOptions(self_challenge=True),
+                events=TurnEvents(on_tool_message=saved_tool),
             )
     finally:
         agentApprovalSignal.reset(owner)

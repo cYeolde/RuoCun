@@ -7,10 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 
+from .budget import fitsMemoryBudget
 from .memory_audit import RecallCounts
-from .store import MemoryStore, keepKnowledgeForProject, projectIdOf
+from .policy import memoryViews
+from .store import MemoryStore
 from .types import Memory, Scope
-from .validate import Verdict, validateMemory
+from .validate import Verdict
 
 _SMALL_N = 50
 _CHANGED = "(可能已过期:来源已变,请以实时文件为准)"
@@ -65,7 +67,7 @@ def _selectPriority(
     rest: list[ValidatedMemory] = []
     for item in live:
         memory = item.mem
-        if memory.type in ("user", "feedback") or (protectLocked and memory.locked):
+        if (memory.type in ("user", "feedback") and memory.trust == "explicit") or (protectLocked and memory.locked):
             high.append(item)
         else:
             rest.append(item)
@@ -75,7 +77,9 @@ def _selectPriority(
 
 def buildMemorySection(items: Sequence[ValidatedMemory]) -> str:
     return "\n".join(
-        f"- {item.mem.text}{_CHANGED if item.verdict == 'changed' else ''}"
+        f"- [{item.scope}/{item.mem.name}·{item.verdict}·{item.mem.trust}] {item.mem.text}"
+        f"{'; 适用条件：' + item.mem.applicability if item.mem.applicability else ''}"
+        f"{_CHANGED if item.verdict == 'changed' else ''}"
         for item in items if item.verdict != "stale"
     )
 
@@ -100,8 +104,8 @@ def selectFullText(
 def _selectIndexEntries(
     items: Sequence[ValidatedMemory], today: str, fullText: Sequence[ValidatedMemory], indexCap: int = 200,
 ) -> list[ValidatedMemory]:
-    in_full = {item.mem.name for item in fullText}
-    tail = [item for item in items if item.verdict != "stale" and item.mem.name not in in_full]
+    in_full = {(item.scope, item.mem.name) for item in fullText}
+    tail = [item for item in items if item.verdict != "stale" and (item.scope, item.mem.name) not in in_full]
     tail.sort(key=lambda item: _retentionScore(item.mem, today), reverse=True)
     return tail[:indexCap]
 
@@ -115,35 +119,48 @@ def buildIndexSection(names: Sequence[str]) -> str:
 
 async def buildStartupMemorySnapshot(
     store: MemoryStore, *, onRecall: Callable[[RecallCounts], None] | None = None,
+    maxTokens: int = 4096, fullTextTokens: int = 2048,
 ) -> StartupMemorySnapshot:
     """从同一次读取和筛选生成启动文本与对应的记录身份。
 
     摘要是 MemoryStore 当时读取的 Markdown 原文哈希，避免再次读取时把较新版本写进审计。索引文件仍按名称排除。
     """
+    if maxTokens < 0 or fullTextTokens < 0:
+        raise ValueError("Memory budgets must be non-negative")
     today = store.today()
-    project = projectIdOf(store.cwd)
-    validated: list[ValidatedMemory] = []
-    foreign = 0
-    for entry in await store.load(("project", "user", "knowledge")):
-        memory = entry.memory
-        if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project):
-            foreign += 1
+    statistics: dict[str, int] = {}
+    views = await memoryViews(store, statistics=statistics)
+    validated = [ValidatedMemory(view.entry.memory, view.verdict, view.entry.scope, view.entry.contentDigest)
+                 for view in views]
+    foreign = statistics.get("foreign", 0)
+    full: list[ValidatedMemory] = []
+    # Only stable explicit preferences and locked notes get startup full text.
+    priority = sorted(validated, key=lambda item: (not item.mem.locked,
+        item.mem.trust != "explicit", -_retentionScore(item.mem, today), item.mem.name))
+    for item in priority:
+        if not (item.mem.locked or item.mem.type in {"user", "feedback"} and item.mem.trust == "explicit"):
             continue
-        verdict = await validateMemory(memory, store.cwd, today)
-        validated.append(ValidatedMemory(memory, verdict, entry.scope, entry.contentDigest))
-    small = sum(item.verdict != "stale" for item in validated) < _SMALL_N
-    full = selectFullText(validated, today, _SMALL_N if small else 40)
+        candidate = buildMemorySection([*full, item])
+        if fitsMemoryBudget(candidate, min(maxTokens, fullTextTokens)):
+            full.append(item)
     if onRecall is not None:
         types: dict[str, int] = {}
         for item in full:
             types[item.mem.type] = types.get(item.mem.type, 0) + 1
         try:
-            onRecall({"injected": len(full), "stale": sum(item.verdict == "stale" for item in validated),
+            onRecall({"injected": len(full), "stale": statistics.get("stale", 0),
                 "changed": sum(item.verdict == "changed" for item in validated), "types": types, "foreign": foreign})
         except Exception:
             pass
-    index = [] if small else _selectIndexEntries(validated, today, full)
-    text = buildMemorySection(full) + buildIndexSection([item.mem.title or item.mem.name for item in index])
+    index: list[ValidatedMemory] = []
+    text = buildMemorySection(full)
+    for item in _selectIndexEntries(validated, today, full):
+        names = [f"{entry.scope}/{entry.mem.name}: {(entry.mem.title or entry.mem.name)[:96]}"
+                 for entry in [*index, item]]
+        candidate = buildMemorySection(full) + buildIndexSection(names)
+        if fitsMemoryBudget(candidate, maxTokens):
+            index.append(item)
+            text = candidate
 
     def identities(items: Sequence[ValidatedMemory]) -> tuple[StartupMemoryEntry, ...]:
         return tuple(StartupMemoryEntry(item.scope, item.mem.name, item.content_hash)

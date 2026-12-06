@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import stat
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from threading import Event, Lock
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from ..config.compat import Compatibility, CompatibilitySource
@@ -24,12 +25,15 @@ from ..platform.windows.durable_file import (
     sync_directory,
 )
 from ..tools.types import ToolRejected
+from .coordination import memoryLease
 from .frontmatter import parseMemoryFile, serializeMemory
+from .identity import agentDirectory, projectId, projectRoot
 from .types import Memory, MemoryType, Scope
 
 _SCOPE_ORDER: tuple[Scope, ...] = ("project", "user", "knowledge")
 _COMMAND_ORDER: tuple[Scope, ...] = ("user", "knowledge", "project")
 _MUTATION_LOCK = Lock()
+_MAX_FILE_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,7 @@ class DeleteResult:
     removed: tuple[str, ...]
     readOnly: bool
     locked: bool
+    foreign: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,23 +68,26 @@ class _Directory:
 def routeScope(kind: MemoryType) -> Scope:
     if kind == "procedural":
         return "knowledge"
-    if kind in ("user", "feedback"):
-        return "user"
+    # Preference type never silently grants cross-project scope.
     return "project"
 
 
 def slug(text: str) -> str:
-    chars = (char if unicodedata.category(char)[0] in "LN" else " " for char in text.lower())
+    chars = (char if unicodedata.category(char)[0] in "LN" else " "
+             for char in unicodedata.normalize("NFC", text).lower())
     name = "-".join("".join(chars).split())
-    return name.encode("utf-16-le")[:80].decode("utf-16-le", errors="ignore") or "mem"
+    encoded = name.encode("utf-16-le")
+    if len(encoded) > 80:
+        return encoded[:62].decode("utf-16-le", errors="ignore") + "-" + hashlib.sha256(name.encode()).hexdigest()[:8]
+    return name or "mem"
 
 
 def projectIdOf(workspaceRoot: Path) -> str:
-    return slug(workspaceRoot.name)
+    return projectId(workspaceRoot)
 
 
 def keepKnowledgeForProject(memory: Memory, projectId: str) -> bool:
-    return memory.locked or bool(memory.origin and memory.origin == projectId)
+    return bool(memory.origin and memory.origin == projectId)
 
 
 def dedupKey(memory: Memory) -> str:
@@ -105,7 +113,10 @@ def _regular(file: Path, *, mutable: bool = False) -> bool:
 def _readSnapshot(file: Path, *, mutable: bool = False) -> tuple[Memory, bytes] | None:
     if not _regular(file, mutable=mutable):
         return None
-    raw = file.read_bytes()
+    with file.open("rb") as stream:
+        raw = stream.read(_MAX_FILE_BYTES + 1)
+    if len(raw) > _MAX_FILE_BYTES:
+        return None
     memory = parseMemoryFile(file.stem, raw.decode("utf-8"))
     if memory is None:
         return None
@@ -121,20 +132,47 @@ class MemoryStore:
     def __init__(
         self, cwd: Path, userRoot: Path, compatibility: Compatibility, *,
         today: Callable[[], str] | None = None,
+        agentName: str = "", agentScope: str = "",
+        eventRetentionDays: int = 90,
     ) -> None:
         self.cwd = cwd
+        self.projectRoot = projectRoot(cwd)
+        self.projectId = projectId(cwd)
+        self.userRoot = userRoot
+        self.compatibility = compatibility
+        self.agentName, self.agentScope = agentName, agentScope
+        if type(eventRetentionDays) is not int or not 1 <= eventRetentionDays <= 3650:
+            raise ValueError("Memory event retention must be 1..3650 days")
+        self.eventRetentionDays = eventRetentionDays
+        self.defaultScope: Scope | None = None
         self.today = today if today is not None else _today
         self._native: dict[Scope, Path] = {
-            "project": cwd / ".ruocun" / "memory",
+            "project": self.projectRoot / ".ruocun" / "memory",
             "user": userRoot / "memory",
             "knowledge": userRoot / "knowledge",
         }
+        self.allowedScopes: tuple[Scope, ...] = _SCOPE_ORDER
+        if agentName:
+            name = agentName.replace(":", "-")
+            if not isMemoryName(name) or agentScope not in {"user", "project", "local"}:
+                raise ValueError("Invalid agent memory identity")
+            root = agentDirectory(cwd, userRoot, name, agentScope)
+            self.defaultScope = "user" if agentScope == "user" else "project"
+            self.allowedScopes = (self.defaultScope,)
+            self._native[self.defaultScope] = root / "records"
         self._compatible: dict[Scope, list[_Directory]] = {scope: [] for scope in _SCOPE_ORDER}
         for source in compatibility.sources:
+            if agentName:
+                break
             if source.resource == "knowledge" and source.scope == "user":
                 self._compatible["knowledge"].append(_Directory(Path(source.path), source))
             elif source.resource == "memory" and source.scope in ("project", "user"):
                 self._compatible[source.scope].append(_Directory(Path(source.path), source))
+
+    def forWorkspace(self, cwd: Path) -> MemoryStore:
+        return self if cwd.resolve() == self.cwd.resolve() else MemoryStore(
+            cwd, self.userRoot, self.compatibility, today=self.today,
+            agentName=self.agentName, agentScope=self.agentScope, eventRetentionDays=self.eventRetentionDays)
 
     def _scan(self, directory: _Directory, scope: Scope, *, strictNative: bool) -> list[MemoryEntry]:
         try:
@@ -148,7 +186,7 @@ class MemoryStore:
             if strictNative and directory.source is None:
                 raise ToolRejected("原生记忆目录不可读，已保留现场。") from exc
             return []
-        result = []
+        result: list[MemoryEntry] = []
         for file in files:
             if file.suffix != ".md":
                 continue
@@ -163,11 +201,15 @@ class MemoryStore:
 
     def _load(
         self, scopes: Sequence[Scope], includeSuperseded: bool, *, strictNative: bool = False,
+        includeForgotten: bool = False,
     ) -> list[MemoryEntry]:
-        result = []
+        result: list[MemoryEntry] = []
         for scope in scopes:
+            if scope not in self.allowedScopes:
+                continue
             for directory in (_Directory(self._native[scope]), *self._compatible[scope]):
-                result.extend(self._scan(directory, scope, strictNative=strictNative))
+                result.extend(entry for entry in self._scan(directory, scope, strictNative=strictNative)
+                              if includeForgotten or not self._isForgotten(entry.scope, entry.memory))
         return result if includeSuperseded else [entry for entry in result if entry.memory.status == "active"]
 
     async def load(
@@ -176,13 +218,18 @@ class MemoryStore:
         return await asyncio.to_thread(self._load, tuple(scopes), includeSuperseded)
 
     def _loadNative(self, scope: Scope, includeSuperseded: bool) -> list[MemoryEntry]:
-        entries = self._scan(_Directory(self._native[scope]), scope, strictNative=True)
+        if scope not in self.allowedScopes:
+            return []
+        entries = [entry for entry in self._scan(_Directory(self._native[scope]), scope, strictNative=True)
+                   if not self._isForgotten(entry.scope, entry.memory)]
         return entries if includeSuperseded else [entry for entry in entries if entry.memory.status == "active"]
 
     async def loadNative(self, scope: Scope, *, includeSuperseded: bool = False) -> list[MemoryEntry]:
         return await asyncio.to_thread(self._loadNative, scope, includeSuperseded)
 
     def _writable(self, scope: Scope) -> Path:
+        if scope not in self.allowedScopes:
+            raise ToolRejected("该代理的记忆范围不允许此项写入。")
         directory = self._native[scope].absolute()
         try:
             if directory.resolve() != directory:
@@ -195,6 +242,105 @@ class MemoryStore:
         except (OSError, RuntimeError) as exc:
             raise ToolRejected("无法核对原生记忆目录，未修改。") from exc
         return directory
+
+    def _persistIdentity(self) -> None:
+        target = self.projectRoot / ".ruocun" / "project-id"
+        if not target.exists():
+            self._publishBytes(target, self.projectId.encode("ascii"))
+
+    @staticmethod
+    def _forgetKeys(memory: Memory) -> set[str]:
+        # No deleted text is retained. Names, aliases and body fingerprints prevent
+        # stale extraction/consolidation from recreating forgotten facts.
+        return {memory.name, dedupKey(memory), *memory.parents,
+                "body-" + hashlib.sha256(memory.text.encode()).hexdigest(),
+                *("evidence-" + hashlib.sha256((item.session + "\0" + item.message + "\0" + item.toolCallId).encode()).hexdigest()
+                  for item in memory.evidence)}
+
+    def _forgottenPath(self, scope: Scope, memory: Memory, key: str) -> Path:
+        owner = (memory.origin or self.projectId) if scope == "knowledge" else ""
+        digest = hashlib.sha256((owner + "\0" + key).encode()).hexdigest()
+        return self._native[scope] / ".forgotten" / f"{digest}.json"
+
+    def _isForgotten(self, scope: Scope, memory: Memory) -> bool:
+        if memory.locked:
+            return False
+        return any(self._forgottenPath(scope, memory, key).exists() for key in self._forgetKeys(memory))
+
+    def _checkRemembered(self, scope: Scope, memory: Memory) -> None:
+        if self._isForgotten(scope, memory):
+            raise ToolRejected("该记忆已被明确忘记；旧会话不能重新写入。用户明确重新要求后可用 remember_again。")
+
+    async def recordEvent(self, entry: MemoryEntry, event: str, *, session: str, reference: str,
+                          evidence: dict[str, Any] | None = None) -> None:
+        if event not in {"recalled", "adopted", "passed", "failed", "unverified", "not_applicable"}:
+            raise ValueError("Unknown memory event")
+        await asyncio.to_thread(self._recordEvent, entry, event, session, reference, evidence)
+
+    def _recordEvent(self, entry: MemoryEntry, event: str, session: str, reference: str,
+                     evidence: dict[str, Any] | None) -> None:
+        if entry.source is not None or self._isForgotten(entry.scope, entry.memory):
+            return
+        record = {"scope": entry.scope, "project": self.projectId, "name": entry.memory.name,
+                  "revision": entry.memory.revision, "event": event, "date": self.today(),
+                  "session": session, "reference": reference, "evidence": evidence or {}}
+        key = {field: record[field] for field in ("scope", "project", "name", "revision", "event", "session", "reference")}
+        identity = hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        directory = self._writable(entry.scope)
+        with _MUTATION_LOCK, memoryLease(directory):
+            current = self._occupantSnapshot(entry.path)
+            if current is None or not self._matchesSnapshot(entry, current):
+                raise ToolRejected("记忆版本已变，未记录旧版本反馈。")
+            target = self._eventDirectory(entry) / f"{identity}.json"
+            if not target.exists():
+                self._publishBytes(target, json.dumps(record, ensure_ascii=False).encode())
+
+    async def statistics(self, entry: MemoryEntry) -> dict[str, int]:
+        if entry.source is not None:
+            return {}
+        def read() -> dict[str, int]:
+            counts: dict[str, int] = {}
+            for file in self._eventDirectory(entry).glob("*.json"):
+                event = json.loads(file.read_text(encoding="utf-8"))
+                if (event.get("name") == entry.memory.name and event.get("revision") == entry.memory.revision
+                        and event.get("date", "") >= self._eventCutoff()):
+                    kind = event["event"]
+                    counts[kind] = counts.get(kind, 0) + 1
+            return counts
+        return await asyncio.to_thread(read)
+
+    def _eventDirectory(self, entry: MemoryEntry) -> Path:
+        return self._native[entry.scope] / ".events" / hashlib.sha256(entry.memory.name.encode()).hexdigest()[:24]
+
+    def _eventCutoff(self) -> str:
+        return (date.fromisoformat(self.today()) - timedelta(days=self.eventRetentionDays)).isoformat()
+
+    async def pruneEvents(self, scope: Scope) -> None:
+        def prune() -> None:
+            root = self._native[scope] / ".events"
+            if not root.exists():
+                return
+            with _MUTATION_LOCK, memoryLease(self._writable(scope)):
+                for file in root.glob("*/*.json"):
+                    if not _regular(file, mutable=True):
+                        continue
+                    event = json.loads(file.read_text(encoding="utf-8"))
+                    if event.get("date", "") < self._eventCutoff():
+                        file.unlink()
+        await asyncio.to_thread(prune)
+
+    async def retentionRecord(self, entry: MemoryEntry) -> Memory:
+        if entry.source is not None:
+            return replace(entry.memory, uses=0)
+        def read() -> Memory:
+            events = [json.loads(file.read_text(encoding="utf-8"))
+                      for file in self._eventDirectory(entry).glob("*.json")]
+            current = [event for event in events if event.get("revision") == entry.memory.revision
+                       and event.get("event") in {"adopted", "passed"}
+                       and event.get("date", "") >= self._eventCutoff()]
+            last = max([entry.memory.lastUsed, *(event["date"] for event in current)])
+            return replace(entry.memory, lastUsed=last, uses=sum(event["event"] == "passed" for event in current))
+        return await asyncio.to_thread(read)
 
     @staticmethod
     def _occupantSnapshot(target: Path) -> tuple[Memory, bytes] | None:
@@ -226,7 +372,10 @@ class MemoryStore:
         if parseMemoryFile(memory.name, serialized) != expected:
             raise ToolRejected("记忆元数据无法完整保存，保留原文件。")
         try:
-            return serialized.encode("utf-8")
+            data = serialized.encode("utf-8")
+            if len(data) > _MAX_FILE_BYTES:
+                raise ToolRejected("记忆超过文件大小预算，请拆分后保存。")
+            return data
         except UnicodeError as exc:
             raise ToolRejected("记忆写入前检查失败，保留原文件。") from exc
 
@@ -323,9 +472,11 @@ class MemoryStore:
         self, scope: Scope, memory: Memory, expected: MemoryEntry | None,
         preserveOriginal: bool, signal: Event | None,
     ) -> bool:
-        with _MUTATION_LOCK:
+        with _MUTATION_LOCK, memoryLease(self._writable(scope)):
             _checkCancellation(signal)
             directory = self._writable(scope)
+            self._persistIdentity()
+            self._checkRemembered(scope, memory)
             if expected is None:
                 if not isMemoryName(memory.name):
                     raise ToolRejected("记忆名不能用作安全文件名，未写入。")
@@ -350,6 +501,7 @@ class MemoryStore:
                 if preserveOriginal:
                     return self._publishPreserving(target, self._serialize(memory), current, signal)
             _checkCancellation(signal)
+            self._checkRemembered(scope, memory)
             self._publish(target, memory)
             return True
 
@@ -360,7 +512,7 @@ class MemoryStore:
         return await asyncio.to_thread(self._publishExpected, scope, memory, expected, preserveOriginal, signal)
 
     def _touchConfirmed(self, entry: MemoryEntry, today: str, signal: Event | None) -> bool:
-        with _MUTATION_LOCK:
+        with _MUTATION_LOCK, memoryLease(self._writable(entry.scope)):
             _checkCancellation(signal)
             directory = self._writable(entry.scope)
             # 已确认的锁定事实只允许刷新日期，正文和其他元数据须保留。
@@ -381,7 +533,7 @@ class MemoryStore:
         return await asyncio.to_thread(self._touchConfirmed, entry, today, signal)
 
     def _deleteExpected(self, entry: MemoryEntry, signal: Event | None) -> bool:
-        with _MUTATION_LOCK:
+        with _MUTATION_LOCK, memoryLease(self._writable(entry.scope)):
             _checkCancellation(signal)
             if entry.source is not None or entry.memory.locked:
                 return False
@@ -424,22 +576,33 @@ class MemoryStore:
     async def writeConsolidationMarker(self, scope: Scope, now: int, *, signal: Event | None = None) -> None:
         await asyncio.to_thread(self._writeConsolidationMarker, scope, now, signal)
 
-    def _upsert(self, scope: Scope, candidate: Memory, signal: Event | None) -> UpsertResult:
-        with _MUTATION_LOCK:
+    def _upsert(self, scope: Scope, candidate: Memory, signal: Event | None, rememberAgain: bool = False) -> UpsertResult:
+        with _MUTATION_LOCK, memoryLease(self._writable(scope)):
             _checkCancellation(signal)
             directory = self._writable(scope)
-            entries = self._load(_SCOPE_ORDER, True, strictNative=True)
+            self._persistIdentity()
+            if scope in {"project", "knowledge"}:
+                candidate = replace(candidate, origin=self.projectId)
+            if rememberAgain:
+                for key in self._forgetKeys(candidate):
+                    self._forgottenPath(scope, candidate, key).unlink(missing_ok=True)
+                forgotten = directory / ".forgotten"
+                if forgotten.exists():
+                    sync_directory(forgotten)
+            self._checkRemembered(scope, candidate)
+            entries = self._load((scope,), True, strictNative=True)
             key = dedupKey(candidate)
             match = next((entry for entry in entries if entry.memory.status == "active"
-                          and not entry.memory.locked and (entry.memory.name == candidate.name
+                          and (scope != "knowledge" or entry.memory.origin == candidate.origin)
+                          and not entry.memory.locked and (entry.memory.name in (candidate.name, candidate.name + "-" + self.projectId[-8:])
                                                            or dedupKey(entry.memory) == key)), None)
             if match is not None and match.source is not None:
                 raise ToolRejected("匹配记忆来自只读兼容来源，请明确导入原生数据后再修改。")
-            memory = candidate if match is None else replace(
-                match.memory, title=candidate.title or match.memory.title, text=candidate.text,
-                lastUsed=candidate.lastUsed, importance=max(match.memory.importance, candidate.importance),
-                uses=match.memory.uses + 1,
-            )
+            memory = candidate if match is None else replace(candidate,
+                name=match.memory.name, title=candidate.title or match.memory.title,
+                created=match.memory.created, uses=match.memory.uses,
+                revision=match.memory.revision + 1,
+                importance=max(match.memory.importance, candidate.importance))
             if not isMemoryName(memory.name):
                 raise ToolRejected("记忆名不能用作安全文件名，未写入。")
             target = directory / f"{memory.name}.md"
@@ -451,13 +614,20 @@ class MemoryStore:
                     index += 1
                     occupant = self._occupant(target)
                 memory = replace(memory, name=target.stem)
+            elif (occupant is not None and scope == "knowledge" and occupant.origin != candidate.origin):
+                memory = replace(memory, name=memory.name + "-" + self.projectId[-8:])
+                target = directory / f"{memory.name}.md"
+                if target.exists():
+                    raise ToolRejected("知识记忆目标冲突，保留原件。")
             elif occupant is not None and (match is None or occupant != match.memory):
                 raise ToolRejected("写入目标已有另一条记忆，保留原文件。")
             _checkCancellation(signal)
+            self._checkRemembered(scope, memory)
             self._publish(target, memory)
             if match is not None:
                 for entry in entries:
                     if (entry.source is None and entry.path.parent == directory and entry.path != target
+                            and (scope != "knowledge" or entry.memory.origin == memory.origin)
                             and not entry.memory.locked and dedupKey(entry.memory) == dedupKey(memory)):
                         try:
                             self._unlink(entry)
@@ -466,35 +636,71 @@ class MemoryStore:
                             raise RuntimeError("已写入记忆，重复项清理未确认。") from exc
             return UpsertResult("added" if match is None else "updated", memory.name)
 
-    async def upsert(self, scope: Scope, candidate: Memory, *, signal: Event | None = None) -> UpsertResult:
-        return await asyncio.to_thread(self._upsert, scope, candidate, signal)
+    async def upsert(self, scope: Scope, candidate: Memory, *, signal: Event | None = None,
+                     rememberAgain: bool = False) -> UpsertResult:
+        return await asyncio.to_thread(self._upsert, scope, candidate, signal, rememberAgain)
 
     def _delete(self, key: str, exactName: bool, signal: Event | None) -> DeleteResult:
         with _MUTATION_LOCK:
             _checkCancellation(signal)
-            scopes = _COMMAND_ORDER if exactName else _SCOPE_ORDER
-            entries = self._load(scopes, True, strictNative=True)
+            prefix, slash, rest = key.partition("/")
+            explicit_scope = prefix if slash and prefix in _SCOPE_ORDER else None
+            if explicit_scope:
+                key = rest
+            if not key.strip() or slash and explicit_scope is None:
+                raise ToolRejected("请用明确的记忆名称或 scope/name。")
+            scopes = (explicit_scope,) if explicit_scope else (_COMMAND_ORDER if exactName else _SCOPE_ORDER)
+            entries = self._load(scopes, True, strictNative=True, includeForgotten=True)
             normalized = slug(key)
             matches = [entry for entry in entries if
                        (entry.path.stem == key if exactName else
                         entry.path.stem in (key, normalized) or bool(entry.memory.title
                                                                      and slug(entry.memory.title) == normalized))]
-            writable = [entry for entry in matches if entry.source is None and not entry.memory.locked]
+            if len({entry.scope for entry in matches}) > 1 and explicit_scope is None:
+                raise ToolRejected("同名记忆存在于多个范围，请用 scope/name 明确要忘记的条目。")
+            # Derived summaries retain parent identities and are forgotten too.
+            matched_names = {(entry.scope, entry.memory.name) for entry in matches}
+            while True:
+                derived = [entry for entry in entries if entry not in matches
+                           and any((entry.scope, parent) in matched_names for parent in entry.memory.parents)]
+                if not derived:
+                    break
+                matches.extend(derived)
+                matched_names.update((entry.scope, entry.memory.name) for entry in derived)
+            writable = [entry for entry in matches if entry.source is None and not entry.memory.locked
+                        and (entry.scope != "knowledge" or entry.memory.origin == self.projectId)]
             removed: list[str] = []
             _checkCancellation(signal)
             for entry in writable:
                 try:
-                    deleted = self._unlink(entry)
+                    with memoryLease(self._writable(entry.scope)):
+                        current = self._occupantSnapshot(entry.path)
+                        if current is None or not self._matchesSnapshot(entry, current):
+                            raise ToolRejected("记忆已更新，未忘记旧版本，请重读。")
+                        # Publish the tombstone first: a crash cannot revive it.
+                        for key in self._forgetKeys(entry.memory):
+                            self._publishBytes(self._forgottenPath(entry.scope, entry.memory, key), b"{}")
+                        deleted = self._unlink(entry)
+                        for event_file in self._eventDirectory(entry).glob("*.json"):
+                            event = json.loads(event_file.read_text(encoding="utf-8"))
+                            if event.get("name") == entry.memory.name:
+                                event_file.unlink()
+                        if self._eventDirectory(entry).exists():
+                            sync_directory(self._eventDirectory(entry))
+                        for backup in self._native[entry.scope].glob(".*.bak"):
+                            snapshot = _readSnapshot(backup, mutable=True)
+                            if snapshot and self._forgetKeys(snapshot[0]) & self._forgetKeys(entry.memory):
+                                backup.unlink()
+                        sync_directory(self._native[entry.scope])
                 except ToolRejected as exc:
                     if not removed:
                         raise
                     raise RuntimeError("部分记忆已删除，后续删除未确认。") from exc
                 if deleted:
                     removed.append(entry.path.stem)
-                    if exactName:
-                        break
             return DeleteResult(tuple(removed), any(entry.source is not None for entry in matches),
-                                any(entry.memory.locked for entry in matches))
+                                any(entry.memory.locked for entry in matches),
+                                any(entry.scope == "knowledge" and entry.memory.origin != self.projectId for entry in matches))
 
     async def delete(self, key: str, *, exactName: bool = False, signal: Event | None = None) -> DeleteResult:
         return await asyncio.to_thread(self._delete, key, exactName, signal)
