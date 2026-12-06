@@ -4,7 +4,7 @@
 
 **Coding Agent 工程参考实现**
 
-[![发布 v2.4.1](https://img.shields.io/badge/Release-v2.4.1-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1)
+[![发布 v2.4.2](https://img.shields.io/badge/Release-v2.4.2-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -80,6 +80,10 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 从 v2.3.0 起，默认使用新版记忆实现，普通 CLI 启动时仍加载已有记忆。用 `/memory project enable` 在当前工作区开启工程记忆，跨会话复用规则、失败线索和验证结果。用 `/memory project status` 查看来源范围、占用和检索状态。[记忆设计与操作](docs/memory-design.md)
 
+## v2.4.2 的崩溃恢复
+
+重新打开原会话后，若存会核验留存的 Shell 回执和文件结果。证据和原授权齐备时，最多自动接续一次。有可信合并材料的单处 `Edit` 可以保留双方改动并续跑，同一处有不同改法时可以用 `/recovery` 查看差异和候选。[安装与恢复](docs/install-and-recovery.md)
+
 ## v2.4.1 的工具权限与沙箱
 
 项目内常见的读写和测试可以自动执行。需要确认时，在当前终端批准具体动作，独立步骤可以继续。使用已有登录和读取凭据原文分别授权。Windows 前台 Bash 可选 `shell="linux"`，在 WSL2 内运行需要本地端口的 Linux 测试。[Windows 沙箱说明](docs/windows-sandbox.md)
@@ -90,11 +94,11 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 ## 快速开始
 
-当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.4.1-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-2.4.2-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 
