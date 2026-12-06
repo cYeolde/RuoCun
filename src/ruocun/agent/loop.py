@@ -25,7 +25,7 @@ from ..client.resilient import (
 )
 from ..client.types import StreamChatOptions, StreamDelta, Usage
 from ..obs.backend import getObsMeta
-from ..session.cache_audit import cachePrefixFingerprint
+from ..session.cache_audit import cachePrefixFingerprint, cacheWireFields
 from ..session.messages import flushReadImages
 from ..session.session import Session
 from ..tools.execute import Registry
@@ -287,7 +287,6 @@ async def run_turn(
         session.lastSentLength = len(session.messages)
         system = opts["messages"][0].get("content") if opts["messages"] else ""
         tools_raw = json.dumps(opts["tools"], ensure_ascii=False, separators=(",", ":"))
-        session.notePrefix(cachePrefixFingerprint(opts["model"], system if isinstance(system, str) else "", tools_raw))
         active_request = stream
 
         def receive_delta(value: StreamDelta, current: _RequestStream = stream) -> None:
@@ -321,19 +320,29 @@ async def run_turn(
             request_error, response = exc, None
         finally:
             active_request = None
-        if response is not None and response.usage:
-            session.addPrimaryUsage(cast(Usage, response.usage), opts["model"])
+        if response is not None and response.request_body:
+            try:
+                fields = cacheWireFields(response.request_body, response.request_url or "", lambda value: value)
+                session.notePrefix(cachePrefixFingerprint(fields["model"], fields["sys"], fields["tools"]))
+            except Exception:
+                pass  # 前缀诊断不能阻止正常执行。
+        if response is not None:
+            usage_model = response.request_body.get("model", opts["model"])
+            session.addPrimaryUsage(cast(Usage, response.usage or {}),
+                                    usage_model if isinstance(usage_model, str) else opts["model"])
             if ctx.cacheAudit is not None:
                 redact = ctx.auditRedact or str
                 identity = getObsMeta()
                 record = {"agent": "sub" if ctx.subagentDepth else "main", "depth": ctx.subagentDepth,
-                    "turn": turns, "model": opts["model"], "usage": cast(Usage, response.usage),
+                    "turn": turns, "model": opts["model"], "usage": cast(Usage, response.usage or {}),
                     "sys": redact(system if isinstance(system, str) else ""), "tools": redact(tools_raw), "tail": ""}
                 if ctx.subagentDepth:
                     record["subId"] = identity.get("runId", "")
                 else:
                     record["msgs"] = redact(json.dumps(opts["messages"], ensure_ascii=False))
                 try:
+                    if response.request_body:
+                        record.update(cacheWireFields(response.request_body, response.request_url or "", redact))
                     ctx.cacheAudit.record(cast(Any, record))
                 except Exception:
                     pass  # 观测失败时，模型结果和工具派发照常完成。

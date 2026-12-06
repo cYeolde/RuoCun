@@ -32,7 +32,7 @@ def test_accumulates_usage_and_cache_ratio():
 def test_missing_cache_and_empty_sessions():
     s = Session("S", "m", env={})
     s.addUsage({"prompt_tokens": 100, "completion_tokens": 10})
-    assert s.usage["cacheHitTokens"] == 0 and s.cacheHitRatio() == 0
+    assert s.usage["cacheHitTokens"] == 0 and s.cacheHitRatio() is None
 
 
 def test_cache_bust_fires_for_high_prefix_collapse():

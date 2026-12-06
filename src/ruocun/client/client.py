@@ -392,6 +392,7 @@ def runStreamAttempt(
     body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
     if state_out is not None:
         state_out["body"] = body
+        state_out["url"] = url
     response = send(url, headers, body_bytes)
     if not 200 <= response.status < 300:
         raise ApiError(

@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from typing import Literal, TypedDict
 
 from ..client.types import ChatMessage, Usage
+from .cache_audit import cacheUsage
 from .cost import estimateCostByModel
 
 Mode = Literal["normal", "plan"]
@@ -60,8 +61,8 @@ class Session:
         selected = self.model if model is None else model
         prompt = u.get("prompt_tokens", 0) or 0
         completion = u.get("completion_tokens", 0) or 0
-        hit = u.get("prompt_cache_hit_tokens", 0) or 0
-        miss = u.get("prompt_cache_miss_tokens", 0) or 0
+        cache_hit, cache_miss, _ = cacheUsage(u)
+        hit, miss = cache_hit or 0, cache_miss or 0
         bucket = self._modelUsage.setdefault(selected, _emptyUsage())
         for totals in (self.usage, bucket):
             totals["promptTokens"] += prompt
@@ -73,11 +74,12 @@ class Session:
         """登记工具循环的模型调用，并更新该循环的上下文和缓存诊断。"""
         self.addUsage(u, model)
         prompt = u.get("prompt_tokens", 0) or 0
-        hit = u.get("prompt_cache_hit_tokens", 0) or 0
         if model == self.model and prompt:
             self.lastPromptTokens = prompt
-        if prompt >= 4000:
-            ratio = hit / prompt
+        _, _, ratio = cacheUsage(u)
+        if ratio is None:
+            self._lastCacheRatio = None
+        elif prompt >= 4000:
             if (self._lastCacheRatio is not None and self._lastCacheRatio >= .5
                     and self._lastCacheRatio - ratio >= .5 and self._cacheBustWarner is not None):
                 self._cacheBustWarner({
@@ -92,9 +94,10 @@ class Session:
         keys = dict.fromkeys([*self._prevFp, *self._curFp])
         return [key for key in keys if self._prevFp.get(key) != self._curFp.get(key)]
 
-    def cacheHitRatio(self) -> float:
+    def cacheHitRatio(self) -> float | None:
         prompt = self.usage["promptTokens"]
-        return self.usage["cacheHitTokens"] / prompt if prompt > 0 else 0
+        measured = self.usage["cacheHitTokens"] + self.usage["cacheMissTokens"]
+        return self.usage["cacheHitTokens"] / prompt if prompt > 0 and measured == prompt else None
 
     def costCNY(self) -> float:
         return estimateCostByModel(self._modelUsage, self._env)

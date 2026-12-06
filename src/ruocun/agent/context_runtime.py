@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from importlib.resources import files
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from ..client.client import buildRequestBody
 from ..client.resilient import ResilientContext, ResilientResult, streamChatResilient
@@ -24,7 +24,7 @@ from ..client.types import ChatMessage, StreamChatOptions, Usage
 from ..config.compat import resolve_env
 from ..config.model_selection import getAgentModel
 from ..config.profiles import Provider, contextWindowFor
-from ..session.cache_audit import CacheAuditSink
+from ..session.cache_audit import CacheAuditSink, cacheWireFields
 from ..session.context_window import parseContextWindow
 from ..session.contract import ArchiveDerivation, ArchiveRewrite
 from ..session.cost import formatCNY
@@ -226,22 +226,30 @@ class ContextManager:
                 break
         return protected
 
-    def _recordUsage(self, usage: Usage | None, model: str, options: StreamChatOptions | None = None) -> None:
-        if usage is None:
-            return
-        self.usage_session.addUsage(usage, model)
+    def _recordUsage(self, usage: Usage | None, model: str, options: StreamChatOptions | None = None,
+                     response: ResilientResult | None = None) -> None:
+        actual_model = response.request_body.get("model") if response is not None else None
+        if isinstance(actual_model, str):
+            model = actual_model
+        if usage is not None:
+            self.usage_session.addUsage(usage, model)
         if self.cache_sink is not None:
             redact = self.journal.redact
             body = self.request_body(options) if options is not None else {}
             messages = body.get("messages", body.get("input", []))
             first = messages[0] if isinstance(messages, list) and messages else {}
             system = body.get("instructions", first.get("content", "") if isinstance(first, dict) else "")
-            self.cache_sink.record({"agent": "summary", "depth": 0, "turn": 0, "model": model,
-                "usage": usage, "sys": redact(system if isinstance(system, str) else str(system)),
+            entry = {"agent": "summary", "depth": 0, "turn": 0, "model": model,
+                "usage": usage or {}, "sys": redact(system if isinstance(system, str) else str(system)),
                 "tools": redact(json.dumps(body.get("tools", []), ensure_ascii=False,
                                            separators=(",", ":"))) if options is not None else "",
                 "tail": redact(COMPACT_INSTRUCTION) if options is not None else "",
-                "msgs": redact(json.dumps(messages, ensure_ascii=False))})
+                "msgs": redact(json.dumps(messages, ensure_ascii=False)), "wireSource": "constructed"}
+            if response is not None and response.request_body:
+                entry.update(cacheWireFields(response.request_body, response.request_url or "", redact))
+                # 保留摘要任务标签，不把稳定摘要指令与正文混为工具定义。
+                entry["tail"] = redact(COMPACT_INSTRUCTION)
+            self.cache_sink.record(cast(Any, entry))
 
     def _pinnedTodos(self) -> str | None:
         """恢复后可能只有待办置顶记录。按顺序读取已确认的更新，显式空列表也会清除旧记录。
@@ -338,14 +346,14 @@ class ContextManager:
             except Exception:
                 self._recordUsage(received_usage, model, options)
             else:
-                self._recordUsage(received_usage if received_usage is not None else cast(Usage | None, response.usage), model, options)
+                self._recordUsage(received_usage if received_usage is not None else cast(Usage | None, response.usage), model, options, response)
             raise InterruptedError("上下文压缩已取消，原上下文已保留。") from exc
         except Exception as exc:
             self._recordUsage(received_usage, model, options)
             if self.ctx.signal.is_set():
                 raise InterruptedError("上下文压缩已取消，原上下文已保留。") from exc
             raise
-        self._recordUsage(received_usage if received_usage is not None else cast(Usage | None, response.usage), model, options)
+        self._recordUsage(received_usage if received_usage is not None else cast(Usage | None, response.usage), model, options, response)
         if response.cancelled or self.ctx.signal.is_set():
             raise InterruptedError("上下文压缩已取消，原上下文已保留。")
         if (response.status != "complete" or response.error
@@ -480,9 +488,11 @@ class ContextManager:
                   else "未设提醒阈值")
         turns = "不限" if self.max_turns == math.inf else _numberText(self.max_turns)
         policy = "达到预算硬停" if self.budget_hard else "默认提醒不停"
+        ratio = self.session.cacheHitRatio()
+        cache_ratio = f"{ratio * 100:.1f}%" if ratio is not None else "未知（含未确认用量）"
         return (f"累计token（可能含历史）:输入 {usage['promptTokens']} tok(cache 命中 {usage['cacheHitTokens']},"
-                f"命中率 {self.session.cacheHitRatio() * 100:.1f}%)· 输出 {usage['completionTokens']} tok\n"
-                f"本次进程费用:约 {formatCNY(self.session.costCNY())}（历史费用不完整）\n"
+                f"命中率 {cache_ratio})· 输出 {usage['completionTokens']} tok\n"
+                f"本次进程费用:约 {formatCNY(self.session.costCNY())}（历史费用不完整；未知缓存输入按未命中价估计）\n"
                 f"本次进程预算:{budget} · {policy} · 主轮数上限 {turns}")
 
     def _contextReport(self) -> str:

@@ -223,6 +223,7 @@ class ResilientResult:
     replayed: bool = False
     content_duplicated: bool = False
     cancelled: bool = False
+    request_url: str | None = None
 
 
 class IdleWatchdog:
@@ -415,6 +416,7 @@ def _recoverable(
 def _nonStreamingFallback(
     opts: StreamChatOptions, transport: client.Transport,
     env: Mapping[str, str] | None,
+    state_out: dict[str, Any] | None = None,
 ) -> tuple[list[StreamDelta], dict[str, Any], dict[str, Any] | None, str | None]:
     """流式失败且允许兜底时，执行一次非流式请求。
 
@@ -435,6 +437,8 @@ def _nonStreamingFallback(
         "Authorization": f"Bearer {opts['apiKey']}",
     }
     body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
+    if state_out is not None:
+        state_out.update(body=body, url=url)
     response = transport(url, headers, body_bytes)
     if not 200 <= response.status < 300:
         raise client.ApiError(
@@ -575,6 +579,7 @@ def streamChatResilient(
             replayed=any(a.replayed for a in attempts),
             content_duplicated=sum(1 for a in attempts if a.yielded_any) > 1,
             cancelled=cancelled,
+            request_url=state_out.get("url"),
         )
 
     def mkrec(
@@ -814,7 +819,7 @@ def streamChatResilient(
                             'The value of "delay" is out of range. '
                             'It must be an integer between 0 and 4294967295.'
                         )
-                    fb = _nonStreamingFallback(opts, attempt_send, env)
+                    fb = _nonStreamingFallback(opts, attempt_send, env, state_out)
                     fallback_watchdog.check()
                     deltas, message, usage, finish = fb
                     if ctx.on_delta is not None:

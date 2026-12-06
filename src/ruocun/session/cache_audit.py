@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Literal, NotRequired, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from urllib.parse import urlsplit
 
 from ..client.types import Usage
 from ..config.compat import resolve_env
@@ -28,6 +30,9 @@ class CacheAuditInput(TypedDict):
     tools: str
     tail: str
     msgs: NotRequired[str]
+    route: NotRequired[str]
+    options: NotRequired[str]
+    wireSource: NotRequired[str]
 
 
 class CacheAuditDelta(TypedDict):
@@ -44,10 +49,12 @@ class CacheAuditEvent(TypedDict):
     turn: int
     model: str
     prompt: int
-    hit: int
-    miss: int
+    hit: int | None
+    miss: int | None
     completion: int
-    ratio: float
+    ratio: float | None
+    cache_usage_known: NotRequired[bool]
+    wireSource: NotRequired[str]
     fp: dict[str, str]
     changed: list[str]
     delta: NotRequired[dict[str, CacheAuditDelta]]
@@ -80,6 +87,37 @@ def cachePrefixFingerprint(model: str, system: str, tools: str) -> dict[str, str
     return {"model": model, "sys": _cheapHash(system), "tools": _cheapHash(tools), "tail": _cheapHash("")}
 
 
+def cacheWireFields(body: dict[str, Any], route: str, redact: Callable[[str], str]) -> dict[str, str]:
+    """对实际已发送的请求分维比较；不记录 HTTP 认证头。"""
+    messages = body.get("messages", body.get("input", []))
+    first = messages[0] if isinstance(messages, list) and messages else {}
+    system = body.get("instructions", first.get("content", "") if isinstance(first, dict) else "")
+    dump = lambda value: redact(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    options = {key: value for key, value in body.items()
+               if key not in {"model", "messages", "input", "instructions", "tools"}}
+    parsed = urlsplit(route)
+    safe_route = (f"{parsed.scheme}://{parsed.hostname or ''}:{parsed.port or ''}{parsed.path}"
+                  + "#" + hashlib.sha256(route.encode()).hexdigest())
+    return {"model": str(body.get("model", "")), "sys": dump(system),
+            "tools": dump(body.get("tools", [])), "msgs": dump(messages), "tail": "",
+            "route": redact(safe_route), "options": dump(options), "wireSource": "sent" if route else "body-only"}
+
+
+def cacheUsage(usage: Usage) -> tuple[int | None, int | None, float | None]:
+    prompt = usage.get("prompt_tokens")
+    hit = usage.get("prompt_cache_hit_tokens")
+    if "prompt_cache_hit_tokens" not in usage:
+        details = usage.get("prompt_tokens_details")
+        hit = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(hit) is not int or hit < 0:
+        return None, None, None
+    if type(prompt) is not int or prompt <= 0:
+        return hit, None, None
+    if hit > prompt:
+        return None, None, None
+    return hit, prompt - hit, hit / prompt
+
+
 class Divergence(TypedDict):
     firstDiffAt: int
     sample: str
@@ -107,13 +145,14 @@ class _Sink:
 
     def record(self, inp: CacheAuditInput) -> None:
         key = f"{inp['agent']}:{inp.get('subId', '')}:{inp['depth']}"
-        current = {"model": inp["model"], "sys": inp["sys"], "tools": inp["tools"], "tail": inp["tail"]}
+        current = {"model": inp["model"], "sys": inp["sys"], "tools": inp["tools"], "tail": inp["tail"],
+                   "msgs": inp.get("msgs", ""), "route": inp.get("route", ""), "options": inp.get("options", "")}
         previous = self.previous.get(key)
         changed: list[str] = []
         delta: dict[str, CacheAuditDelta] = {}
         if previous is not None:
-            for dimension in ("model", "sys", "tools", "tail"):
-                if _cheapHash(current[dimension]) != _cheapHash(previous[dimension]):
+            for dimension in current:
+                if current[dimension] != previous[dimension]:
                     changed.append(dimension)
                     if dimension != "model":
                         difference = divergence(previous[dimension], current[dimension])
@@ -134,11 +173,12 @@ class _Sink:
             }
         usage = inp["usage"]
         prompt = usage.get("prompt_tokens", 0)
-        hit = usage.get("prompt_cache_hit_tokens", 0)
+        hit, miss, ratio = cacheUsage(usage)
         event: CacheAuditEvent = {
             "agent": inp["agent"], "depth": inp["depth"], "turn": inp["turn"], "model": inp["model"],
-            "prompt": prompt, "hit": hit, "miss": usage.get("prompt_cache_miss_tokens", 0),
-            "completion": usage.get("completion_tokens", 0), "ratio": hit / prompt if prompt > 0 else 0,
+            "prompt": prompt, "hit": hit, "miss": miss,
+            "completion": usage.get("completion_tokens", 0), "ratio": ratio,
+            "cache_usage_known": hit is not None, "wireSource": inp.get("wireSource", "unavailable"),
             "fp": {key: _cheapHash(value) for key, value in current.items()},
             "changed": changed, "ts": int(time.time() * 1000),
         }
@@ -182,20 +222,31 @@ def formatCacheReport(events: list[CacheAuditEvent], ttlMs: float = 5 * 60 * 100
     if not events:
         return "缓存审计为空。"
     rows: list[str] = []
-    previous_ts = 0
+    previous_ts: dict[str, int] = {}
     for event in events:
         sub_id = f"#{event['subId']}" if event.get("subId") else ""
         who = "main" if event["agent"] == "main" else f"{event['agent']}{sub_id}@{event['depth']}"
-        percent = _fixed(event["ratio"] * 100, 0).rjust(3)
+        known = event.get("cache_usage_known") is True
+        ratio = event.get("ratio") if known else None
+        percent = _fixed(ratio * 100, 0).rjust(3) + "%" if ratio is not None else "未知"
         changed = event.get("changed", [])
         timestamp = event.get("ts", 0)
-        idle = timestamp - previous_ts if previous_ts else 0
+        key = f"{event['agent']}:{event.get('subId', '')}:{event['depth']}"
+        prior = previous_ts.get(key, 0)
+        idle = timestamp - prior if prior else 0
         flag = ""
         if changed:
             flag = f"⚠ 破:{'/'.join(changed)}"
-        elif event["ratio"] < .3 and event["prompt"] >= 4000 and idle > ttlMs:
-            flag = f"· TTL过期(空闲{_fixed(idle / 60000, 1)}min)"
-        rows.append(f"  t{event['turn']} {who.ljust(12)} {str(event['prompt']).rjust(7)}tok 命中{percent}% {flag}")
-        previous_ts = timestamp
+        elif (ratio is not None and ratio < .3 and event["prompt"] >= 4000
+              and idle > ttlMs and event.get("wireSource") == "sent"):
+            flag = f"· 疑似缓存失效(同执行空闲{_fixed(idle / 60000, 1)}min；未获服务端原因确认)"
+        rows.append(f"  t{event['turn']} {who.ljust(12)} {str(event['prompt']).rjust(7)}tok 命中{percent} {flag}")
+        previous_ts[key] = timestamp
+    measured = [event for event in events if event.get("cache_usage_known") is True
+                and event.get("ratio") is not None and event["prompt"] > 0]
+    measured_prompt = sum(event["prompt"] for event in measured)
+    measured_hit = sum(event["hit"] or 0 for event in measured)
+    aggregate = (_fixed(measured_hit / measured_prompt * 100, 2) + "%" if measured_prompt else "未知")
     return (f"缓存审计(记录 {len(events)}):\n" + "\n".join(rows)
-            + "\n(⚠破=某前缀维变化;TTL过期=四维稳但空闲超时,非bug。详查 cache.jsonl 的 delta)")
+            + f"\n已确认用量的加权命中率：{aggregate}（覆盖 {len(measured)}/{len(events)} 条，未知项不计入）"
+            + "\n(⚠破=本地输入维变化；未知=用量未确认或旧日志缺可用性标记。疑似失效仅为线索，还需核对路由、请求与服务状态。)")
