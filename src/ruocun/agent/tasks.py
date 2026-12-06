@@ -36,6 +36,7 @@ from .background_types import (
     isTerminal,
 )
 from .monitor import runMonitor
+from .subagent_report import buildAgentReport, observeVersion
 from .resume_agent import (
     agentCheckpointSnapshot,
     agentOutputMessages,
@@ -818,6 +819,10 @@ class TaskManager:
                                              tool_batch_scope=self.conversation.agent_tool_batches, on_boundary=boundary)
             output_messages = await agentOutputMessages(self.conversation, execution.record)
             status, result = settleAgentTurn(output_messages, outcome)
+            if status == "completed":
+                version = await asyncio.to_thread(observeVersion,
+                    str(prepared.ctx.cwd or prepared.ctx.workspaceRoot), dict(prepared.env))
+                result = buildAgentReport(result, version, run.run_id, prepared.dispatch_context)
             if status == "completed" and self.handoff is not None and prepared.parent_mode == "auto" and not prepared.ctx.signal.is_set():
                 warning = await self.handoff(self.conversation.redacted_messages(prepared.session.messages), prepared.definition.agent_type)
                 if warning:

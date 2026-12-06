@@ -48,6 +48,7 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
         "budget": prepared.session.budgetCNY, "turnLimit": prepared.max_turns, "turnsRemaining": prepared.max_turns,
         "reasoningEffort": prepared.reasoning_effort,
         "toolPolicy": "background" if prepared.is_async else "synchronous",
+        "dispatchContext": copy.deepcopy(prepared.dispatch_context),
         "messages": copy.deepcopy(prepared.session.messages if messages is None else messages),
     }
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 import threading
 import uuid
@@ -50,6 +51,7 @@ from .bundled_agents import bundledAgentDefinitions
 from .context_runtime import ContextJournal, ContextManager
 from .fork_agent import FORK_AGENT, forkRequestMessages
 from .loop import Journal, Request, TurnResult, run_turn
+from .subagent_report import REPORT_INSTRUCTION, buildAgentReport, observeVersion
 from .resume_agent import (
     agentCheckpointSnapshot,
     agentOutputMessages,
@@ -265,6 +267,7 @@ class PreparedAgentRun:
     mcp_runtime: AgentMcpRuntime | None = None
     archive_source_scope: str | None = None
     archive_source_indices: tuple[int, ...] | None = None
+    dispatch_context: dict[str, Any] | None = None
 
 
 def prepareAgentRun(
@@ -457,6 +460,15 @@ async def prepareAgentDispatch(
             if [parent.messages[index] for index in indices] != prepared.session.messages[:-1]:
                 raise AgentFailure("Fork可见前缀与父请求来源不一致，未派发。")
             prepared = replace(prepared, archive_source_scope="main", archive_source_indices=indices)
+        context = await asyncio.to_thread(observeVersion, str(prepared.ctx.cwd or prepared.ctx.workspaceRoot), dict(env))
+        dispatch: dict[str, Any] = {"child": context}
+        if tree is not None:
+            dispatch["parent"] = await asyncio.to_thread(
+                observeVersion, str(parent_ctx.cwd or parent_ctx.workspaceRoot), dict(env))
+            dispatch["worktree_notice"] = "隔离树来自创建时 HEAD，父目录未提交/未跟踪改动未自动复制。"
+        prepared = replace(prepared, dispatch_context=dispatch)
+        prepared.session.messages.append({"role": "user", "content": REPORT_INSTRUCTION
+                                         + "\n[程序观察的派发现场]\n" + json.dumps(dispatch, ensure_ascii=False)})
         await openPreparedAgentMcp(prepared)
         if parent_ctx.signal.is_set():
             await closePreparedAgentMcp(prepared)
@@ -587,6 +599,8 @@ def createAgentRunner(
             final_text = next((message["content"] for message in reversed(activity)
                                if message.get("role") == "assistant" and isinstance(message.get("content"), str)
                                and message["content"]), "(子代理无最终输出)")
+            version = await asyncio.to_thread(observeVersion, str(child_ctx.cwd or child_ctx.workspaceRoot), dict(prepared.env))
+            final_text = buildAgentReport(final_text, version, run_ref.run_id, prepared.dispatch_context)
             await journal.finish(child, "completed", final_text)
             # 先保存当前登记，再释放服务进程的工作目录句柄，最后清理 Git 工作树。
             await closePreparedAgentMcp(prepared)

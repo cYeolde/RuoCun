@@ -1583,6 +1583,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     "先做其他独立工作，无独立工作时单独调用 TaskWait 等待此 id。")
             if tree is not None:
                 text += f"\n[同机 Git 工作树：{tree.root}，分支 {tree.branch}。]"
+                text += "\n[程序观察的派发现场]\n" + json.dumps(prepared.dispatch_context, ensure_ascii=False)
             return text
 
         ctx.launchAgent, ctx.agentRunsInBackground = launch_agent, runs_in_background
@@ -1613,6 +1614,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     user_root=user_root,
                     cwd=working if workspace != project else None,
                 )
+                prepared = replace(prepared, dispatch_context=copy.deepcopy(saved.get("dispatchContext")))
                 digest = (prepared.mcp_runtime.definition_digest if prepared.mcp_runtime is not None else
                           prepared.ctx.mcpConfigDigest if any(name.startswith("mcp__") for name in saved.get("toolRoster", []))
                           else None)
