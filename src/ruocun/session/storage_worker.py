@@ -185,6 +185,19 @@ class StorageWorker:
         accepted = copy.deepcopy(intent)
         return self._enqueue_write(lambda port, owner: copy.deepcopy(port.commit_intent(owner, accepted)))
 
+    def enqueue_file_evidence(self, ref: ToolRef, evidence: dict[str, Any]) -> OperationHandle[None]:
+        saved = copy.deepcopy(evidence)
+        return self._enqueue_write(lambda port, owner: port.commit_file_evidence(owner, ref, saved))
+
+    def enqueue_file_observation(self, ref: ToolRef, evidence: dict[str, Any],
+                                 observation: dict[str, str]) -> OperationHandle[None]:
+        saved, observed = copy.deepcopy((evidence, observation))
+        return self._enqueue_write(lambda port, owner: port.commit_file_observation(owner, ref, saved, observed))
+
+    def enqueue_foreground_recovery(self, marker: dict[str, Any]) -> OperationHandle[None]:
+        saved = copy.deepcopy(marker)
+        return self._enqueue_write(lambda port, owner: port.mark_foreground_recovery(owner, saved))
+
     def enqueue_result_and_event(
         self, tool_ref: ToolRef, result: ToolResult,
         run_update: RunRecord | None, event: OutboxEvent | None,

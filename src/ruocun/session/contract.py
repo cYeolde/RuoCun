@@ -152,6 +152,8 @@ class ToolRecord:
     result: ToolResult | None
     intent: Intent | None
     decision_ref: str | None
+    file_evidence: dict[str, Any] | None = None
+    file_observation: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +343,7 @@ class RecoveryView:
     pending_events: tuple[OutboxEvent, ...]
     missing_attachments: tuple[str, ...]
     decisions: tuple[dict[str, Any], ...] = ()
+    foreground_recovery: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -392,6 +395,13 @@ class StoragePort(Protocol):
     def commit_intent(self, owner: DbOwner, intent: Intent) -> ToolResult | None:
         """执行副作用前先提交意图。相同 ToolRef 已有可信结果时返回该结果。"""
         ...
+
+    def commit_file_evidence(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any]) -> None: ...
+
+    def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
+                                observation: dict[str, str]) -> None: ...
+
+    def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None: ...
 
     def commit_result_and_event(
         self,

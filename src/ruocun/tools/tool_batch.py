@@ -289,6 +289,14 @@ async def executeToolBatch(
                     ):
                         failed_exec.add(call_id)
                     return message
+                file_evidence: Callable[[str, dict[str, Any]], Awaitable[None]] | None = getattr(
+                    journal, "file_evidence", None,
+                )
+                if file_evidence is not None and tool.handler in (writeFileTool.handler, editFileTool.handler):
+                    async def persist_file_evidence(evidence: dict[str, Any]) -> None:
+                        await file_evidence(call_id, evidence)
+
+                    dispatch_ctx = replace(dispatch_ctx, persistFileRecoveryEvidence=persist_file_evidence)
             image = None
             finished_handler = False
             if reason := stop_reason(tool):

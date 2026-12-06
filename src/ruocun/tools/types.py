@@ -106,6 +106,7 @@ class ToolContext:
     sandboxEnabled: bool = True
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
     webAccess: WebAccess = field(default_factory=WebAccess)
+    persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)

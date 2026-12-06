@@ -30,6 +30,7 @@ from ..platform.windows.durable_file import (
     atomic_publish,
     ensure_private_dir,
     local_path,
+    sync_directory,
     verify_private_file,
 )
 from ..platform.windows.sandbox import windowsSandboxWaitsForWorkload
@@ -190,7 +191,15 @@ class ManagedShellManager:
         if published.get("phase") != "terminal":
             if identity_alive(identity(receipt["runner_identity"])):
                 return None
-            raise RuntimeError("runner终态收据发布尚未确认。")
+            # runner 可能在签发收据后、更新状态镜像前退出。核实原执行及控制身份，
+            # 再同步目录，确认原子替换可持久恢复，即使发布端来不及同步。
+            self._validate_state(entry, published)
+            if any(published.get(name) != receipt.get(name)
+                   for name in ("runner_identity", "owner_identity", "control_epoch")):
+                raise RuntimeError("runner终态收据与原控制状态不匹配。")
+            with PrivateDirectory(entry.directory):
+                sync_directory(entry.directory)
+            return receipt
         if (published.get("status") != receipt.get("status")
                 or published.get("logs") != receipt.get("logs") or published.get("closed") is not True):
             raise RuntimeError("runner终态收据发布确认不匹配。")
@@ -206,7 +215,11 @@ class ManagedShellManager:
             if entry.record.snapshot.get("retire_unsandboxed") is True:
                 metadata["tool_result"] = "旧无沙箱命令已退出，未重新执行。"
             elif recover:
-                metadata["tool_result"] = self._recovery_ack(entry.record.run_ref.run_id)
+                status = {"completed": "完成", "failed": "失败", "canceled": "取消"}[receipt["status"]]
+                metadata["tool_result"] = (
+                    f"原Shell执行已{status}（退出码 {receipt['code']}），任务id: {entry.record.run_ref.run_id}。"
+                    "使用BashOutput读取输出；未重新执行命令。"
+                )
         await self._commit(entry, status=receipt["status"], **metadata)
 
     @staticmethod

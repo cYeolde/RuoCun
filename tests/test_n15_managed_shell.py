@@ -330,6 +330,76 @@ def test_runner_exit_after_terminal_read_recovers_real_receipt(tmp_path):
     _run_case(_TERMINAL_RACE, tmp_path)
 
 
+_TERMINAL_PUBLICATION_LOSS = _CODE[:_CODE.index("async def scenario():")] + r"""
+async def scenario():
+    from ruocun.tools.shell_runner import read_signed
+
+    crash_after_receipt = '''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from ruocun.tools import shell_runner
+write_signed = shell_runner.write_signed
+def write_then_crash(path, payload, capability):
+    write_signed(path, payload, capability)
+    if path.name == 'terminal.json' and payload['status'] == 'completed':
+        os._exit(37)
+shell_runner.write_signed = write_then_crash
+raise SystemExit(shell_runner.main(Path(sys.argv[2])))
+'''
+    store, session = await open_store()
+    crash_runner = [sys.executable, '-I', '-X', 'utf8', '-c', crash_after_receipt, sys.argv[3]]
+    manager = ManagedShellManager(root/'session', 'one', store, runner_command=crash_runner,
+                                  helper_command=role+['--ruocun-ipc-helper'])
+    finish = root/'finish'
+    try:
+        await store.save(session)
+        script = root/'worker.py'
+        script.write_text("from pathlib import Path\nimport time\n"
+                          "with Path('starts').open('ab') as out: out.write(b'1')\n"
+                          "while not Path('finish').exists(): time.sleep(.02)\n"
+                          "print('confirmed', flush=True)\n", encoding='utf-8')
+        command = f'"{sys.executable}" -I "{script}"'
+        await store.intent('publication-loss', 'Bash', json.dumps({'command':command}), True)
+        ack = await manager.execute(buildShellPlan(command, str(root)), threading.Event(), background=True)
+        run_id = re.search(r'id: ([0-9a-f-]{36})', ack)[1]
+        finish.touch()
+        assert manager._launchers[run_id].wait(timeout=15) == 37
+        run, = await store.recover()
+        assert run.status == 'running'
+        directory = Path(run.snapshot['run_dir'])
+        capability = (directory/'capability').read_bytes()
+        assert read_signed(directory/'terminal.json', capability)['status'] == 'completed'
+        assert read_signed(directory/'runner-state.json', capability)['phase'] == 'started'
+    finally:
+        finish.touch()
+        await store.close()
+
+    store, _ = await open_store(resume=True)
+    restored = ManagedShellManager(root/'session', 'one', store, runner_command=role+['--ruocun-shell-runner'],
+                                   helper_command=role+['--ruocun-ipc-helper'])
+    try:
+        run, = await restored.restore()
+        assert run.status == 'completed', (run.status, run.snapshot['phase'])
+        assert run.snapshot['code'] == 0
+        assert run.snapshot['closed'] and len(run.snapshot['receipt_digest']) == 64
+        tool, = (await store.background_view()).tool_records
+        assert tool.state == 'result_committed' and '退出码 0' in tool.result
+        recovered = await restored.poll(run_id)
+        assert recovered['stdout'].strip() == 'confirmed'
+        assert (await restored.restore())[0].status == 'completed'
+        assert not restored._launchers and (root/'starts').read_bytes() == b'1'
+    finally:
+        await restored.close()
+        await store.close()
+asyncio.run(scenario())
+"""
+
+
+def test_runner_death_after_terminal_receipt_recovers_without_relaunch(tmp_path):
+    _run_case(_TERMINAL_PUBLICATION_LOSS, tmp_path)
+
+
 _LOSS = _CODE[:_CODE.index("async def scenario():")] + r"""
 async def scenario():
     import os,signal

@@ -42,6 +42,10 @@ py -3.11 -m pip download --only-binary=:all: --require-hashes -r requirements-ru
 
 恢复会话时可以继续查看历史对话和留存的工具结果。新启动的受管命令均使用系统沙箱。
 
+若存会优先核验 Windows 原生受管 Shell 的原始回执，也会核对有恢复记录的内置 `Write` 和 `Edit`。如果文件已达到预期内容，若存会保存这次核验的结论。如果文件发生冲突，提示会列出已有证据，并给出接受现状或保留未决记录的选项。
+
+交互式 CLI 可在原工具结果齐备、账户和权限仍匹配且回合未取消时，从原回合的下一步继续。结果不明的写操作会留在 `/recovery`。
+
 ```powershell
 & $ruocunPython -I -X utf8 -m ruocun --cwd 'C:\path\to\project' --continue
 ```

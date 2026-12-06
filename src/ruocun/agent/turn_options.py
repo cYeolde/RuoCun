@@ -31,7 +31,7 @@ class ToolAuthorization:
 
 @dataclass(frozen=True, kw_only=True)
 class TurnEvents:
-    """流式输出、消息保存和工具结果对应的同步回调。"""
+    """流式输出、消息保存和工具结果的回调。"""
 
     on_delta: Callable[[StreamDelta], None] | None = None
     accepts_delta: Callable[[], bool] | None = None
@@ -39,6 +39,7 @@ class TurnEvents:
     on_tool_message: Callable[[ChatMessage, ChatMessage], None] | None = None
     on_tool_result: Callable[[str, str], None] | None = None
     notice: Callable[[str], None] | None = None
+    on_tool_batch_saved: Callable[[int, list[str]], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -58,6 +59,7 @@ class TurnPolicy:
     reasoning_effort: str = "max"
     empty_max_retries: float = 2
     empty_retry_max_tokens: float = 256000
+    completed_tool_batches: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

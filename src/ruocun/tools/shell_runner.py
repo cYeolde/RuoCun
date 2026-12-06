@@ -160,7 +160,8 @@ def validate_terminal(receipt: dict[str, Any], manifest: dict[str, Any], directo
     for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest"):
         if receipt.get(name) != manifest.get(name):
             raise ValueError("runner终态收据身份不匹配。")
-    if receipt.get("status") not in TERMINAL or receipt.get("runner_identity") != runner_identity:
+    if (receipt.get("phase") != "terminal" or receipt.get("status") not in TERMINAL
+            or receipt.get("runner_identity") != runner_identity):
         raise ValueError("runner终态缺少原执行器身份或真实终态。")
     if receipt.get("logs") != log_facts(directory):
         raise ValueError("runner终态输出附件缺失或摘要不匹配。")

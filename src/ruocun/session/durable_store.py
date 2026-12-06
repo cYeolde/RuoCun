@@ -230,6 +230,8 @@ def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
         result=result,
         intent=_decode_intent(data.get("intent")),
         decision_ref=data.get("decision_ref"),
+        file_evidence=data.get("file_evidence"),
+        file_observation=data.get("file_observation"),
     )
 
 
@@ -831,6 +833,54 @@ class DurableStore:
             return None
 
         return self._atomic(owner, body)
+
+    def commit_file_evidence(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            record = _read_tool(con, ref)
+            if (record is None or record.name not in {"Write", "Edit"} or record.state != "started"
+                    or record.intent is None or not record.intent.side_effect
+                    or record.intent.owner_epoch != owner.owner_epoch):
+                raise StoreError("文件恢复证据缺少当前已授权的写入意图。")
+            if record.file_evidence is not None and record.file_evidence != evidence:
+                raise StoreError("同一文件写入意图的核验基线发生变化。")
+            _put_tool(con, replace(record, file_evidence=evidence))
+
+        self._atomic(owner, body)
+
+    def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
+                                observation: dict[str, str]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            record = _read_tool(con, ref)
+            if (record is None or record.name not in {"Write", "Edit"} or record.intent is None
+                    or record.file_evidence != evidence or record.decision_ref is not None
+                    or record.state != "outcome_unknown"
+                    and (record.file_observation or {}).get("status") != "target_satisfied"):
+                raise StoreError("待核验文件操作或证据已变化。")
+            status = observation.get("status")
+            if status == "target_satisfied":
+                result = "[自动恢复：目标文件内容已核验] " + observation["reason"] + "原调用回执缺失。"
+                record = replace(record, state="result_committed", result=result)
+            else:
+                record = replace(record, state="outcome_unknown", result=None)
+            _put_tool(con, replace(record, file_observation=observation))
+
+        self._atomic(owner, body)
+
+    def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            raw = _read_meta(con, "checkpoint")
+            if not isinstance(raw, dict):
+                raise MissingCheckpointError("自动续跑标记缺少保存点。")
+            checkpoint = _decode_checkpoint(raw)
+            if checkpoint.background_state != "running" or not any(
+                item.state == "consumed" and item.input_id == marker["input"] for item in checkpoint.accepted_inputs
+            ):
+                raise StoreError("没有匹配的已接受前台回合。")
+            if any(_read_tool(con, ToolRef("main", call_id)) is not None for call_id in marker["calls"]):
+                return
+            _put_meta(con, "foreground_recovery", {**marker, "owner_epoch": owner.owner_epoch})
+
+        self._atomic(owner, body)
 
     @staticmethod
     def _verify_background_agent(con: "sqlite3.Connection", owner: DbOwner, run: RunRecord, *, registering: bool = False) -> RunRecord | None:
@@ -1556,6 +1606,7 @@ class DurableStore:
                 pending_events=tuple(_pending_events(con)),
                 missing_attachments=tuple(self._missing_attachments(con)),
                 decisions=tuple(_loads(row[0]) for row in con.execute("SELECT json FROM decisions ORDER BY rowid")),
+                foreground_recovery=_read_meta(con, "foreground_recovery"),
             )
 
         return transaction(con, read, readonly=True)

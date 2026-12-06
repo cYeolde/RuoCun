@@ -32,6 +32,7 @@ from .contract import (
     RunRecord,
     RunRef,
     RuntimeRecord,
+    StoreError,
     ToolRef,
     ToolResult,
 )
@@ -53,6 +54,7 @@ class Conversation:
         self.revision = 0
         self.owner_epoch = 0
         self.blocked = False
+        self.was_running_at_open = False
         self.historical_usage = False
         self._accepted_inputs: tuple[AcceptedInput, ...] = ()
         self._title = "RuoCun"
@@ -146,6 +148,8 @@ class Conversation:
                 obj.foreground_state = {"foreground-only": "idle", "running": "paused",
                                         "closed": "idle"}.get(checkpoint.background_state,
                                                               checkpoint.background_state)
+                obj.was_running_at_open = (checkpoint.background_state == "running"
+                                           and view.foreground_recovery is not None)
                 # 恢复历史总用量。分模型费用只能从当前进程重新累计。
                 for key in session.usage:
                     session.usage[key] = checkpoint.usage.get(key, 0)  # type: ignore[literal-required]
@@ -456,7 +460,9 @@ class Conversation:
                 "cacheHitTokens": session.usage["cacheHitTokens"],
                 "cacheMissTokens": session.usage["cacheMissTokens"],
             },
-            foreground_state, self.revision, background_checkpoint, self.redact(task_title) if task_title else None,
+            # 启动检查若再次中断，下一任会话所有者仍能核对原回合。
+            "running" if state is None and self.was_running_at_open else foreground_state,
+            self.revision, background_checkpoint, self.redact(task_title) if task_title else None,
             reflection_state,
         )
         archive_args: dict[str, Any] = {}
@@ -485,6 +491,8 @@ class Conversation:
         self._task_title = task_title
         self.reflection_state = reflection_state
         self.foreground_state = foreground_state
+        if state is not None:
+            self.was_running_at_open = False
         self._saved_background = copy.deepcopy(background_checkpoint)
 
     def bind_background(self, runtime: BackgroundRuntime) -> None:
@@ -543,6 +551,14 @@ class Conversation:
 
     async def intent(self, call_id: str, name: str, args: str, effect: bool) -> ToolResult | None:
         return await self.scoped_intent(ToolRef("main", call_id), name, args, effect)
+
+    async def file_evidence(self, call_id: str, evidence: dict[str, Any]) -> None:
+        ref = ToolRef("main", call_id)
+        if self._current_tool.get() != ref:
+            raise StoreError("文件核验证据与当前工具调用不匹配。")
+        if self._safe(evidence) != evidence:
+            raise StoreError("文件核验证据包含敏感值。")
+        await self.worker.enqueue_file_evidence(ref, evidence).wait()
 
     async def scoped_intent(
         self, tool_ref: ToolRef, name: str, args: str, effect: bool, *,

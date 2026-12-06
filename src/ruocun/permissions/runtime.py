@@ -297,6 +297,30 @@ class PermissionRuntime:
         if accepted:
             self._pendingTask = TaskScope.recover(self._taskFile, accepted)
 
+    def resumeAcceptedTask(self, input_id: str) -> bool:
+        """只重建原始输入能推导的权限，沿用已保存的拒绝。"""
+        if self._pendingTask is None or self._pendingTask.input_id != input_id:
+            return False
+        self._task, self._pendingTask = self._pendingTask, None
+        return True
+
+    def hasAcceptedTask(self, input_id: str) -> bool:
+        return bool(input_id and self._task.active and self._task.input_id == input_id)
+
+    def mayReadForRecovery(self, relative_path: str) -> bool:
+        """恢复核验不会发起审批，也不会读取当前要求人工许可的文件。"""
+        if not relative_path or Path(relative_path).is_absolute():
+            return False
+        absolute = self.cwd / relative_path
+        for path in (relative_path, str(absolute)):
+            raw = json.dumps({"path": path})
+            identity = toCcIdentity("Read", raw)
+            if (requiresCredentialApproval("Read", raw, self.cwd) or identity is None
+                    or evaluate(self.getRules(), identity) in {"ask", "deny"}):
+                return False
+        effect = FileEffect.for_tool("Read", json.dumps({"path": str(absolute)}), self.cwd)
+        return effect is not None and (self._pendingTask is None or not self._pendingTask.blocks(effect))
+
     def endTask(self) -> None:
         self._task.active = False
         self._pendingTask = None

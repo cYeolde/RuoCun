@@ -151,7 +151,7 @@ async def run_turn(
     """执行一个已保存用户输入的回合。造成副作用前须先提交相应执行意图。"""
     wait_control = (wait_control or currentWaitControl()) if ctx.subagentDepth == 0 else None
     empty = 0
-    turns = 0
+    turns = policy.completed_tool_batches
     context_retries = 0
     boundary = True
     budget_warned = False
@@ -419,6 +419,9 @@ async def run_turn(
             events.on_assistant_saved(assistant)
         if not calls:
             return TurnResult("complete")
+
+        if events.on_tool_batch_saved is not None and not ctx.signal.is_set():
+            await events.on_tool_batch_saved(turns + 1, [call_id for call_id, _, _ in calls])
 
         try:
             async with tool_batch_scope if tool_batch_scope is not None else nullcontext():
