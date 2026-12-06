@@ -1,11 +1,18 @@
 """任务授权通过实际使用的权限入口验证，所有资料均为合成值。"""
 import asyncio
+import ctypes
 import json
 import os
+import sys
+from pathlib import Path
+
+import pytest
 
 from ruocun.config.compat import Compatibility
 from ruocun.permissions.runtime import createPermissionRuntime
 from ruocun.permissions.settings import emptyPermissions
+from ruocun.session.contract import AcceptedInput
+from ruocun.session.inputs import packQueuedInput
 from ruocun.session.session import Session
 from ruocun.tools.exec_shell import execShellTool
 from ruocun.tools.grep_files import grepFilesTool
@@ -36,6 +43,55 @@ def test_permission_to_use_a_connection_does_not_reveal_its_credential_file(tmp_
         assert allowed == {"config": False}
         assert len(requests) == 1 and "凭据原文" in requests[0]["summary"]
         assert "synthetic-only" not in requests[0]["summary"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows short path aliases")
+@pytest.mark.parametrize("tool", ["Read", "Edit"])
+def test_recovery_respects_canonical_denial_through_windows_short_alias(tmp_path, tool):
+    project, saved_session = tmp_path / "project", tmp_path / "session"
+    project.mkdir()
+    target = project / "workspace-recovery-fixture.txt"
+    target.write_text("synthetic", encoding="utf-8")
+    get_short_path = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    get_short_path.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+    get_short_path.restype = ctypes.c_ulong
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = get_short_path(str(target), buffer, len(buffer))
+    alias = Path(buffer.value).name
+    if not 0 < length < len(buffer) or alias.casefold() == target.name.casefold():
+        pytest.skip("The fixture volume does not generate short file aliases")
+    assert (project / alias).resolve() == target.resolve()
+
+    async def scenario():
+        async def fresh(deny):
+            return await createPermissionRuntime(
+                project, tmp_path / "user", Compatibility(1, ()), Session("", "fixture", env={}),
+                {**emptyPermissions(), "deny": deny}, input, interactive=False, yolo=True, executionEnv={},
+                env={"ProgramData": str(tmp_path / "managed")},
+            )
+
+        input_id, request = "synthetic-merge", f"编辑 {target.name}"
+        first = await fresh([])
+        first.bindTaskRecovery(saved_session)
+        first.acceptUserInput(input_id, request)
+        accepted = [AcceptedInput(input_id, 1, packQueuedInput(request, human=True), (), "consumed")]
+
+        def allowed(runtime, path):
+            if tool == "Read":
+                return runtime.mayReadForRecovery(path)
+            args = json.dumps({"path": path, "old_string": "synthetic", "new_string": "merged"})
+            return runtime.mayMergeForRecovery(input_id, path, args)
+
+        control = await fresh([])
+        control.bindTaskRecovery(saved_session, accepted)
+        assert control.canResumeAcceptedTask(input_id) and allowed(control, alias)
+        denied = await fresh([f"{tool}({target.name})"])
+        denied.bindTaskRecovery(saved_session, accepted)
+        assert denied.canResumeAcceptedTask(input_id)
+        assert not allowed(denied, target.name)
+        assert not allowed(denied, alias)
 
     asyncio.run(scenario())
 

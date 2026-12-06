@@ -9,6 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from ruocun.platform.windows.versioned_edit import (
+    EditVersionChanged,
+    replaceVersionedFile,
+)
+
 
 @pytest.mark.parametrize("recovery_case", [
     "matching", "conflict", "canceled", "permissions_changed", "double_crash", "double_conflict", "read_denied",
@@ -270,3 +275,247 @@ runpy.run_module('ruocun', run_name='__main__')
         assert target.stat().st_mtime_ns == saved_file.st_mtime_ns
         assert reopened.returncode == 0, reopened.stdout + reopened.stderr
         assert len(requests) == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows protected recovery publishing")
+@pytest.mark.parametrize("case", ("disjoint", "already_merged", "overlap", "permission_changed", "crash_after_publish"))
+def test_reopen_cli_merges_only_proven_single_edit(tmp_path, case):
+    home, workspace = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    workspace.mkdir()
+    target, follow_up = workspace / "result.txt", workspace / "follow-up.txt"
+    before = b"Header\nTitle: original\n\nBody stays unchanged.\n\nAppendix: original\n"
+    old, intended = b"Title: original", b"Title: revised by RuoCun"
+    proposed = before.replace(old, intended)
+    if case == "overlap":
+        latest = before.replace(old, b"Title: revised externally")
+    elif case == "already_merged":
+        latest = proposed.replace(b"Appendix: original", b"Appendix: revised externally")
+    else:
+        latest = before.replace(b"Appendix: original", b"Appendix: revised externally")
+    merged = latest.replace(old, intended)
+    target.write_bytes(before)
+    requests = []
+    calls_sent = []
+    candidate = "合成候选：保留第三版标题，把若存原先拟定的标题作为副标题。原操作仍未决。"
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            advertised = {tool["function"]["name"] for tool in request.get("tools", [])}
+            saved_tools = {item.get("tool_call_id") for item in request["messages"] if item.get("role") == "tool"}
+            if len(requests) == 1:
+                call = ("baseline-read", "Read", {"path": str(target)})
+            elif len(requests) == 2:
+                call = ("edit-once", "Edit", {
+                    "path": str(target), "old_string": old.decode(), "new_string": intended.decode(),
+                })
+            elif advertised == {"Read"}:
+                call = None if "inspect-current" in saved_tools else ("inspect-current", "Read", {"path": "result.txt"})
+            elif "Write" in advertised and "after-merge" not in saved_tools:
+                call = ("after-merge", "Write", {"path": str(follow_up), "content": "continued after merge"})
+            else:
+                call = None
+            if call is None:
+                delta = {"role": "assistant", "content": candidate if advertised <= {"Read"} else "resumed after merge"}
+                finish = "stop"
+            else:
+                call_id, name, params = call
+                calls_sent.append(call_id)
+                delta = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(params)},
+                }]}
+                finish = "tool_calls"
+            frames = ({"choices": [{"delta": delta}]}, {"choices": [{"delta": {}, "finish_reason": finish}]})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                              + "data: [DONE]\n\n").encode())
+
+    child_env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT")
+                 if key in os.environ}
+    child_env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+                     ProgramData=str(home / "program-data"), TEMP=str(tmp_path), TMP=str(tmp_path), RUOCUN_LANG="zh")
+    crash_edit = """
+import os, runpy
+from ruocun.session.conversation import Conversation
+original = Conversation.result
+async def interrupt_after_edit(self, call_id, *args, **kwargs):
+    if call_id == 'edit-once':
+        os._exit(37)
+    return await original(self, call_id, *args, **kwargs)
+Conversation.result = interrupt_after_edit
+runpy.run_module('ruocun', run_name='__main__')
+"""
+    crash_merge = """
+import os, runpy
+from ruocun.session.storage_worker import StorageWorker
+original = StorageWorker.enqueue_file_observation
+def interrupt_after_merge(self, ref, evidence, observation):
+    if ref.tool_call_id == 'edit-once' and observation.get('status') == 'merge_satisfied':
+        os._exit(39)
+    return original(self, ref, evidence, observation)
+StorageWorker.enqueue_file_observation = interrupt_after_merge
+runpy.run_module('ruocun', run_name='__main__')
+"""
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        config = home / "config.json"
+        config.write_text(json.dumps({"version": 2, "activeProfile": "synthetic", "profiles": {"synthetic": {
+            "provider": "deepseek", "model": "synthetic-merge", "key": "synthetic-edit-recovery-key",
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+        }}}), encoding="utf-8")
+        flags = ["--config", str(config), "--cwd", str(workspace), "--no-memory", "--no-skills", "--no-hooks",
+                 "--no-mcp", "--permission-mode", "bypassPermissions"]
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            def run(entry, trailing=(), input_text="/exit\n"):
+                return subprocess.run([sys.executable, "-I", "-X", "utf8", *entry, *flags, *trailing],
+                                      input=input_text, cwd=workspace, env=child_env, capture_output=True,
+                                      encoding="utf-8", timeout=35)
+
+            original = run(("-c", crash_edit), input_text="修改 result.txt 的标题，然后写入 follow-up.txt。\n")
+            assert original.returncode == 37, original.stdout + original.stderr
+            assert target.read_bytes() == proposed
+            session, = (home / ".ruocun" / "sessions").glob("*/*/session.db")
+            position = ("--continue", session.parent.name)
+            # The external editor saved a version based on its pre-edit buffer.
+            target.write_bytes(latest)
+            latest_mtime = target.stat().st_mtime_ns
+            if case == "permission_changed":
+                flags[-1] = "default"
+            if case == "crash_after_publish":
+                interrupted = run(("-c", crash_merge), position)
+                assert interrupted.returncode == 39, interrupted.stdout + interrupted.stderr
+                assert target.read_bytes() == merged
+                latest_mtime = target.stat().st_mtime_ns
+
+            reopened = run(("-m", "ruocun"), position)
+            if case == "overlap":
+                repeat = run(("-m", "ruocun"), position)
+                diagnostic = run(("-m", "ruocun"), (*position, "/recovery"))
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
+
+    with closing(sqlite3.connect(session.as_uri() + "?mode=ro", uri=True)) as database:
+        record, = database.execute("SELECT json FROM tools WHERE scope='main' AND id='edit-once'").fetchone()
+        attempts = [json.loads(value) for value, in database.execute(
+            "SELECT json FROM meta WHERE key LIKE 'foreground_recovery_attempt:%'"
+        )]
+    evidence = json.loads(record)
+    assert calls_sent.count("edit-once") == 1
+    if case in {"disjoint", "already_merged"}:
+        assert reopened.returncode == 0, reopened.stdout + reopened.stderr
+        assert "[自动合并]" in reopened.stdout
+        assert target.read_bytes() == merged
+        assert follow_up.read_text(encoding="utf-8") == "continued after merge"
+        assert evidence["file_observation"]["status"] == "merge_satisfied"
+        assert any(item.get("tool_call_id") == "edit-once" and "合并" in item["content"]
+                   for item in requests[-1]["messages"])
+        assert len(attempts) == 1 and attempts[0]["state"] == "finished"
+        if case == "already_merged":
+            assert target.stat().st_mtime_ns == latest_mtime
+    elif case == "crash_after_publish":
+        assert target.read_bytes() == merged and target.stat().st_mtime_ns == latest_mtime
+        assert evidence["file_observation"]["status"] == "merge_satisfied"
+        assert not follow_up.exists()
+        assert len(requests) == 2 and len(attempts) == 1
+    else:
+        assert reopened.returncode == 74, reopened.stdout + reopened.stderr
+        assert "[自动合并]" not in reopened.stdout
+        assert evidence["state"] == "outcome_unknown"
+        assert target.read_bytes() == latest and target.stat().st_mtime_ns == latest_mtime
+        assert not follow_up.exists()
+        if case == "overlap":
+            assert "[只读接续]" in reopened.stdout and candidate in reopened.stdout
+            assert "[文件差异 · 本次读取]" in reopened.stdout
+            assert all(line in reopened.stdout for line in (old.decode(), intended.decode(), "Title: revised externally"))
+            assert repeat.returncode == 74, repeat.stdout + repeat.stderr
+            assert diagnostic.returncode == 0, diagnostic.stdout + diagnostic.stderr
+            assert candidate in diagnostic.stdout and "edit-once" in diagnostic.stdout
+            assert len(requests) == 4
+            assert len(attempts) == 1 and attempts[0]["state"] == "finished"
+            for request in requests[2:]:
+                assert {tool["function"]["name"] for tool in request.get("tools", [])} <= {"Read"}
+                assert old.decode() in json.dumps(request["messages"], ensure_ascii=False)
+                assert intended.decode() in json.dumps(request["messages"], ensure_ascii=False)
+            assert any(item.get("tool_call_id") == "inspect-current" and latest.decode().strip() in item["content"]
+                       for item in requests[-1]["messages"])
+        else:
+            assert len(requests) == 2 and not attempts
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows protected recovery publishing")
+def test_protected_edit_does_not_replace_a_newer_version(tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"verified source")
+    identity = target.stat().st_dev, target.stat().st_ino
+    target.write_bytes(b"externally changed")
+    with pytest.raises(EditVersionChanged):
+        replaceVersionedFile(target, identity, b"verified source", b"merged content", lambda: True)
+    assert target.read_bytes() == b"externally changed"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows protected recovery publishing")
+def test_protected_edit_guards_competing_writer_until_commit(tmp_path):
+    target, replacement = tmp_path / "target.txt", tmp_path / "other-editor.txt"
+    target.write_bytes(b"verified source")
+    replacement.write_bytes(b"external editor's replacement")
+    identity = target.stat().st_dev, target.stat().st_ino
+    competitor = """
+import json, os, sys
+from pathlib import Path
+target, proposed = map(Path, sys.argv[1:])
+def write_without_truncation():
+    fd = os.open(target, os.O_RDWR | os.O_BINARY)
+    try:
+        os.write(fd, b'external write')
+    finally:
+        os.close(fd)
+results = []
+for operation in (lambda: target.write_bytes(b'external write'), write_without_truncation,
+                  lambda: os.replace(proposed, target)):
+    try:
+        operation()
+    except OSError as error:
+        results.append(getattr(error, 'winerror', None) or error.errno)
+    else:
+        results.append(None)
+print(json.dumps(results))
+"""
+    child_env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT")
+                 if key in os.environ}
+    child_env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), APPDATA=str(tmp_path), LOCALAPPDATA=str(tmp_path),
+                     ProgramData=str(tmp_path / "program-data"), TEMP=str(tmp_path), TMP=str(tmp_path))
+    guard_results = []
+
+    def attempt_other_write():
+        result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", competitor, str(target), str(replacement)],
+                                cwd=tmp_path, env=child_env, capture_output=True, encoding="utf-8", timeout=15)
+        assert result.returncode == 0, result.stderr
+        guard_results.append(json.loads(result.stdout))
+        return True
+
+    replaceVersionedFile(target, identity, b"verified source", b"merged content", attempt_other_write)
+    assert len(guard_results) == 2
+    assert all(all(isinstance(winerror, int) for winerror in phase) for phase in guard_results), guard_results
+    assert target.read_bytes() == b"merged content"
+    assert replacement.read_bytes() == b"external editor's replacement"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows protected recovery publishing")
+def test_protected_edit_rolls_back_when_authorization_changes_before_commit(tmp_path):
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"verified source")
+    identity = target.stat().st_dev, target.stat().st_ino
+    permissions = iter((True, False))
+    with pytest.raises(EditVersionChanged):
+        replaceVersionedFile(target, identity, b"verified source", b"merged content", lambda: next(permissions))
+    assert target.read_bytes() == b"verified source"

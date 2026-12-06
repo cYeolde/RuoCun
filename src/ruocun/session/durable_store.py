@@ -35,6 +35,7 @@ from .contract import (
     CheckpointOperation,
     CorruptDatabaseError,
     DbOwner,
+    FileMergeIntent,
     IdentityProvider,
     Intent,
     MissingCheckpointError,
@@ -231,6 +232,20 @@ def _decode_intent(data: dict[str, Any] | None) -> Intent | None:
     )
 
 
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _decode_file_merge_intent(data: Any) -> FileMergeIntent | None:
+    if data is None:
+        return None
+    if (not isinstance(data, dict) or not isinstance(data.get("input_id"), str) or not data["input_id"]
+            or type(data.get("owner_epoch")) is not int or data["owner_epoch"] < 1
+            or not _is_sha256(data.get("observed_sha256")) or not _is_sha256(data.get("merged_sha256"))):
+        raise CorruptDatabaseError("自动合并意图记录格式无效。")
+    return FileMergeIntent(data["input_id"], data["owner_epoch"], data["observed_sha256"], data["merged_sha256"])
+
+
 def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
     ref = _decode_tool_ref(dict(data["tool_ref"]))
     result = data.get("result")
@@ -246,6 +261,7 @@ def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
         decision_ref=data.get("decision_ref"),
         file_evidence=data.get("file_evidence"),
         file_observation=data.get("file_observation"),
+        file_merge=_decode_file_merge_intent(data.get("file_merge")),
     )
 
 
@@ -868,10 +884,18 @@ class DurableStore:
             if (record is None or record.name not in {"Write", "Edit"} or record.intent is None
                     or record.file_evidence != evidence or record.decision_ref is not None
                     or record.state != "outcome_unknown"
-                    and (record.file_observation or {}).get("status") != "target_satisfied"):
+                    and (record.file_observation or {}).get("status") not in {"target_satisfied", "merge_satisfied"}):
                 raise StoreError("待核验文件操作或证据已变化。")
             status = observation.get("status")
-            if status == "target_satisfied":
+            if status == "merge_satisfied":
+                merge = record.file_merge
+                if (record.name != "Edit" or merge is None or merge.owner_epoch > owner.owner_epoch
+                        or observation.get("source") != "workspace-read"
+                        or observation.get("currentSha256") != merge.merged_sha256):
+                    raise StoreError("合并结果缺少可核对的恢复意图。")
+                result = "[自动恢复：合并结果已核验] " + observation["reason"] + "原调用回执缺失。"
+                record = replace(record, state="result_committed", result=result)
+            elif status == "target_satisfied":
                 result = "[自动恢复：目标文件内容已核验] " + observation["reason"] + "原调用回执缺失。"
                 record = replace(record, state="result_committed", result=result)
             else:
@@ -879,6 +903,45 @@ class DurableStore:
             _put_tool(con, replace(record, file_observation=observation))
 
         self._atomic(owner, body)
+
+    def commit_file_merge_intent(self, owner: DbOwner, input_id: str, ref: ToolRef, evidence: dict[str, Any],
+                                 observed_sha256: str, merged_sha256: str) -> bool:
+        """先存合并目标摘要，再允许当前接续所有者尝试一次写入。"""
+        def body(con: "sqlite3.Connection") -> bool:
+            if (ref.scope != "main" or not isinstance(evidence.get("edit_merge"), dict)
+                    or not _is_sha256(observed_sha256) or not _is_sha256(merged_sha256)):
+                return False
+            marker = _read_meta(con, "foreground_recovery")
+            claim = _read_meta(con, _recovery_attempt_key(input_id))
+            raw = _read_meta(con, "checkpoint")
+            if (not isinstance(marker, dict) or marker.get("input") != input_id
+                    or not isinstance(marker.get("calls"), list) or ref.tool_call_id not in marker["calls"]
+                    or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
+                    or not isinstance(claim, dict) or claim.get("owner_epoch") != owner.owner_epoch
+                    or _decode_recovery_attempt(input_id, claim).state != "claimed" or not isinstance(raw, dict)):
+                return False
+            checkpoint = _decode_checkpoint(raw)
+            latest = next((entry for entry in reversed(checkpoint.accepted_inputs) if entry.state == "consumed"), None)
+            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                return False
+            record = _read_tool(con, ref)
+            if (record is None or record.name != "Edit" or record.state != "outcome_unknown"
+                    or record.intent is None or not record.intent.side_effect
+                    or record.intent.owner_epoch != marker["owner_epoch"]
+                    or record.decision_ref is not None or record.file_evidence != evidence
+                    or record.file_merge is not None):
+                return False
+            observation = record.file_observation or {}
+            if (observation.get("status") != "conflict" or observation.get("source") != "workspace-read"
+                    or observation.get("currentSha256") != observed_sha256
+                    or any(other.state != "result_committed" for other in _all_tools(con) if other.tool_ref != ref)
+                    or any(run.status == "unknown" for run in _all_runs(con))):
+                return False
+            merge = FileMergeIntent(input_id, owner.owner_epoch, observed_sha256, merged_sha256)
+            _put_tool(con, replace(record, file_merge=merge))
+            return True
+
+        return self._atomic(owner, body)
 
     def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None:
         def body(con: "sqlite3.Connection") -> None:

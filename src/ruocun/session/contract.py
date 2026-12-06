@@ -142,6 +142,16 @@ ToolResult = str | dict[str, Any]
 
 
 @dataclass(frozen=True)
+class FileMergeIntent:
+    """恢复回合准备提交的单文件合并，路径身份由原文件证据绑定。"""
+
+    input_id: str
+    owner_epoch: int
+    observed_sha256: str
+    merged_sha256: str
+
+
+@dataclass(frozen=True)
 class ToolRecord:
     """保留工具调用的执行状态。结果未知时继续留作待核实。"""
 
@@ -154,6 +164,7 @@ class ToolRecord:
     decision_ref: str | None
     file_evidence: dict[str, Any] | None = None
     file_observation: dict[str, str] | None = None
+    file_merge: FileMergeIntent | None = None
 
 
 @dataclass(frozen=True)
@@ -410,6 +421,9 @@ class StoragePort(Protocol):
 
     def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
                                 observation: dict[str, str]) -> None: ...
+
+    def commit_file_merge_intent(self, owner: DbOwner, input_id: str, ref: ToolRef, evidence: dict[str, Any],
+                                 observed_sha256: str, merged_sha256: str) -> bool: ...
 
     def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None: ...
 

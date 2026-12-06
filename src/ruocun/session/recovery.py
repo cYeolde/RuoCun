@@ -4,17 +4,26 @@ Shell 管理器先核实仍可接管的 runner，之后本模块装载后台状�
 """
 from __future__ import annotations
 
-import asyncio
 import base64
 import copy
 import hashlib
 import json
+import threading
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..platform.file_contract import AtomicFileError
+from ..platform.windows.versioned_edit import EditVersionChanged, replaceVersionedFile
+from ..tools.file_recovery import (
+    EditRecoveryCandidate,
+    prepareEditRecoveryMerge,
+    verifyEditRecoveryMergeResult,
+    verifyFileRecoveryEvidence,
+)
+from ..tools.paths import runFileIO
 from .contract import (
     RecoveryDecision,
     RunRecord,
@@ -92,6 +101,27 @@ ValidateContinuation = Callable[[AgentContinuation], Awaitable[None]]
 ActivateContinuation = Callable[[RunRef], Awaitable[None]]
 
 
+@dataclass(frozen=True)
+class EditMergeReport:
+    reason: str
+    verified: bool = False
+    handoff: str | None = None
+
+
+def publishEditRecoveryMerge(candidate: EditRecoveryCandidate, allowed: Callable[[], bool]) -> None:
+    def still_allowed() -> bool:
+        parents = reversed(candidate.path.parents[:len(candidate.directories)])
+        identities = tuple((info.st_dev, info.st_ino) for info in (path.lstat() for path in parents))
+        return identities == candidate.directories and allowed()
+
+    replaceVersionedFile(candidate.path, candidate.identity, candidate.current, candidate.merged, still_allowed)
+
+
+def _merge_verified(sha256: str) -> dict[str, str]:
+    return {'status': 'merge_satisfied', 'source': 'workspace-read', 'currentSha256': sha256,
+            'reason': '当前文件和恢复记录中的合并结果一致。'}
+
+
 class RecoveryController:
     def __init__(
         self, conversation: Conversation, session: Session, background: BackgroundRuntime,
@@ -117,8 +147,6 @@ class RecoveryController:
         await self.conversation.refresh_recovery(self.session)
 
     async def _verify_files(self, workspace_root: Path, may_read_file: Callable[[str], bool]) -> None:
-        from ..tools.file_recovery import verifyFileRecoveryEvidence
-
         view = await self.conversation.worker.load_recovery_view()
         marker = view.foreground_recovery or {}
         history = view.checkpoint.messages if view.checkpoint is not None else ()
@@ -129,20 +157,59 @@ class RecoveryController:
             evidence = record.file_evidence
             prior_observation = record.file_observation or {}
             revisit = (record.tool_ref.scope == 'main' and record.tool_ref.tool_call_id in pending
-                       and prior_observation.get('status') == 'target_satisfied' and record.decision_ref is None)
+                       and prior_observation.get('status') in {'target_satisfied', 'merge_satisfied'}
+                       and record.decision_ref is None)
             if (record.state != 'outcome_unknown' and not revisit or record.name not in {'Write', 'Edit'}
                     or not isinstance(evidence, dict)):
                 continue
             relative = evidence.get('relative_path')
             if isinstance(relative, str) and may_read_file(relative):
-                outcome = await asyncio.to_thread(verifyFileRecoveryEvidence, evidence, workspace_root)
-                observation = {'status': outcome.status, 'reason': outcome.reason, 'source': 'workspace-read'}
-                if outcome.current_sha256 is not None:
-                    observation['currentSha256'] = outcome.current_sha256
+                merge = record.file_merge
+                if merge is not None and await runFileIO(
+                    verifyEditRecoveryMergeResult, evidence, workspace_root, merge.merged_sha256, may_read_file,
+                ):
+                    observation = _merge_verified(merge.merged_sha256)
+                else:
+                    outcome = await runFileIO(verifyFileRecoveryEvidence, evidence, workspace_root)
+                    observation = {'status': outcome.status, 'reason': outcome.reason, 'source': 'workspace-read'}
+                    if outcome.current_sha256 is not None:
+                        observation['currentSha256'] = outcome.current_sha256
             else:
                 observation = {'status': 'unverifiable', 'reason': '当前读取权限不允许自动核验目标。',
                                'source': 'read-permission'}
             await self.conversation.worker.enqueue_file_observation(record.tool_ref, evidence, observation).wait()
+
+    async def merge_edit(self, input_id: str, record: ToolRecord, may_edit: Callable[[str, str], bool],
+                         signal: threading.Event) -> EditMergeReport:
+        root, may_read, evidence = self.workspace_root, self.may_read_file, record.file_evidence
+        if root is None or may_read is None or evidence is None:
+            return EditMergeReport("缺少可核验的原编辑材料。")
+        assessment = await runFileIO(prepareEditRecoveryMerge, evidence, root, may_read, self.conversation.redact)
+        candidate = assessment.candidate
+        if candidate is None:
+            return EditMergeReport(assessment.reason, handoff=assessment.handoff)
+        relative = candidate.path.relative_to(root).as_posix()
+
+        def allowed() -> bool:
+            return not signal.is_set() and may_read(relative) and may_edit(relative, record.args)
+
+        if not allowed():
+            return EditMergeReport("当前权限未放行恢复写入，保留现有文件。")
+        worker = self.conversation.worker
+        if not await worker.enqueue_file_merge_intent(input_id, record.tool_ref, evidence,
+                                                      candidate.current_sha256, candidate.merged_sha256).wait():
+            return EditMergeReport("合并证据或会话状态已变化，保留现有文件。")
+        if candidate.needs_write:
+            try:
+                await runFileIO(publishEditRecoveryMerge, candidate, allowed)
+            except EditVersionChanged:
+                return EditMergeReport("等待提交时文件或授权已变化，停止自动合并。")
+            except (AtomicFileError, OSError):
+                return EditMergeReport("未能确认版本保护下的提交，保留现场等待查证。")
+        if not await runFileIO(verifyEditRecoveryMergeResult, evidence, root, candidate.merged_sha256, may_read):
+            return EditMergeReport("提交后无法核对合并结果，保留现场等待查证。")
+        await worker.enqueue_file_observation(record.tool_ref, evidence, _merge_verified(candidate.merged_sha256)).wait()
+        return EditMergeReport(f"{relative}。{assessment.reason}", verified=True)
 
     async def startup_evidence(self) -> tuple[str, ...]:
         view = await self.conversation.background_view()
@@ -186,7 +253,7 @@ class RecoveryController:
                 'verifiedFiles': [{'scope': record.tool_ref.scope, 'id': record.tool_ref.tool_call_id,
                                    'path': (record.file_evidence or {}).get('relative_path'),
                                    'evidence': record.file_observation} for record in view.tool_records
-                                  if (record.file_observation or {}).get('status') == 'target_satisfied'],
+                                  if (record.file_observation or {}).get('status') in {'target_satisfied', 'merge_satisfied'}],
                 'missingAttachments': list(view.missing_attachments),
                 'decisions': list(view.decisions),
                 'blocked': self.conversation.blocked,

@@ -556,6 +556,10 @@ class Conversation:
         ref = ToolRef("main", call_id)
         if self._current_tool.get() != ref:
             raise StoreError("文件核验证据与当前工具调用不匹配。")
+        merge = evidence.get("edit_merge")
+        if merge is not None and self._safe(merge) != merge:
+            # 摘要仍可核对目标，原文含有敏感内容时不保存用于自动合并的材料。
+            evidence = {key: value for key, value in evidence.items() if key != "edit_merge"}
         if self._safe(evidence) != evidence:
             raise StoreError("文件核验证据包含敏感值。")
         await self.worker.enqueue_file_evidence(ref, evidence).wait()

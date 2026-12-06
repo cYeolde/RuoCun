@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..session.contract import AcceptedInput, RecoveryView
+from ..session.contract import AcceptedInput, RecoveryView, ToolRecord
 from ..session.inputs import isHumanSubmission, originalInput
 from ..session.messages import projectToolResult
 
@@ -93,6 +93,29 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
         if result is None or projected[call].get("content") != projectToolResult(result, call).get("content"):
             return None
     return saved.original, saved.turns
+
+
+def pendingEditForRecovery(saved: ForegroundRecovery, view: RecoveryView,
+                           messages: Sequence[dict[str, Any]]) -> ToolRecord | None:
+    pending = [record for record in view.tool_records if record.state != "result_committed"]
+    if (len(pending) != 1 or view.pending_events or view.missing_attachments
+            or any(run.status == "unknown" for run in view.runs)):
+        return None
+    record, = pending
+    call_id = record.tool_ref.tool_call_id
+    intent = record.intent
+    if (record.tool_ref.scope != "main" or call_id not in saved.calls or record.name != "Edit"
+            or record.state != "outcome_unknown" or record.decision_ref is not None or intent is None
+            or intent.owner_epoch != saved.owner_epoch or not intent.side_effect
+            or (record.file_observation or {}).get("status") != "conflict"
+            or not (record.file_evidence or {}).get("edit_merge")):
+        return None
+    function = messages[saved.latest]["tool_calls"][saved.calls.index(call_id)]["function"]
+    script = function.get("arguments")
+    if (function.get("name") != "Edit" or not isinstance(script, str)
+            or hashlib.sha256(script.encode("utf-8")).hexdigest() != intent.args_digest):
+        return None
+    return record
 
 
 def describeForegroundRecovery(saved: ForegroundRecovery, view: RecoveryView,

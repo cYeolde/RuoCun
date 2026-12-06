@@ -194,6 +194,12 @@ class StorageWorker:
         saved, observed = copy.deepcopy((evidence, observation))
         return self._enqueue_write(lambda port, owner: port.commit_file_observation(owner, ref, saved, observed))
 
+    def enqueue_file_merge_intent(self, input_id: str, ref: ToolRef, evidence: dict[str, Any],
+                                  observed_sha256: str, merged_sha256: str) -> OperationHandle[bool]:
+        saved = copy.deepcopy(evidence)
+        return self._enqueue_write(lambda port, owner: port.commit_file_merge_intent(
+            owner, input_id, ref, saved, observed_sha256, merged_sha256))
+
     def enqueue_foreground_recovery(self, marker: dict[str, Any]) -> OperationHandle[None]:
         saved = copy.deepcopy(marker)
         return self._enqueue_write(lambda port, owner: port.mark_foreground_recovery(owner, saved))

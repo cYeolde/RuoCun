@@ -38,6 +38,7 @@ from ..tools.tool_batch import BatchCall
 from ..tools.types import Tool, ToolRejected
 from .audit import auditDecision
 from .engine import (
+    decide,
     directlyRequestedSearch,
     isDangerousCall,
     isSensitiveCall,
@@ -312,26 +313,48 @@ class PermissionRuntime:
 
     def mayReadForRecovery(self, relative_path: str) -> bool:
         """恢复核验不会发起审批，也不会读取当前要求人工许可的文件。"""
-        if not relative_path or Path(relative_path).is_absolute():
+        effect = self._recoveryFileEffect("Read", relative_path)
+        return effect is not None and (self._pendingTask is None or not self._pendingTask.blocks(effect))
+
+    def mayMergeForRecovery(self, input_id: str, relative_path: str, original_args: str) -> bool:
+        """只允许原任务仍有效且常规权限门直接放行的局部 Edit。"""
+        task = self._pendingTask
+        if task is None or not task.active or task.input_id != input_id or self.getMode() == "plan":
             return False
+        effect = self._recoveryFileEffect("Edit", relative_path)
+        return (effect is not None and not task.blocks(effect) and not self._controlFile(effect.path)
+                and not _under(effect.path, self._readOnlyRoots) and decide({
+                    "toolName": "Edit", "argsJson": original_args, "capability": "write",
+                    "mode": self.getMode(), "rules": self.getRules(),
+                }) == "allow")
+
+    def _recoveryFileEffect(self, tool: Literal["Read", "Edit"], relative_path: str) -> FileEffect | None:
+        if not relative_path or Path(relative_path).is_absolute():
+            return None
         absolute = self.cwd / relative_path
+        try:
+            canonical = absolute.resolve()
+            canonical_relative = canonical.relative_to(self.cwd.resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            return None
         rules = self.getRules()
         # Windows 文件路径不区分大小写。恢复核验对 ask/deny 同时比较规范路径拼法。
         restrictions = [parseRule(rule) for decision in ("ask", "deny") for rule in rules[decision]]
-        for path in (relative_path, str(absolute)):
+        paths = dict.fromkeys((relative_path, str(absolute), absolute.as_posix(), canonical_relative,
+                               str(canonical), canonical.as_posix()))
+        for path in paths:
             raw = json.dumps({"path": path})
-            identity = toCcIdentity("Read", raw)
-            if (requiresCredentialApproval("Read", raw, self.cwd) or identity is None
+            identity = toCcIdentity(tool, raw)
+            if (requiresCredentialApproval(tool, raw, self.cwd) or identity is None
                     or evaluate(rules, identity) in {"ask", "deny"}):
-                return False
+                return None
             if os.name == "nt":
-                normalized: CallIdentity = {"ccTool": "Read", "value": path.replace("\\", "/").casefold()}
-                if any(ruleMatches({"tool": "Read", "specifier": rule["specifier"].replace("\\", "/").casefold()},
+                normalized: CallIdentity = {"ccTool": tool, "value": path.replace("\\", "/").casefold()}
+                if any(ruleMatches({"tool": tool, "specifier": rule["specifier"].replace("\\", "/").casefold()},
                                    normalized) for rule in restrictions
-                       if rule["tool"] == "Read" and "specifier" in rule):
-                    return False
-        effect = FileEffect.for_tool("Read", json.dumps({"path": str(absolute)}), self.cwd)
-        return effect is not None and (self._pendingTask is None or not self._pendingTask.blocks(effect))
+                       if rule["tool"] == tool and "specifier" in rule):
+                    return None
+        return FileEffect.for_tool(tool, json.dumps({"path": str(canonical)}), self.cwd)
 
     def endTask(self) -> None:
         self._task.active = False

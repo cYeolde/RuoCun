@@ -176,6 +176,7 @@ from .files import filesReport
 from .foreground_recovery import (
     describeForegroundRecovery,
     matchForegroundRecovery,
+    pendingEditForRecovery,
     recoverForegroundBatch,
     recoveryBinding,
 )
@@ -1554,6 +1555,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if view.recovery_attempt is not None:
                 attempt = view.recovery_attempt
                 output("[接续收尾] " + (attempt.summary or "上次自动接续中断，次数已用完。已有结果保存在原会话。"))
+                for record in view.tool_records:
+                    if (record.file_merge is not None and record.file_merge.input_id == attempt.input_id
+                            and (record.file_observation or {}).get("status") == "merge_satisfied"):
+                        output(f"[恢复核验] 已查证合并结果。{(record.file_evidence or {}).get('relative_path', '')}")
                 if conversation.blocked and not terminal_session:
                     for evidence_line in await recovery.startup_evidence():
                         output(evidence_line)
@@ -1575,19 +1580,41 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     inspection_requests = previous + 1
                     return None
 
-                output("[只读接续] 正在核验现有文件和已保存的结果。")
+                inspection_report = ""
+                merge_reason = ""
+                merge_evidence = ""
                 accounting.accept(claimed_recovery_input)
                 active = True
                 try:
-                    with observationScope(sessionId=selected, identity="main", depth=0), spanScope("recovery-inspection"):
-                        inspection_report = await inspectRecovery(
-                            request=lambda opts, context: wrapRequest(streamChatResilient)(opts, env=env, context=context),
-                            options={**options, "model": session.model}, workspace=cwd,
-                            may_read_file=permissions.mayReadForRecovery, handoff=inspection_context, signal=cancelled,
-                            redact=conversation.redact, limit_reason=limit_reason,
+                    if (not cancelled.is_set() and saved.turns < context_manager.max_turns
+                            and not (context_manager.budget_hard and session.overBudget())
+                            and not background.running() and background.recoveredWait is None
+                            and (edit_record := pendingEditForRecovery(saved, view, session.messages)) is not None):
+                        merge = await recovery.merge_edit(
+                            saved.original.input_id, edit_record,
+                            lambda path, raw: permissions.mayMergeForRecovery(saved.original.input_id, path, raw),
+                            cancelled,
                         )
-                    if not cancelled.is_set():
-                        await recovery.recover()
+                        if merge.verified:
+                            output("[自动合并] " + merge.reason)
+                            await recovery.recover()
+                        else:
+                            merge_reason = merge.reason
+                            inspection_context += "\n程序的合并判断：" + merge.reason
+                            if merge.handoff:
+                                merge_evidence = merge.handoff
+                                inspection_context += "\n原 Edit 的核验材料：\n" + merge_evidence
+                    if not cancelled.is_set() and verified_recovery(await conversation.background_view()) is None:
+                        output("[只读接续] 正在核验现有文件和已保存的结果。")
+                        with observationScope(sessionId=selected, identity="main", depth=0), spanScope("recovery-inspection"):
+                            inspection_report = await inspectRecovery(
+                                request=lambda opts, context: wrapRequest(streamChatResilient)(opts, env=env, context=context),
+                                options={**options, "model": session.model}, workspace=cwd,
+                                may_read_file=permissions.mayReadForRecovery, handoff=inspection_context, signal=cancelled,
+                                redact=conversation.redact, limit_reason=limit_reason,
+                            )
+                        if not cancelled.is_set():
+                            await recovery.recover()
                 finally:
                     active = False
                     accounting.bind(None)
@@ -1606,7 +1633,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         reason = "原任务授权已失效，自动接续到此停止。"
                     else:
                         reason = "原工具批缺少自动续跑所需的回执或恢复上下文，自动接续到此停止。"
-                    summary = f"{progress}\n{reason}\n[模型核验说明] {inspection_report}"
+                    summary = f"{progress}\n{reason}"
+                    if merge_reason:
+                        summary += "\n[合并核验] " + merge_reason
+                    if merge_evidence:
+                        summary += "\n[文件差异 · 本次读取] " + merge_evidence
+                    if inspection_report:
+                        summary += "\n[模型核验说明] " + inspection_report
                     await finish_recovery(claimed_recovery_input, summary)
                     claimed_recovery_input = None
                     output("[接续收尾] " + summary)
