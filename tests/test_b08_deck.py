@@ -179,7 +179,19 @@ def test_deck_loopback_auth_commands_and_session_scoping(tmp_path):
                 released.set()
                 await scheduler.settled()
                 assert run_signals[-1].is_set()
+                assert (await snapshot())["receipts"][-1]["status"] == "queued"
+                assert scheduler.status().state == "paused"
+                assert (await command("resume", "resume")).status_code == 200
+                await scheduler.settled()
+                assert messages[-1] == "waiting"
+                assert (await snapshot())["receipts"][-1]["status"] == "consumed"
+
+                await scheduler.pause()
+                assert (await command("clear-me", "message", text="do not run")).status_code == 200
+                assert scheduler.status().state == "paused"
+                assert (await command("clear", "clear-queue")).status_code == 200
                 assert (await snapshot())["receipts"][-1]["status"] == "canceled"
+                assert scheduler.status().queued == 0
 
                 output = []
                 events = deck.events(App(output.append, caps=Capabilities("none", True, 80)))

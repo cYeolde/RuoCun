@@ -450,7 +450,8 @@ class DeckBridge:
             "model": options.session.model, "mode": options.session.mode,
             "usage": dict(options.session.usage), "costCNY": options.session.costCNY(),
             "activity": self._activity, "live": utf16_tail(self._redact(self._live), 24000),
-            "capabilities": {"message": options.writable, "pause": True, "answer": self._managed,
+            "capabilities": {"message": options.writable, "pause": True,
+                             "resume": options.writable, "clear-queue": options.writable, "answer": self._managed,
                              "history": True, "permissions": options.writable and options.getPermissionMode is not None
                              and options.setPermissionMode is not None},
             **self._history(), "tasks": self._redact_payload(options.tasks()[-60:]),
@@ -556,10 +557,20 @@ class DeckBridge:
         if kind == "pause":
             self.cancel_prompts()
             await options.scheduler.pause()
+            return 200, {"id": key, "status": "paused"}
+        if kind == "resume":
+            if not options.writable:
+                return _error(409, "一次性任务不支持恢复，请在交互会话中继续")
+            await options.scheduler.resume()
+            return 200, {"id": key, "status": options.scheduler.status().state}
+        if kind == "clear-queue":
+            if not options.writable:
+                return _error(409, "一次性任务不支持清空交互队列")
+            await options.scheduler.clear_pending()
             for receipt in self._receipts.values():
                 if receipt.status == "queued":
                     receipt.status = "canceled"
-            return 200, {"id": key, "status": "paused"}
+            return 200, {"id": key, "status": "cleared"}
         if kind == "answer":
             return self._answer(key, command)
         return _error(400, "未知指令")

@@ -23,7 +23,9 @@
 
 最新复习卡：[第 10 章 · 后台命令](chapters/10-shell-lifecycle.md)，包含完整面经与当前实现的设计评议。
 
-[第 11 章 · 交互控制](chapters/11-interactive-control.md)：按用户输入的接收、排队、模型读取与暂停流程解释，包含完整面经及暂停时丢弃队列的设计评议。
+[第 11 章 · 交互控制](chapters/11-interactive-control.md)：按用户输入的接收、排队、模型读取与暂停流程解释，保留面经原题；本 fork 已将暂停保留消息、显式恢复及清空队列拆成独立操作。
+
+后续章节讲解约定：先说本章解决什么问题，再给出时序流程并沿流程口述；面经保留原题全文，答案覆盖判断、处理和验证；指出设计取舍，区分上游实现与本 fork 的改进。
 
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 

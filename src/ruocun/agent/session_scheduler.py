@@ -168,7 +168,7 @@ class SessionScheduler:
             self.lastError = None
             # 如果保存排队输入时收到暂停，迟到的确认也不能把它改回空闲状态。
             if (generation == self._generation and not self._preserving_wait
-                    and (not self._active or self._state == "paused")):
+                    and self._state != "paused" and not self._active):
                 self._release_wait()
                 self._state = "idle"
             self._schedule()
@@ -349,7 +349,7 @@ class SessionScheduler:
         await self._wait_until(lambda: not self._active and not self._scheduled
                                and (self._state in {"closed", "paused"} or self._state != "waiting" and not self._queued() and not self._has_events()))
 
-    async def _halt(self, state: Literal["paused", "closed", "idle"]) -> None:
+    async def _halt(self, state: Literal["paused", "closed", "idle"], *, discard: bool = False) -> None:
         if self._state == "closed":
             return
         self._generation += 1
@@ -361,11 +361,14 @@ class SessionScheduler:
         self._notify()
         async with self._control:
             try:
-                await self._discard(state)
+                if discard:
+                    await self._discard(state)
+                else:
+                    await self._set_state(state)
             except Exception as exc:
                 self._record_error(exc)
                 if self._notice is not None:
-                    self._notice("[暂停未能保存] 已停止当前轮，队列处置尚未确认。")
+                    self._notice("[状态未能保存] 已停止当前轮，排队输入已保留；请核对会话状态。")
                 raise
             if generation == self._generation:
                 self._state = state
@@ -387,8 +390,20 @@ class SessionScheduler:
     async def pause(self) -> None:
         await self._halt("paused")
 
+    async def resume(self) -> None:
+        """显式恢复暂停的前台，按原序消费已保存的输入。"""
+        await self.settled()
+        async with self._control:
+            if self._state != "paused":
+                return
+            await self._set_state("idle")
+            self.lastError = None
+            self._state = "idle"
+            self._schedule()
+            self._notify()
+
     async def clear_pending(self) -> int:
-        """Esc 清理尚未消费的输入，保留当前回合和它的取消信号。"""
+        """显式清空未消费输入，保留当前回合和它的取消信号。"""
         async with self._control:
             count = len(self._queued())
             if not count or self._state == "closed":
@@ -408,7 +423,7 @@ class SessionScheduler:
             return count
 
     async def reset(self) -> None:
-        await self._halt("idle")
+        await self._halt("idle", discard=True)
         if self._state != "closed":
             self.lastError = None
 

@@ -878,8 +878,8 @@ class InputBroker:
         status = (labels if getLang() == "zh" else english).get(self._state, self._state)
         if self._input_notice:
             return self._input_notice
-        return (f"{status} · 排队 {self._queued} · Esc 清队列/暂停 · Ctrl+C 退出" if getLang() == "zh" else
-                f"{status} · Queued {self._queued} · Esc clear queue/pause · Ctrl+C exit")
+        return (f"{status} · 排队 {self._queued} · Esc 暂停 · /continue 恢复 · /clear-queue 清队列" if getLang() == "zh" else
+                f"{status} · Queued {self._queued} · Esc pause · /continue resume · /clear-queue clear")
 
     def _protocol_event(self, kind: str, **data: object) -> None:
         if self._queries is not None:

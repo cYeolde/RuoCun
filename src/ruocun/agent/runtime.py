@@ -787,10 +787,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     async def escape() -> bool:
         if scheduler is None:
             return False
-        if await scheduler.clear_pending():
-            output("[等待输入已清除]")
-            return False
-        if scheduler.status().state == "running":
+        if scheduler.status().state in {"running", "waiting"}:
             await pause()
             return True
         if active:
@@ -2231,6 +2228,19 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             text = f"/{name}" + (f" {arguments}" if arguments else "")
             if name == "help":
                 output(files("ruocun").joinpath("resources/help.zh-CN.txt").read_text("utf-8"))
+                return True, 0
+            if name == "pause":
+                await pause()
+                output("[已暂停，未处理消息已保留；/continue 恢复，/clear-queue 清空队列]")
+                return True, 0
+            if name == "continue":
+                await scheduler.resume()
+                preserve_pause = False
+                output("[已恢复，按原顺序处理排队消息]")
+                return True, 0
+            if name == "clear-queue":
+                count = await scheduler.clear_pending()
+                output(f"[已清空 {count} 条未处理消息]")
                 return True, 0
             if name == "doctor":
                 import shutil
