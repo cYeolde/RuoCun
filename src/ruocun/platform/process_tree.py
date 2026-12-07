@@ -144,21 +144,19 @@ def _run_posix(
         while process.poll() is None:
             if signal.is_set() or capped.is_set() or read_errors:
                 aborted = signal.is_set()
-                stop_group()
                 break
             time.sleep(.02)
-        code = process.wait()
-        stop_group()  # 即使 Shell 本身退出，持有输出管道的子孙仍会让读端等待，需要一并回收。
-        for reader in readers:
-            reader.join(10)
-            if reader.is_alive():
-                raise RuntimeError("Shell输出管道退出未确认。")
-        if read_errors:
-            raise RuntimeError("无法读取Shell输出。") from read_errors[0]
-        return bytes(output[0]), bytes(output[1]), code, aborted, capped.is_set()
     finally:
+        # 在等待 Shell 和管道前一次性终止同组子孙，避免回收后再向旧组号发信号。
         stop_group()
-        process.wait()
+        code = process.wait()
+    for reader in readers:
+        reader.join(10)
+        if reader.is_alive():
+            raise RuntimeError("Shell输出管道退出未确认。")
+    if read_errors:
+        raise RuntimeError("无法读取Shell输出。") from read_errors[0]
+    return bytes(output[0]), bytes(output[1]), code, aborted, capped.is_set()
 
 
 def run_foreground_argv(
