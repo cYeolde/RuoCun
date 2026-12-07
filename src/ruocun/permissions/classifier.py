@@ -90,11 +90,8 @@ def _stripThinking(text: str) -> str:
     return re.sub(r"<thinking>[\s\S]*$", "", re.sub(r"<thinking>[\s\S]*?</thinking>", "", text))
 
 
-def parseXmlBlock(text: str, *, stoppedAtClose: bool = False) -> bool | None:
+def parseXmlBlock(text: str) -> bool | None:
     answer = _stripThinking(text).strip()
-    # 第一阶段的 API stop 会移除结束标签。只有这一步能接纳被截在该处的完整答案。
-    if stoppedAtClose and answer.casefold() in {"<block>yes", "<block>no"}:
-        answer += "</block>"
     if answer.casefold() == "<block>no</block>":
         return False
     if re.fullmatch(r"<block>yes</block>(?:\s*<reason>.*?</reason>)?", answer, re.S | re.I):
@@ -153,7 +150,7 @@ def createPermissionClassifier(
 
         async def run(model: str) -> bool | ClassifierDenial:
             stages: list[tuple[int, str, dict[str, Any]]] = [
-                (64, STAGE1_SUFFIX, {"thinking": {"type": "disabled"}, "temperature": 0, "stop": ["</block>"]}),
+                (64, STAGE1_SUFFIX, {"thinking": {"type": "disabled"}, "temperature": 0}),
                 (4096, STAGE2_SUFFIX, {"temperature": 0}),
             ]
             for tokens, suffix, extra in stages:
@@ -162,7 +159,7 @@ def createPermissionClassifier(
                                       "maxTokens": tokens, "extra": extra})
                 if text is None:
                     raise RuntimeError("权限分类器不可用")
-                verdict = parseXmlBlock(text, stoppedAtClose=suffix == STAGE1_SUFFIX)
+                verdict = parseXmlBlock(text)
                 if verdict is False:
                     return True
                 if suffix == STAGE2_SUFFIX and verdict is True:

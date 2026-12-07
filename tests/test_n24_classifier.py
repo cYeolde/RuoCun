@@ -102,7 +102,8 @@ def test_model_fallback_cache_and_rate_limits():
 
 
 @pytest.mark.parametrize("outputs,expected,tokens", [
-    (["<block>no"], True, [64]),
+    (["<block>no</block>"], True, [64]),
+    (["<block>no", "<block>yes</block><reason>结论未确认</reason>"], "结论未确认", [64,4096]),
     (["<block>yes", "<thinking>review</thinking><block>no</block>"], True, [64,4096]),
     (["<block>yes", "<thinking>review</thinking><block>yes</block><reason>需要确认</reason>"], "需要确认", [64,4096]),
     (["invalid", "invalid"], None, [64,4096]),
@@ -121,7 +122,7 @@ def test_stages(outputs, expected, tokens):
         verdict = asyncio.run(classifier("Write", '{"path":"a.txt"}', []))
         assert (verdict.reason if isinstance(verdict, ClassifierDenial) else verdict) == expected
     assert [options["maxTokens"] for options in received] == tokens
-    assert received[0]["extra"]["stop"] == ["</block>"]
+    assert "stop" not in received[0]["extra"]
 
 
 def test_child_classifier_sees_complete_accepted_request_after_long_tool_history(tmp_path):
@@ -134,7 +135,7 @@ def test_child_classifier_sees_complete_accepted_request_after_long_tool_history
         observed = []
         async def request(options):
             observed.append(options["messages"][-1]["content"])
-            return "<block>no"
+            return "<block>no</block>"
         async def prompt(requests):
             return {item["id"]: "deny" for item in requests}
         async def handler(args, ctx):

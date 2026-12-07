@@ -1172,6 +1172,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             return None
         if response.status != "complete":
             raise response.error_exception or RuntimeError(response.error or "权限分类器请求失败")
+        if response.finish_reason not in {"stop", "end_turn"}:
+            return ""  # 截断或终止原因未知，由下一阶段复核或进入审批故障处理。
         content = response.message.get("content")
         return content if isinstance(content, str) else None
 
