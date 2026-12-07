@@ -536,7 +536,7 @@ class PermissionRuntime:
         return {
             "yolo": self._yolo, "externalRead": False, "externalWrite": False,
             **({"fileApprovals": sorted(self._fileApprovals)} if self._fileApprovals else {}),
-            "additionalDirectories": sorted(_canonical(self.cwd / path) for path in self._rules["additionalDirectories"]),
+            "additionalDirectories": sorted(_canonical(self.cwd / path) for path in self.getRules()["additionalDirectories"]),
             "readOnlyRoots": sorted(_canonical(path) for path in self._readOnlyRoots),
         }
 
@@ -550,6 +550,8 @@ class PermissionRuntime:
         rules: PermissionsConfig = {**self._rules, "allow": self._rules["allow"] + self._sessionAllow}
         if self._parent is not None:
             parent_rules = self._parent.getRules()
+            rules["allow"] = list(dict.fromkeys([*parent_rules["allow"], *self._sessionAllow]))
+            rules["additionalDirectories"] = [_canonical(self._parent.cwd / path) for path in parent_rules["additionalDirectories"]]
             for kind in ("deny", "ask"):
                 rules[kind] = list(dict.fromkeys([*rules[kind], *parent_rules[kind]]))
         return rules
@@ -796,8 +798,8 @@ class PermissionRuntime:
             if tool.name == "Bash" and "stdoutFile" in shell_args:
                 summary += "\n标准输出新文件：" + shell_args["stdoutFile"]
             if call.call_id in host_requests:
-                summary = (f"仅本次在宿主执行，子进程将使用当前系统用户权限。任务 {task.input_id}，"
-                           f"工作目录 {plan.cwd if plan else self.cwd}。\n"
+                summary = ("仅本次在宿主执行，子进程将使用当前系统用户权限。\n"
+                           f"任务 {task.input_id}  {task.original[:300]}\n工作目录 {plan.cwd if plan else self.cwd}。\n"
                            "原生沙箱拒绝创建标准输出文件，用户程序尚未启动。\n" + summary)
                 host_args = {key: value for key, value in shell_args.items() if key != "hostRetry"}
                 raw = json.dumps({**host_args, "executionLocation": "host",
@@ -892,7 +894,7 @@ class PermissionRuntime:
         if not write and key in task.written and task.written[key] == task.fingerprint(key):
             return True
         entry = ("file-write:" if write else "file-read:") + key
-        extra = [Path(os.path.abspath(self.cwd / path)) for path in self._rules["additionalDirectories"]]
+        extra = [Path(os.path.abspath(self.cwd / path)) for path in self.getRules()["additionalDirectories"]]
         if self.getMode() == "bypassPermissions" or entry in self._fileApprovals or (once is not None and key in once) or _under(absolute, extra):
             return True
         if not write and _under(absolute, self._readOnlyRoots, includeRoot=False):

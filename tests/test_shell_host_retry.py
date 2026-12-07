@@ -121,6 +121,7 @@ def test_retry_is_bound_to_current_mode_task_and_original_call(tmp_path, case):
             assert "已添加" in await runtime.command(f"/permissions add {kind} Bash")
         if case == "declined-directory":
             from ruocun.tools.types import ToolRejected
+            await runtime.command("/permissions add ask SandboxWriteDirectory")
             request = json.dumps({"command": "echo request-root", "additionalWriteDirectories": [str(outside)]})
             assert await runtime.authorize(execShellTool, request)
             with pytest.raises(ToolRejected):
@@ -246,4 +247,3 @@ def test_missing_backend_and_program_errors_never_issue_a_host_request(tmp_path,
         assert not outside.exists()
 
     asyncio.run(scenario())
-

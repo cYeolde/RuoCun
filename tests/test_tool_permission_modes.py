@@ -237,6 +237,42 @@ def test_child_inherits_parent_and_can_be_narrowed_to_plan(tmp_path):
     asyncio.run(scenario())
 
 
+def test_running_child_uses_current_sandbox_and_retires_removed_parent_grants(tmp_path):
+    from ruocun.agent.bundled_agents import bundledAgentDefinitions
+    from ruocun.agent.run_agent import prepareAgentRun
+    from ruocun.tools.agent import AgentRequest
+    from ruocun.tools.exec_shell import execShellTool
+    from ruocun.tools.write_file import writeFileTool
+
+    async def scenario():
+        async def decline(batch):
+            return {item["id"]: "deny" for item in batch}
+        parent = await make_runtime(tmp_path, decline, defaultMode="default")
+        await parent.command("/permissions add allow Write(report.txt)")
+        ctx = ToolContext(str(tmp_path), sandboxEnabled=False)
+        registry = ToolRegistry()
+        for tool in (writeFileTool, execShellTool):
+            registry.register(tool)
+        child = prepareAgentRun(parent.session, ctx, registry, parent, {"model": "fixture"},
+                                AgentRequest("检查项目"), bundledAgentDefinitions({})["general-purpose"], env={})
+        assert await child.permission.authorize(writeFileTool, '{"path":"report.txt","content":"fixture"}')
+        await parent.command("/permissions remove allow Write(report.txt)")
+        assert not await child.permission.authorize(writeFileTool, '{"path":"report.txt","content":"fixture"}')
+        # 新的子代理调用在派发阶段读取同一会话开关。
+        setting = []
+        from dataclasses import replace
+        async def observe(_args, call_ctx):
+            setting.append(call_ctx.sandboxEnabled)
+            return "ok"
+        observer = replace(execShellTool, handler=observe)
+        await parent.command("/permissions add allow Bash(echo *)")
+        for selected in (False, True, False):
+            ctx.sandboxEnabled = selected
+            await invoke(child.permission, observer, {"command": "echo fixture"}, child.ctx)
+        assert setting == [False, True, False]
+    asyncio.run(scenario())
+
+
 def test_default_confirms_project_tests_with_sandbox_enabled(tmp_path):
     from ruocun.platform.sandbox_policy import createSandboxPolicy
     from ruocun.tools.exec_shell import execShellTool

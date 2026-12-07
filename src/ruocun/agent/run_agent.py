@@ -322,6 +322,7 @@ def prepareAgentRun(
         child.messages = copy.deepcopy(initial_messages)
     permit = permissions.forAgent(workspace, child, mode)
     child_ctx = replace(parent_ctx,
+                        sessionSandboxEnabled=parent_ctx.currentSandboxEnabled,
                         workspaceRoot=str(workspace), cwd=str(working), signal=child_signal,
                         createWorktree=None, activeWorktree=None,
                         readFiles=set(), readMeta={}, pendingUnverifiedWrites=set(), todoWriteRequired=None,
@@ -407,7 +408,7 @@ async def runPreparedAgent(
                     authorize_batch=lambda calls: permit.authorizeBatch(
                         calls, executionCwd=Path(prepared.ctx.cwd or prepared.ctx.executionRoot),
                         workspaceRoot=Path(prepared.ctx.executionRoot)),
-                    call_scope=prepared.parent_permissions.callScope,
+                    call_scope=permit.callScope,
                     permission_mode=permit.getMode,
                 ),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
