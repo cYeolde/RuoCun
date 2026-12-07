@@ -170,6 +170,7 @@ async def search_history(
     source: Path | None = None,
     limit: int = 6,
     include_superseded: bool = True,
+    allow_remote: bool = True,
 ) -> list[HistoryHit]:
     """Search the chosen workspace, defaulting to the requesting workspace."""
     if type(limit) is not int or not 0 <= limit <= 100:
@@ -197,6 +198,7 @@ async def search_history(
         documents,
         query,
         timeout=4.0 if include_superseded else 0.40,
+        allow_remote=allow_remote,
     )
     vectors = {
         chunk_id: embeddings[ref] for chunk_id, ref in refs.items() if ref in embeddings

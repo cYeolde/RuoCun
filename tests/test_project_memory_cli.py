@@ -204,7 +204,8 @@ def test_history_forget_excludes_same_workspace_tool_echo(tmp_path):
 def test_history_correct_retains_old_rule_until_its_session_is_forgotten(tmp_path):
     old = "今后这个项目的分页服务超时必须设为 30 秒。"
     current = "今后这个项目的分页服务超时必须设为 10 秒。"
-    with model(lambda body, number: {"content": "收到。"}) as (url, requests):
+    echo = "已把分页服务超时设为 30 秒。"
+    with model(lambda body, number: {"content": echo if number == 1 else "收到。"}) as (url, requests):
         created = cli(tmp_path, "/memory project enable\n/memory project history enable\n"
                       + old + "\n/memory project list\n/exit\n", url=url)
         rule = re.search(r"pm-[0-9a-f]{32}", created)
@@ -218,6 +219,7 @@ def test_history_correct_retains_old_rule_until_its_session_is_forgotten(tmp_pat
         cli(tmp_path, "核对分页服务超时。\n/exit\n", url=url)
         assert current in str(requests[-1]["messages"])
         assert old not in str(requests[-1]["messages"])
+        assert echo not in str(requests[-1]["messages"])
         cli(tmp_path, f"/memory project history forget session {session_id}\n/exit\n")
         gone = cli(tmp_path, f"/memory project history backfill session {session_id}\n"
                    "/memory project history search 分页服务超时\n/exit\n")

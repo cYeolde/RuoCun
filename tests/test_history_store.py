@@ -106,6 +106,18 @@ async def scenario():
     assert source.forget_session('original')
     assert source.backfill(runtime).added == 0
     assert source.rows() == ()
+    a.rename(root/'a-retired')
+    a.mkdir()
+    replacement = HistoryStore(ProjectMemory(account, a))
+    assert replacement.enable()
+    assert replacement.backfill(runtime).added == 0
+    new_session = Session('system', 'synthetic', env={})
+    new_conversation = await Conversation.open(base/'fresh', 'fresh', a, runtime, new_session, '', resume=False)
+    note = await new_conversation.queue_user(new_session, '替换目录的独立归档')
+    await new_conversation.consume_user(new_session, note.input_id)
+    await new_conversation.close()
+    assert replacement.backfill(runtime).added == 1
+    assert [row.text for row in replacement.rows()] == ['替换目录的独立归档']
 
 asyncio.run(scenario())
 ''')

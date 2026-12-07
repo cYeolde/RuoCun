@@ -36,7 +36,7 @@ _SCHEMA = (
        owner TEXT, reader TEXT, path TEXT NOT NULL, PRIMARY KEY(owner, reader))""",
     """CREATE TABLE IF NOT EXISTS history_origins (
        owner TEXT, session_id TEXT, message_id TEXT, role TEXT NOT NULL, timestamp_ms INTEGER NOT NULL,
-       kind TEXT NOT NULL,
+       kind TEXT NOT NULL, turn_message TEXT NOT NULL,
        PRIMARY KEY(owner, session_id, message_id))""",
     """CREATE TABLE IF NOT EXISTS history_spans (
        owner TEXT, session_id TEXT, message_id TEXT, start INTEGER, end INTEGER NOT NULL, text TEXT NOT NULL,
@@ -72,15 +72,17 @@ SELECT s.owner, s.session_id, s.message_id, s.start, s.end, s.text, o.role, o.ti
        c.record, c.version, c.corrected_at
 FROM history_spans s JOIN history_origins o USING (owner, session_id, message_id)
 LEFT JOIN project_rule_corrections c ON c.owner=s.owner AND
-    c.source_id=s.session_id || '/main/' || substr(s.message_id, 1, length(s.message_id)-2)
+    c.source_id=s.session_id || '/main/' || substr(o.turn_message, 1, length(o.turn_message)-2)
 """
 _VISIBLE_DEPENDENCIES = """
 AND NOT EXISTS (
   SELECT 1 FROM history_dependencies d
   LEFT JOIN history_spans p ON p.owner=d.owner AND p.session_id=d.parent_session
     AND p.message_id=d.parent_message AND p.start<=d.start AND p.end>=d.end
+  LEFT JOIN history_origins parent ON parent.owner=d.owner AND parent.session_id=d.parent_session
+    AND parent.message_id=d.parent_message
   LEFT JOIN project_rule_corrections r ON r.owner=d.owner AND
-    r.source_id=d.parent_session || '/main/' || substr(d.parent_message, 1, length(d.parent_message)-2)
+    r.source_id=d.parent_session || '/main/' || substr(parent.turn_message, 1, length(parent.turn_message)-2)
   WHERE d.owner=s.owner AND d.session_id=s.session_id AND d.message_id=s.message_id
     AND (p.owner IS NULL OR d.revision<>coalesce(r.version, 0))
 )
@@ -173,8 +175,8 @@ def _message_text(message: dict[str, Any], ineligible_calls: set[str], local_pre
 
 def _candidates(
     records: list[dict[str, Any]], inputs: dict[str, Any], owner: str,
-) -> Iterator[tuple[dict[str, Any], str]]:
-    accepted_turn = False
+) -> Iterator[tuple[dict[str, Any], str, str]]:
+    turn_message = ""
     ineligible_calls: set[str] = set()
     for record in records:
         message = record["message"]
@@ -183,12 +185,13 @@ def _candidates(
         if message.get("role") == "user":
             original = record.get("original", inputs.get(digest(message.get("content"))))
             text = _visible_text(original)
-            accepted_turn = original is not None and not _PRIVATE.search(text) and (not text or _safe_text(text))
+            accepted = original is not None and not _PRIVATE.search(text) and (not text or _safe_text(text))
+            turn_message = record["id"] if accepted else ""
             ineligible_calls.clear()
         else:
             text = _message_text(message, ineligible_calls, f"hr-{owner}.")
         if record["selected"] and message.get("role") in ("user", "assistant", "tool"):
-            yield record, text if accepted_turn and _safe_text(text) else ""
+            yield record, text if turn_message and _safe_text(text) else "", turn_message
 
 
 def _to_row(source: Path, row: sqlite3.Row) -> HistoryRow:
@@ -500,8 +503,16 @@ class HistoryStore:
                         until_ms: int | None, *, after_seq: int | None = None) -> HistoryImport:
         project = self.project
         try:
+            if _workspace_key(project.cwd) != project.workspace_key:
+                return HistoryImport(skipped=1)
+            with self._connection() as conn:
+                reused_path = conn is not None and conn.execute(
+                    "SELECT 1 FROM history_workspaces WHERE path=? AND owner<>? LIMIT 1",
+                    (str(project.cwd), project.workspace_key),
+                ).fetchone() is not None
             history = project_history(base, project.cwd, session, runtime, since_ms=since_ms,
-                                      until_ms=until_ms, text_inputs=True, after_seq=after_seq or 0)
+                                      until_ms=until_ms, text_inputs=True, after_seq=after_seq or 0,
+                                      reject_unbound=reused_path)
         except (StoreError, OSError):
             history = None
         if history is None:
@@ -517,7 +528,7 @@ class HistoryStore:
                             (key, session)).fetchone():
                 return HistoryImport(skipped=1)
             sources: dict[str, sqlite3.Row | None] = {}
-            for record, text in _candidates(records, inputs, key):
+            for record, text, turn_message in _candidates(records, inputs, key):
                 message = record["message"]
                 message_id = record["id"]
                 if not text or not _MESSAGE_ID.fullmatch(message_id):
@@ -530,8 +541,8 @@ class HistoryStore:
                     skipped += 1
                     continue
                 kind = "tool_call" if role == "assistant" and not _visible_text(message.get("content")) else "text"
-                insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?,?)",
-                                      (*identity, role, record["created_at"], kind))
+                insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?,?,?)",
+                                      (*identity, role, record["created_at"], kind, turn_message))
                 if not insert.rowcount:
                     existing += 1
                     continue

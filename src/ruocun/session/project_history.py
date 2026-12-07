@@ -32,12 +32,14 @@ def project_history(
 def project_history(
     base: Path, cwd: Path, session_id: str, runtime: RuntimeRecord, *,
     since_ms: int | None, until_ms: int | None, text_inputs: Literal[True], after_seq: int = 0,
+    reject_unbound: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Content]] | None: ...
 
 
 def project_history(
     base: Path, cwd: Path, session_id: str, runtime: RuntimeRecord, *,
     since_ms: int | None, until_ms: int | None, text_inputs: bool = False, after_seq: int = 0,
+    reject_unbound: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str] | dict[str, Content]] | None:
     """返回此事务中指定的原始事件和真实已消费输入。忽略从父会话继承的记录。"""
     directory = _session_path(base, session_id)
@@ -57,6 +59,13 @@ def project_history(
                     or checkpoint["session_id"] != session_id
                     or os.path.normcase(identity["canonical_cwd"]) != os.path.normcase(str(cwd.resolve()))):
                 return None
+            if text_inputs:
+                recorded = identity.get("workspace_directory")
+                workspace = cwd.stat()
+                if (recorded is None and reject_unbound) or (
+                    recorded is not None and recorded != [workspace.st_dev, workspace.st_ino]
+                ):
+                    return None
             originals = {item["input_id"]: originalInput(item["payload"]) for item in checkpoint["accepted_inputs"]
                          if item.get("state") == "consumed"}
             by_digest = {archive.digest(original): original for original in originals.values()}

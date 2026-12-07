@@ -158,6 +158,7 @@ async def renderProjectRecord(project: ProjectMemory, row: ProjectRecord, query:
 async def buildProjectRecall(
     store: MemoryStore, project: ProjectMemory, query: str, *, startup: StartupMemorySnapshot | None = None,
     maxItems: int = 2, maxChars: int = 2400, excludeFullText: Collection[tuple[str, str]] = (),
+    allow_remote: bool = True,
 ) -> TaskRecallResult:
     """自动补充固定使用默认预算；主动查阅可显式传入自己的上限。"""
     if type(maxItems) is not int or type(maxChars) is not int or min(maxItems, maxChars) < 0:
@@ -167,7 +168,8 @@ async def buildProjectRecall(
     if not query or maxItems == 0 or maxChars <= len(header):
         return TaskRecallResult()
     items, stale, changed, foreign = await _candidates(store, project, startup, excludeFullText)
-    dense = await semanticScores(project, _vector_sources(items), query, lambda: _live_versions(store, project))
+    dense = await semanticScores(project, _vector_sources(items), query, lambda: _live_versions(store, project),
+                                 allow_remote=allow_remote)
     ranked = _rank(query, items, dense)
     blocks: list[str] = []
     startup_rules = dict(startup.project_versions) if startup else {}

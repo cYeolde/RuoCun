@@ -400,6 +400,7 @@ async def runPreparedAgent(
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
 
     def protect_response(message: ChatMessage) -> None:
+        prepared.ctx.historySourceRefs = tuple(ref for ref, _ in response_refs)
         if response_refs:
             message["ruocun_history_refs"] = list(response_refs)
 

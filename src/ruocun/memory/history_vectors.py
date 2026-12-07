@@ -63,12 +63,14 @@ def _fill(
     deadline: float,
     *,
     rebuild: bool = False,
+    allow_remote: bool = True,
 ) -> tuple[_RESULT, bool]:
     owner = project if source is None else ProjectMemory(project.user_root, source)
     configured = _profile(owner, allow_history=True)
     profile = configured
     if profile.mode == "remote" and not (
-        store.cloud_allowed(source, generation=profile.generation)
+        allow_remote
+        and store.cloud_allowed(source, generation=profile.generation)
         and _query_allowed(project, profile, query)
     ):
         profile = _default_local_profile(owner)
@@ -187,6 +189,7 @@ async def history_vectors(
     query: str,
     *,
     timeout: float,
+    allow_remote: bool = True,
 ) -> _RESULT:
     if not documents:
         return {}, []
@@ -194,7 +197,7 @@ async def history_vectors(
         deadline = time.monotonic() + timeout
         result, _ = await asyncio.wait_for(
             asyncio.to_thread(
-                _fill, project, store, source, documents, query, deadline
+                _fill, project, store, source, documents, query, deadline, allow_remote=allow_remote
             ),
             timeout,
         )

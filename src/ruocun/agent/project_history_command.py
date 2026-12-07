@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 
 from ..memory.history_output import render_history, render_history_hits
@@ -37,7 +38,10 @@ def _workspace(value: str) -> Path:
     return path
 
 
-async def project_history_command(args: list[str], project: ProjectMemory, runtime: RuntimeRecord) -> str:
+async def project_history_command(
+    args: list[str], project: ProjectMemory, runtime: RuntimeRecord, *,
+    redact_query: Callable[[str], str] | None = None,
+) -> str:
     history = HistoryStore(project)
     match args:
         case [] | ["status"]:
@@ -68,10 +72,14 @@ async def project_history_command(args: list[str], project: ProjectMemory, runti
             return _summary(await asyncio.to_thread(history.backfill, runtime, since_ms=int(lower), until_ms=int(upper)))
         case ["search", "--source", workspace, *words] if words:
             query = " ".join(words)
+            if redact_query is not None:
+                query = redact_query(query)
             hits = await search_history(project, query, source=_workspace(workspace))
             return render_history_hits(hits, protected=False, query=query) or _EMPTY
         case ["search", *words] if words and words[0] != "--source":
             query = " ".join(words)
+            if redact_query is not None:
+                query = redact_query(query)
             hits = await search_history(project, query)
             return render_history_hits(hits, protected=False, query=query) or _EMPTY
         case ["read", ref] | ["read", ref, _]:

@@ -231,10 +231,11 @@ def _vectors(project: ProjectMemory, profile: _Profile, signature: str, sources:
 
 
 async def semanticScores(project: ProjectMemory, sources: list[VectorSource], query: str | None,
-                         live: Callable[[], set[tuple[str, str]]], *, timeout: float = 0.40) -> dict[str, float]:
+                         live: Callable[[], set[tuple[str, str]]], *, timeout: float = 0.40,
+                         allow_remote: bool = True) -> dict[str, float]:
     try:
         profile = await asyncio.to_thread(_profile, project)
-        if profile.mode == "off" or not sources:
+        if profile.mode == "off" or (profile.mode == "remote" and not allow_remote) or not sources:
             return {}
         signature = _signature(profile)
     except Exception:

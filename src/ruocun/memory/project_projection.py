@@ -152,6 +152,7 @@ def visible_body(body: str, states: list[bool | str]) -> str:
 
 def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[dict[str, Any]], *,
                    enabled: bool = True, allow_history: bool = True,
+                   history_project: ProjectMemory | None = None,
                    observed_history: Callable[[list[list[str]]], None] | None = None) -> list[dict[str, Any]]:
     """在请求边界核对引用。权限不明则移除，来源变更不改变原归档。"""
     if not enabled:
@@ -173,7 +174,7 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
     if historical and allow_history:
         from .history_store import HistoryStore
 
-        history = HistoryStore(project)
+        history = HistoryStore(history_project or project)
         permissions.update({ref: _history_permitted(history, *ref) for ref in historical})
         if observed_history is not None:
             observed_history([list(ref) for ref in historical if permissions[ref] is True])

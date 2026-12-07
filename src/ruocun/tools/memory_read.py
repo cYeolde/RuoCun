@@ -51,19 +51,33 @@ async def _source_notice(entry: MemoryEntry, store: MemoryStore) -> str:
     return ""
 
 
+async def _allow_remote_query(project: ProjectMemory, ctx: ToolContext) -> bool:
+    if not ctx.historySourceRefs:
+        return True
+    prefix = f"hr-{project.workspace_key}."
+    if any(not ref.startswith(prefix) for ref in ctx.historySourceRefs):
+        return False
+    from ..memory.history_vectors import history_cloud_allowed
+
+    return await asyncio.to_thread(history_cloud_allowed, project)
+
+
 def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None, *, allow_history: bool = True) -> Tool:
     async def read(args: dict[str, Any], ctx: ToolContext) -> str:
         cwd = Path(ctx.cwd or ctx.workspaceRoot).resolve()
-        if cwd != store.cwd.resolve() and (project is not None or ctx.subagentDepth):
+        original_query: str = args["query"].strip()
+        mode = args.get("mode")
+        reference = is_history_reference(original_query)
+        request_history = mode == "history" or (mode is None and reference and allow_history and project is not None)
+        if (cwd != store.cwd.resolve() and (project is not None or ctx.subagentDepth)
+                and (ctx.subagentDepth or not request_history)):
             if project is None or not cwd.is_dir():
                 return "当前执行工作区未绑定此记忆库。"
             local_store = MemoryStore(cwd, project.user_root, DEFAULT_COMPATIBILITY, today=store.today)
             local_project = ProjectMemory(project.user_root, cwd)
             return await makeMemoryReadTool(local_store, local_project, allow_history=allow_history).handler(args, ctx)
-        query: str = args["query"].strip()
-        mode = args.get("mode")
-        reference = is_history_reference(query)
-        if mode == "history" or (mode is None and reference and allow_history and project is not None):
+        query = ctx.auditRedact(original_query) if ctx.auditRedact is not None else original_query
+        if request_history:
             if project is None or not allow_history:
                 return "当前工作区尚未开启历史原文检索。"
             from ..memory.history_store import HistoryStore
@@ -82,7 +96,8 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             else:
                 from ..memory.history_search import search_history
 
-                hits = await search_history(project, query, source=source, limit=args.get("limit", 6))
+                hits = await search_history(project, query, source=source, limit=args.get("limit", 6),
+                                            allow_remote=await _allow_remote_query(project, ctx))
                 body = render_history_hits(hits, query=query)
             return body or "（未找到当前可读的历史原文）"
         entries = await store.load()
@@ -121,7 +136,8 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             return mark_memory(record.id, str(record.version), body)
         if explicit and project is not None:
             from ..memory.project_search import buildProjectRecall
-            result = await buildProjectRecall(store, project, query, maxItems=args.get("limit", 6), maxChars=6000)
+            result = await buildProjectRecall(store, project, query, maxItems=args.get("limit", 6), maxChars=6000,
+                                              allow_remote=await _allow_remote_query(project, ctx))
             return result.text or "(未找到有效工程记忆)"
         if not memories:
             return "(暂无记忆)"

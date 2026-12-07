@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+from collections.abc import Callable
 
 from ..memory.command import memoryCommand
 from ..memory.project_search import rebuildProjectIndex
@@ -13,7 +14,10 @@ from ..session.contract import RuntimeRecord
 from .project_learning import backfill_project
 
 
-async def projectCommand(text: str, project: ProjectMemory, store: MemoryStore, runtime: RuntimeRecord) -> str | None:
+async def projectCommand(
+    text: str, project: ProjectMemory, store: MemoryStore, runtime: RuntimeRecord, *,
+    redact_query: Callable[[str], str] | None = None,
+) -> str | None:
     if text.split()[:2] != ["/memory", "project"]:
         return None
     try:
@@ -22,7 +26,7 @@ async def projectCommand(text: str, project: ProjectMemory, store: MemoryStore, 
         if args[:1] == ["history"]:
             from .project_history_command import project_history_command
 
-            return await project_history_command(args[1:], project, runtime)
+            return await project_history_command(args[1:], project, runtime, redact_query=redact_query)
         if not args or args[0] in {"status", "enable", "vectors"}:
             from ..memory.history_store import HistoryStore
 

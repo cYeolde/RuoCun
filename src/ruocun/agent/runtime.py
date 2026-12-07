@@ -1095,12 +1095,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     def project_memory_view(
         workspace: str, messages: list[dict[str, Any]],
         observed_history: Callable[[list[list[str]]], None] | None = None,
+        *, history_project: ProjectMemory | None = None,
     ) -> list[dict[str, Any]]:
         root = Path(workspace).resolve()
         local_project = project_memory if root == cwd else ProjectMemory(user_root, root)
         local_store = memory_store if root == cwd else MemoryStore(root, user_root, compat.DEFAULT_COMPATIBILITY)
         return workspace_view(local_store, local_project, messages, enabled=not args.no_memory,
-                              allow_history=not args.eval, observed_history=observed_history)
+                              allow_history=not args.eval, history_project=history_project,
+                              observed_history=observed_history)
 
     ctx.projectMemoryView = project_memory_view
     ctx.projectHistoryView = project_memory_view
@@ -1110,7 +1112,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         observed_history: Callable[[list[list[str]]], None] | None = None,
     ) -> ResilientResult:
         opts, context = bind_request_view(
-            opts, context, lambda msgs: project_memory_view(ctx.cwd or ctx.workspaceRoot, msgs, observed_history),
+            opts, context, lambda msgs: project_memory_view(
+                ctx.cwd or ctx.workspaceRoot, msgs, observed_history, history_project=project_memory,
+            ),
         )
         if opts.get("tools"):
             opts = opts.copy()
@@ -1434,7 +1438,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         task_store = memory_store if task_root == cwd else MemoryStore(task_root, user_root, compat.DEFAULT_COMPATIBILITY)
         task_project = project_memory if task_root == cwd else ProjectMemory(user_root, task_root)
         project_reads = not args.no_memory and task_project.enabled
-        history_reads = not args.no_memory and not args.eval and HistoryStore(task_project).enabled
+        history_reads = not args.no_memory and not args.eval and project_history_store.enabled
         if (not outcome.block and not args.no_memory
                 and (project_reads or history_reads or controlled_learning
                      or getattr(args, "memory_strategy", "startup") == "task")):
@@ -1445,7 +1449,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if history_reads:
                 try:
                     history_query = conversation.redact(query)
-                    hits = await search_history(task_project, history_query, limit=2, include_superseded=False)
+                    hits = await search_history(project_memory, history_query, limit=2, include_superseded=False)
                     for hit in hits:
                         history_text = render_history(hit, max_chars=1180, query=history_query)
                         if history_text:
@@ -2347,7 +2351,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 nonlocal history_warned
                 if (args.no_memory or args.eval or args.learning_off_explicit
                         or (args.prompt and args.project_memory_write is None)
-                        or Path(ctx.cwd or ctx.workspaceRoot).resolve() != cwd
                         or not project_history_store.enabled):
                     return
                 try:
@@ -2396,6 +2399,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 return request(opts, context, observed_history=observe)
 
             def protect_response(message: dict[str, Any]) -> None:
+                ctx.historySourceRefs = tuple(ref for ref, _ in response_refs)
                 if response_refs:
                     message["ruocun_history_refs"] = list(response_refs)
 
@@ -3047,12 +3051,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if isMutatingMemoryCommand(text):
                     await pause_settled()
                 try:
-                    command_root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
+                    history_command = args_text[:2] == ["project", "history"]
+                    command_root = cwd if history_command else Path(ctx.cwd or ctx.workspaceRoot).resolve()
                     command_project = project_memory if command_root == cwd else ProjectMemory(user_root, command_root)
                     command_store = memory_store if command_root == cwd else MemoryStore(command_root, user_root, compat.DEFAULT_COMPATIBILITY)
                     enabling = args_text == ["project", "enable"] and not command_project.enabled
                     history_enabling = args_text[:3] == ["project", "history", "enable"] and not HistoryStore(command_project).enabled
-                    handled = await projectCommand(text, command_project, command_store, runtime)
+                    handled = await projectCommand(text, command_project, command_store, runtime,
+                                                   redact_query=conversation.redact)
                     if handled is None:
                         handled = await memoryCommand(text, command_store, project=command_project)
                     if enabling and command_root == cwd and command_project.enabled and not args.no_memory:

@@ -674,14 +674,22 @@ class DurableStore:
                         if statement.strip():
                             con.execute(statement)
                     con.execute(f"PRAGMA user_version={USER_VERSION}")
-                    _put_meta(con, "identity", {
+                    cwd = self._cwd.resolve()
+                    identity: dict[str, Any] = {
                         "product": PRODUCT,
                         "format": FORMAT,
                         "storage_version": STORAGE_VERSION,
                         "user_version": USER_VERSION,
                         "session_id": self._session_id,
-                        "canonical_cwd": str(self._cwd.resolve()),
-                    })
+                        "canonical_cwd": str(cwd),
+                    }
+                    try:
+                        directory = cwd.stat()
+                    except OSError:
+                        pass
+                    else:
+                        identity["workspace_directory"] = [directory.st_dev, directory.st_ino]
+                    _put_meta(con, "identity", identity)
                 transaction(con, initialize)
             self._verify_database_files()
         except BaseException as exc:

@@ -121,6 +121,7 @@ class ToolContext:
     projectHistoryView: Callable[
         [str, list[dict[str, Any]], Callable[[list[list[str]]], None]], list[dict[str, Any]]
     ] | None = None
+    historySourceRefs: tuple[str, ...] = ()
     webAccess: WebAccess = field(default_factory=WebAccess)
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
