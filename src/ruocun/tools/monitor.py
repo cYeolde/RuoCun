@@ -47,7 +47,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     try:
         plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
                                                scope=args.get("writeScope", "once"),
-                                               privateLoopback=args.get("privateLoopback", False))
+                                               privateLoopback=args.get("privateLoopback", False),
+                                               toolName="Monitor", description=args["description"])
         timeout = None if args.get("persistent", False) else args.get("timeout_ms", 300000)
         task = await manager.launch_monitor(plan, args["description"], timeout_ms=timeout,
                                             parent=manager.conversation.current_agent_parent(), parent_signal=ctx.signal,
@@ -72,6 +73,6 @@ monitorTool = Tool(
                        "description": "额外目录的授权范围，background 可在前台任务完成后继续。"},
         "privateLoopback": {"type": "boolean", "description": "请求本次运行的私有回环。"},
         "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
-                                       "description": "沙箱开启时可请求本次额外可写的绝对目录，需用户批准"},
+                                       "description": "沙箱开启时可请求额外可写的绝对目录，按权限模式及 writeScope 审批。"},
     }, ["command", "description"]),
 )

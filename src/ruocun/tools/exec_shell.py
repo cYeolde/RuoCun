@@ -155,7 +155,8 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
         plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
     execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
                                                      scope=args.get("writeScope", "once"),
-                                                     privateLoopback=args.get("privateLoopback", False))
+                                                     privateLoopback=args.get("privateLoopback", False),
+                                                     description=args.get("description", ""))
     execution_plan = replace(execution_plan, timeoutMs=args.get("timeout_ms"))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
@@ -253,7 +254,7 @@ execShellTool = Tool(
                            "description": "额外目录默认仅限本次，task 在当前任务内复用，background 明确授权本次后台进程树。"},
             "privateLoopback": {"type": "boolean", "description": "请求仅本次沙箱运行内的 TCP 回环。"},
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
-                                           "description": "请求本次额外可写的绝对目录；需逐次用户批准，不代表已获授权"},
+                                           "description": "请求额外可写的绝对目录；按权限模式及 writeScope 审批。WSL2 中按顺序映射到 /grants/1、/grants/2 等。"},
         },
         "required": ["command"],
         "additionalProperties": False,

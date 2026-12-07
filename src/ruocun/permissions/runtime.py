@@ -819,7 +819,7 @@ class PermissionRuntime:
         return await self._approveExternal(absolute, write=True)
 
     async def authorizeSandboxShell(self, plan: ShellExecutionPlan, requested_roots: list[str],
-                                    scope: str = "once") -> ShellExecutionPlan:
+                                    scope: str = "once", *, toolName: str = "Bash", description: str = "") -> ShellExecutionPlan:
         """冻结实际目录身份。任务授权仅在当前已接纳任务的命令间复用。"""
         if not requested_roots:
             return plan
@@ -846,6 +846,10 @@ class PermissionRuntime:
         roots: list[str] = []
         task = self._task
         pending: list[tuple[str, ApprovalRequest]] = []
+        mode = self.getMode()
+        if mode == "plan":
+            raise ToolRejected("Plan 不能增加 Shell 的可写目录。")
+        force_human: set[str] = set()
         identities: dict[str, tuple[int, int]] = {}
         labels = {"once": "仅本次命令", "task": "当前任务内复用", "background": "仅本次后台进程树，允许跨过任务结束"}
         for requested in requested_roots:
@@ -867,32 +871,42 @@ class PermissionRuntime:
                 raise ToolRejected("该额外目录与当前任务的授权冲突，命令未执行。")
             info = Path(root).stat()
             identities[root] = (info.st_dev, info.st_ino)
-            reusable = scope != "background" and task.shell_roots.get(root) == identities[root]
-            if not reusable and (scoped is None or scope == "background"):
-                summary = (f"沙箱增加写入目录（{labels[scope]}）：" + requested + "\n实际目标：" + root
-                           + "\n任务：" + task.input_id + " " + task.original + "\n" + plan.summary())
-                pending.append((root, {
-                    "id": "sandbox-shell-write" if not pending else f"sandbox-shell-write-{len(pending) + 1}",
-                    "toolName": f"沙箱目录授权（{labels[scope]}）", "capability": "exec",
-                    "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
-                }))
-        if self.getMode() == "plan" or pending and not self._interactive:
-            raise ToolRejected("本次额外写入目录需要用户人工授权，命令未执行。")
+            directory_rule = evaluate(self.getRules(), {"ccTool": "SandboxWriteDirectory", "value": root})
+            if directory_rule == "deny":
+                raise ToolRejected("权限规则禁止向该目录授予 Shell 写入权限。")
+            reusable = scope != "background" and (scoped is True or task.shell_roots.get(root) == identities[root])
+            if mode == "bypassPermissions" or directory_rule == "allow" or reusable and directory_rule != "ask":
+                continue
+            summary = (f"沙箱增加写入目录（{labels[scope]}）：" + requested + "\n实际目标：" + root
+                       + "\n任务：" + task.input_id + " " + task.original + "\n" + description + "\n" + plan.summary())
+            request_id = "sandbox-shell-write" if not pending else f"sandbox-shell-write-{len(pending) + 1}"
+            if directory_rule == "ask":
+                force_human.add(request_id)
+            details = {"tool": toolName, "command": plan.command, "cwd": plan.cwd, "workspace": root_path,
+                       "taskId": task.input_id, "task": task.original, "directory": root, "description": description,
+                       "writeScope": scope, "executionLocation": "sandbox"}
+            pending.append((root, {"id": request_id, "toolName": "SandboxWriteDirectory", "capability": "exec",
+                                   "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
+                                   "onceOnly": True, "argsJson": json.dumps(details, ensure_ascii=False)}))
         if pending:
-            answers = await self._prompt([request for _, request in pending])
-            if not task.active or task is not self._task:
-                raise ToolRejected("等待期间任务已更换，命令未执行。")
-            if task.input_id:
-                declined = {root for root, request in pending if answers.get(request["id"]) == "deny"}
-                if declined:
-                    task.declined_roots.update(declined)
-                    task.save()
-            if any(answers.get(request["id"]) != "once" for _, request in pending):
-                raise ToolRejected("用户未批准本次额外写入目录，命令未执行。")
+            if not self._interactive and (mode != "auto" or force_human):
+                raise ToolRejected("本次额外目录要求人工确认，无人值守会话已停止执行。")
+            answers = await self.gate.requestBatch([request for _, request in pending], forceHuman=force_human)
+            if not task.active or task is not self._task or mode != self.getMode():
+                raise ToolRejected("审批期间任务或权限模式已更换，命令未执行。")
+            for root, request in pending:
+                key = request["id"]
+                if not answers.get(key):
+                    if scope == "once" and task.input_id and self.gate.lastApprovalSource(key) == "human":
+                        task.declined_roots.add(root)
+                        task.save()
+                    reason = answers.reasons.get(key) or "本次额外目录请求未获批准。"
+                    raise ToolRejected(redactSecrets(self._redact(reason)))
         for requested, root in zip(requested_roots, roots):
             info = Path(root).stat()
             if (_canonical(requested) != root or not task.active or task is not self._task
                     or task.directory_decision(root) is False or protected_root(root)
+                    or evaluate(self.getRules(), {"ccTool": "SandboxWriteDirectory", "value": root}) == "deny"
                     or (info.st_dev, info.st_ino) != identities[root]):
                 raise ToolRejected("审批期间任务或额外目录已改变，命令未执行。")
         if scope == "task":

@@ -324,7 +324,8 @@ class TaskManager:
             result = await runMonitor(execution.plan, task.description, execution.signal,
                                       timeout_ms=execution.record.snapshot["timeout_ms"], emit=emit,
                                       onStarted=confirm_start, sandbox_enabled=execution.sandbox_enabled)
-            status: ExecutionStatus = "canceled" if task.status == "canceling" or execution.lease is not None and execution.lease.is_set() else "completed"
+            revoked = execution.lease is not None and (execution.lease.revoked or execution.lease.parent.is_set())
+            status: ExecutionStatus = "canceled" if task.status == "canceling" or revoked else "completed"
         except (SandboxUnavailable, ShellLaunchRejected) as error:
             status, result = "failed", str(error)
         except BaseException as error:

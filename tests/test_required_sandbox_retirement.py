@@ -24,9 +24,13 @@ async def scenario():
         script.write_text("from pathlib import Path\nimport time\nwith Path('starts').open('a') as starts: starts.write('once')\np=Path('ticks');i=0\nwhile True:\n p.write_text(str(i));print(i,flush=True);i+=1;time.sleep(.02)\n",encoding='utf-8')
         command=f'"{sys.executable}" -I "{script}" synthetic-key'
         await store.intent('legacy','Bash',json.dumps({'command':command}),True)
-        # 历史版本产生的已签名计划；新的启动入口始终受管。
-        with patch('ruocun.tools.managed_shell.sandboxExecutionPlan', lambda plan, _: plan):
-            ack=await manager.execute(buildShellPlan(command,str(root)),threading.Event(),background=True)
+        host_selected = (root/'host-selected').exists()
+        if host_selected:
+            ack=await manager.execute(buildShellPlan(command,str(root)),threading.Event(),background=True,sandbox_enabled=False)
+        else:
+            # 旧启动器曾保存没有用户位置选择的宿主计划。
+            with patch('ruocun.tools.managed_shell.sandboxExecutionPlan', lambda plan, _: plan):
+                ack=await manager.execute(buildShellPlan(command,str(root)),threading.Event(),background=True)
         session.messages.extend([
             {'role':'assistant','content':'','tool_calls':[{'id':'legacy','type':'function',
               'function':{'name':'Bash','arguments':json.dumps({'command':command})}}]},
@@ -88,6 +92,12 @@ async def scenario():
                 manifest.write_bytes(original_manifest)
         restored=await manager.restore(report_errors=True)
         assert len(restored)==1 and restored[0].run_ref==record.run_ref
+        if host_selected:
+            assert (await manager.poll(run_id))['sandboxEnabled'] is False
+            before=(root/'ticks').read_bytes()
+            await asyncio.sleep(.15)
+            assert (root/'ticks').read_bytes()!=before
+            await manager.cancel(run_id)
         assert (await wait(manager,run_id))['status']=='canceled'
         assert (await store.recover())[0].cancel_requested
         assert await store.intent('legacy','Bash',json.dumps({'command':command}),True)==ack
@@ -124,4 +134,8 @@ asyncio.run(scenario())
 def test_stops_legacy_background_and_keeps_history_without_replaying(tmp_path, fixture):
     if fixture != "plain":
         (tmp_path / fixture).touch()
+    _run_case(_KEEP, tmp_path)
+
+def test_reconnects_background_host_command_selected_by_user(tmp_path):
+    (tmp_path / "host-selected").touch()
     _run_case(_KEEP, tmp_path)

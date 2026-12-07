@@ -13,6 +13,7 @@ class ShellLease(threading.Event):
         self.parent = parent
         self.done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self.transferred = False
+        self.revoked = False
         self._stop: Callable[[], Awaitable[None]] | None = None
         self._reaper: asyncio.Task[None] | None = None
 
@@ -20,6 +21,7 @@ class ShellLease(threading.Event):
         return super().is_set() or self.parent.is_set()
 
     def revoke(self) -> None:
+        self.revoked = True
         self.set()
         if self._stop is not None and self._reaper is None and not self.done.done():
             self._reaper = asyncio.create_task(self._reap(self._stop))

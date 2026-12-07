@@ -1,4 +1,4 @@
-"""以命令的启动目录绑定 Windows 写入策略。额外写入目录经逐次审批加入该计划。"""
+"""按会话选择执行位置，固定打开的工作区和本次授权的额外目录。"""
 
 from __future__ import annotations
 
@@ -35,13 +35,14 @@ def directoryLease(args: dict[str, Any], ctx: ToolContext, *, background: bool) 
             return ctx.shellTask().acquire(ctx.signal)
         except ValueError as error:
             raise ToolRejected(str(error)) from error
-    if roots and (scope == "task" or background and scope != "background"):
+    if roots and (scope == "task" or (background or ctx.managedShell is not None) and scope != "background"):
         raise ToolRejected("未绑定可撤销授权的任务生命周期，命令未执行。")
     return None
 
 
 async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, requested: Any = None,
-                                    *, scope: str = "once", privateLoopback: bool = False) -> ShellExecutionPlan:
+                                    *, scope: str = "once", privateLoopback: bool = False,
+                                    toolName: str = "Bash", description: str = "") -> ShellExecutionPlan:
     """按会话选择实际执行位置，并仅附加本次明确批准的资源。"""
     try:
         if not ctx.sandboxEnabled:
@@ -51,14 +52,14 @@ async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, 
                 from ..platform.windows.wsl import hostWslPlan
                 return hostWslPlan(plan)
             return replace(plan, sandbox=None)
-        plan = await prepareSandboxPlan(plan, ctx, requested, scope=scope)
+        plan = await prepareSandboxPlan(plan, ctx, requested, scope=scope, toolName=toolName, description=description)
         return sandboxExecutionPlan(replace(plan, privateLoopback=privateLoopback))
     except SandboxUnavailable as error:
         raise ToolRejected(str(error)) from error
 
 
 async def prepareSandboxPlan(plan: ShellExecutionPlan, ctx: ToolContext, requested: Any = None,
-                             *, scope: str = "once") -> ShellExecutionPlan:
+                             *, scope: str = "once", toolName: str = "Bash", description: str = "") -> ShellExecutionPlan:
     roots = [] if requested is None else requested
     if not isinstance(roots, list) or len(roots) > 8 or not all(isinstance(root, str) and root for root in roots):
         raise ToolRejected("additionalWriteDirectories 必须是最多8个绝对目录的列表。")
@@ -73,7 +74,5 @@ async def prepareSandboxPlan(plan: ShellExecutionPlan, ctx: ToolContext, request
     if roots:
         if ctx.authorizeSandboxShell is None:
             raise ToolRejected("未绑定本次额外目录的用户审批入口，命令未执行。")
-        if scope == "once":
-            return await ctx.authorizeSandboxShell(prepared, roots)
-        return await ctx.authorizeSandboxShell(prepared, roots, scope)
+        return await ctx.authorizeSandboxShell(prepared, roots, scope, toolName=toolName, description=description)
     return prepared
