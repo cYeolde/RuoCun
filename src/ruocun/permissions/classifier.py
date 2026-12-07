@@ -90,9 +90,16 @@ def _stripThinking(text: str) -> str:
     return re.sub(r"<thinking>[\s\S]*$", "", re.sub(r"<thinking>[\s\S]*?</thinking>", "", text))
 
 
-def parseXmlBlock(text: str) -> bool | None:
-    match = re.search(r"<block>(yes|no)\b", _stripThinking(text), re.I)
-    return match[1].lower() == "yes" if match else None
+def parseXmlBlock(text: str, *, stoppedAtClose: bool = False) -> bool | None:
+    answer = _stripThinking(text).strip()
+    # 第一阶段的 API stop 会移除结束标签。只有这一步能接纳被截在该处的完整答案。
+    if stoppedAtClose and answer.casefold() in {"<block>yes", "<block>no"}:
+        answer += "</block>"
+    if answer.casefold() == "<block>no</block>":
+        return False
+    if re.fullmatch(r"<block>yes</block>(?:\s*<reason>.*?</reason>)?", answer, re.S | re.I):
+        return True
+    return None
 
 
 def _trunc(text: str, limit: int = 500) -> str:
@@ -155,7 +162,7 @@ def createPermissionClassifier(
                                       "maxTokens": tokens, "extra": extra})
                 if text is None:
                     raise RuntimeError("权限分类器不可用")
-                verdict = parseXmlBlock(text)
+                verdict = parseXmlBlock(text, stoppedAtClose=suffix == STAGE1_SUFFIX)
                 if verdict is False:
                     return True
                 if suffix == STAGE2_SUFFIX and verdict is True:

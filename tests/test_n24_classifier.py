@@ -28,6 +28,8 @@ from ruocun.tools.types import ToolContext
     ("allow", None), ("", None),
     ("<thinking><block>yes</block></thinking><block>no</block>", False),
     ("<thinking><block>no</block>", None),
+    ("<block>no verdict available", None),
+    ("<block>no</block><block>yes</block>", None),
 ])
 def test_xml(text, expected):
     assert parseXmlBlock(text) is expected
@@ -104,6 +106,7 @@ def test_model_fallback_cache_and_rate_limits():
     (["<block>yes", "<thinking>review</thinking><block>no</block>"], True, [64,4096]),
     (["<block>yes", "<thinking>review</thinking><block>yes</block><reason>需要确认</reason>"], "需要确认", [64,4096]),
     (["invalid", "invalid"], None, [64,4096]),
+    (["invalid", "<block>no"], None, [64,4096]),
 ])
 def test_stages(outputs, expected, tokens):
     received = []
