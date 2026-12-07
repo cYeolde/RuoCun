@@ -45,17 +45,34 @@ class _Profile:
     generation: str = ""
 
 
-def _profile(project: ProjectMemory) -> _Profile:
-    default = _Profile("local", str(project.user_root / "models" / "multilingual-e5-small"))
-    if not project.enabled:
-        return default
-    with project.index_connection() as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pm_vector_config'").fetchone():
-            row = conn.execute("SELECT mode,model,endpoint,key_env,generation FROM pm_vector_config WHERE owner=?",
-                               (project.workspace_key,)).fetchone()
-            if row:
-                return _Profile(*row)
-    return default
+def _default_local_profile(project: ProjectMemory) -> _Profile:
+    return _Profile("local", str(project.user_root / "models" / "multilingual-e5-small"))
+
+
+def _profile(project: ProjectMemory, *, allow_history: bool = False) -> _Profile:
+    if not allow_history and not project.enabled:
+        return _default_local_profile(project)
+    try:
+        with project.index_connection(allow_disabled=allow_history) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pm_vector_config'").fetchone():
+                row = conn.execute("SELECT mode,model,endpoint,key_env,generation FROM pm_vector_config WHERE owner=?",
+                                   (project.workspace_key,)).fetchone()
+                if row:
+                    return _Profile(*row)
+    except FileNotFoundError:
+        if not allow_history:
+            raise
+    return _default_local_profile(project)
+
+
+def _vectors_enabled(project: ProjectMemory, *, allow_history: bool) -> bool:
+    if project.enabled:
+        return True
+    if allow_history:
+        from .history_store import HistoryStore
+
+        return HistoryStore(project).enabled
+    return False
 
 
 def _signature(profile: _Profile) -> str:
@@ -68,9 +85,9 @@ def _signature(profile: _Profile) -> str:
 
 
 def configureVectors(project: ProjectMemory, mode: str, *, model: str = "", endpoint: str = "",
-                     key_env: str = "") -> str:
-    if not project.enabled:
-        raise ValueError("请先开启当前项目的工程记忆。")
+                     key_env: str = "", allow_history: bool = False) -> str:
+    if not _vectors_enabled(project, allow_history=allow_history):
+        raise ValueError("请先开启当前项目的记忆。" if allow_history else "请先开启当前项目的工程记忆。")
     mode = mode.casefold()
     if mode not in ("off", "local", "remote"):
         raise ValueError("请选择 off、local 或 remote。")
@@ -93,13 +110,13 @@ def configureVectors(project: ProjectMemory, mode: str, *, model: str = "", endp
         model = str(path)
     if mode == "off":
         model = ""
-    with project.index_connection(write=True) as conn:
+    with project.index_connection(write=True, allow_disabled=allow_history) as conn:
         conn.execute(_CONFIG)
         conn.execute(_INDEX)
         conn.execute("INSERT OR REPLACE INTO pm_vector_config VALUES(?,?,?,?,?,?)",
                      (project.workspace_key, mode, model, endpoint, key_env, uuid4().hex))
         conn.execute("DELETE FROM pm_vector_index WHERE owner=?", (project.workspace_key,))
-    return vectorStatus(project)
+    return vectorStatus(project, allow_history=allow_history)
 
 
 _lock = threading.Lock()
@@ -111,10 +128,10 @@ def _job_key(project: ProjectMemory, signature: str) -> tuple[str, str]:
     return str(project.user_root) + "#" + project.workspace_key, signature
 
 
-def vectorStatus(project: ProjectMemory) -> str:
-    if not project.enabled:
+def vectorStatus(project: ProjectMemory, *, allow_history: bool = False) -> str:
+    if not _vectors_enabled(project, allow_history=allow_history):
         return "工程记忆未开启。"
-    profile = _profile(project)
+    profile = _profile(project, allow_history=allow_history)
     if profile.mode == "off":
         return "向量已关闭，仅使用本地原文与代码词法检索。"
     try:

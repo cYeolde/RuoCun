@@ -173,11 +173,13 @@ class ProjectMemory:
         return self._key
 
     @contextmanager
-    def index_connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def index_connection(self, *, write: bool = False, allow_disabled: bool = False) -> Iterator[sqlite3.Connection]:
         """派生索引复用账户私有数据库边界；调用者仅处理其专用表。"""
-        if not self.enabled:
+        if not allow_disabled and not self.enabled:
             raise ValueError("工作区尚未开启工程记忆。")
-        with self._connection(write=write) as conn:
+        if allow_disabled and not write and not self._database.exists():
+            raise FileNotFoundError(self._database)
+        with self._connection(create=allow_disabled and write and not self._database.exists(), write=write) as conn:
             yield conn
 
     @property

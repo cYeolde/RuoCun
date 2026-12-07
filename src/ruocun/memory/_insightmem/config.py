@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 PROFILE_VERSION = "coding-pilot-v2"
 
@@ -43,6 +43,9 @@ class CodingConfig:
             or not 0 < self.evidence_bundle_chars <= self.evidence_max_chars
         ):
             raise ValueError("evidence bundle limit must not exceed the item limit")
+
+    def fingerprint(self, identity: str) -> str:
+        return digest([asdict(self), PROFILE_VERSION, identity])
 
 
 def digest(value: object) -> str:
