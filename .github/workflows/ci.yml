@@ -90,4 +90,4 @@ jobs:
             "$(command -v python)" -I -B -X utf8 .github/ci/posix_design.py
           env -i HOME="$probe_home" TMPDIR="$probe_home" PATH=/usr/bin:/bin LC_ALL=C \
             "$(command -v python)" -I -B -X utf8 -c \
-            'import sys, pytest; sys.path.insert(0, "src"); sys.exit(pytest.main(["-q", "tests/test_shell_backend_boundaries.py"]))'
+            'import sys, pytest; sys.path.insert(0, "src"); sys.exit(pytest.main(["-q", "tests/test_shell_backend_boundaries.py", "tests/test_posix_shell_output.py"]))'
