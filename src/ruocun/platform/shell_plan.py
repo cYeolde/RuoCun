@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -329,4 +330,4 @@ async def prepareShellPlan(
 
 def supportsShellOutput(shell: str) -> bool:
     """该后端能在沙箱内把原程序的 stdout 直接连接到指定新文件。"""
-    return os.name == "nt" and shell == "native"
+    return shell == "native" and sys.platform in {"win32", "linux", "darwin"}

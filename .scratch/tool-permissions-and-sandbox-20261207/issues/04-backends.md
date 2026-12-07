@@ -27,3 +27,9 @@ Blocked by: none
 - 分支 `codex/tool-permissions-macos` 改用系统 Shell 验证工作区、导出和子进程取消。TCP 程序由宿主编译，在宿主及 Seatbelt 下使用相同二进制。宿主先证明同次运行可以收发连接且可以连接外部的测试监听；沙箱必须由相应套接字系统调用返回 EPERM 或 EACCES。编译、启动、计时或一般连接失败均导致该用例失败。
 - 本地合成环境实测 Windows 发起 WSL2 的两个共用 Shell 工作负载，2 passed，项目固定版本 Ruff 通过。原生 macOS 结果以接续 CI 为准。
 - [第二轮 macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47796886721/job/146552778519) 实测 3 passed、1 failed、2 skipped。写入、网络以及私有回环启动拒绝通过。取消组成功发出第一次 SIGKILL 并回收父进程，随后向同一组第二次发信号时收到 EPERM。前台 POSIX 监管现统一在退出循环时发一次组信号，然后等待子进程及输出管道关闭，保留组信号本身的错误检查。
+
+### 原生 POSIX 前台标准输出文件
+
+Linux Bubblewrap 与 macOS Seatbelt 内的固定启动程序使用冻结的父目录身份，独占创建用户指定的新文件，再将标准输出交给生成器。后端能确认区外目标受策略阻断时会报告用户程序尚未启动。POSIX 拒绝不签发宿主重试凭据。明确关闭会话沙箱时，前台命令可以将标准输出写入经校验的新文件。Windows 显式 WSL2 请求继续拒绝这项跨路径语义的参数。
+
+本地 Ubuntu 24.04 WSL2 的 Linux 内核以普通 UID 1000 运行原生 Bubblewrap，合成 HOME 和临时区中的 `tests/test_posix_shell_output.py` 六项通过。覆盖已注册 Bash 导出、拒绝前启动标记不存在、普通程序返回非零及其 stderr、已有目标、链接、父目录替换和受保护路径。macOS 实机结果以相同用例的公开 CI 为准。
