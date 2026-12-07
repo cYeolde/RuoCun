@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
@@ -34,6 +35,10 @@ class ShellLaunchUnconfirmed(RuntimeError):
 
 class ShellLaunchRejected(RuntimeError):
     """可信后端证据表明原始命令未启动。"""
+
+
+class ShellOutputDenied(ShellLaunchRejected):
+    """MXC 在首次启动命令前拒绝独占创建已指定的标准输出文件。"""
 
 
 @dataclass(frozen=True)
@@ -166,6 +171,7 @@ def run_foreground_argv(
     onLogOutput: OutputCallback | None = None, stdinData: bytes | None = None, outputLimit: int | None = None,
     stdoutFilter: Callable[[bytes], bytes] | None = None,
     onStarted: Callable[[], None] | None = None,
+    stdoutStream: BinaryIO | None = None,
 ) -> ForegroundResult:
     """用已解析的可执行文件绝对路径和参数启动受控前台进程树。"""
     start = time.monotonic()
@@ -207,6 +213,7 @@ def run_foreground_argv(
         stdout, stderr, code, aborted, capped = run_managed(
             argv, cwd, env, signal, cap, commandLine=commandLine, onChunk=chunk, captureOutput=captureOutput,
             stdinData=stdinData, perStreamLimit=outputLimit is not None, stdoutFilter=stdoutFilter, onStarted=onStarted,
+            stdoutStream=stdoutStream,
         )
     else:
         stdout, stderr, code, aborted, capped = _run_posix(
@@ -243,61 +250,84 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
     powershell = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
     decode_clixml = bool(words and Path(words[0]).name.casefold() in powershell) or any(
         Path(wrapper.partition("\n")[0]).name.casefold() in powershell for wrapper in plan.analysis.wrappers)
-    markers = None
-    confirmed = rejected = False
-    if os.name == "nt":
-        from .file_contract import AtomicFileError
-        from .windows.sandbox import (
-            WindowsSandboxError,
-            discardWindowsSandboxRequest,
-            probeWindowsSandboxRequest,
-            windowsSandboxLaunchMarkers,
-        )
-
-        try:
-            markers = windowsSandboxLaunchMarkers(plan)
-            if markers is not None and not signal.is_set():
-                probeWindowsSandboxRequest(plan)
-        except (OSError, AtomicFileError, WindowsSandboxError) as error:
-            if markers is not None:
-                discardWindowsSandboxRequest(plan)
-            raise ShellLaunchRejected("MXC 无法准备或应用沙箱策略，命令未执行。") from error
     deadline = _Deadline(signal, plan.timeoutMs) if plan.timeoutMs is not None else None
+    execution_signal = deadline or signal
+    markers: tuple[bytes, ...] | None = None
+    confirmed = rejected = blocked = False
     received = bytearray()
 
     def accept_start(chunk: bytes) -> bytes:
-        nonlocal confirmed, rejected
+        nonlocal confirmed, rejected, blocked
         assert markers is not None
-        started_marker, refused_marker = markers
+        started_marker, refused_marker = markers[:2]
         if confirmed:
             return chunk
+        if rejected or blocked:
+            raise ShellLaunchUnconfirmed("MXC 拒绝帧后出现额外输出，原命令执行结果未确认。")
         needed = len(started_marker) - len(received)
         received.extend(chunk[:needed])
         if not any(marker.startswith(received) for marker in markers):
             raise ShellLaunchUnconfirmed("MXC 启动确认不匹配，原命令执行结果未确认。")
         if len(received) != len(started_marker):
             return b""
-        if received == refused_marker:
+        if received != started_marker:
             if chunk[needed:]:
                 raise ShellLaunchUnconfirmed("MXC 拒绝帧与后续输出冲突，原命令执行结果未确认。")
-            rejected = True
+            rejected = received == refused_marker
+            blocked = not rejected
             return b""
         confirmed = True
         if onStarted is not None:
             onStarted()
         return chunk[needed:]
 
-    result = run_foreground_argv(
-        list(plan.argv), plan.cwd, deadline or signal, environ=dict(plan.environment), commandLine=plan.commandLine,
-        codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput,
-        captureOutput=captureOutput, onLogOutput=onLogOutput, stdoutFilter=accept_start if markers is not None else None,
-        onStarted=onStarted if markers is None else None,
-    )
-    if markers is not None and not (confirmed or rejected or result.aborted):
-        raise ShellLaunchUnconfirmed(f"MXC 执行器退出（exit={result.code}），原命令启动未确认。")
-    if markers is not None:
-        from .windows.sandbox import discardWindowsSandboxRequest
-        discardWindowsSandboxRequest(plan)
-    if rejected and not result.aborted:
-        raise ShellLaunchRejected("MXC 内无法创建原始 Shell 进程，命令未执行。")
+    with ExitStack() as resources:
+        stdout_stream = None
+        if os.name == "nt":
+            from .file_contract import AtomicFileError
+            from .windows.mxc_bridge import create_stdout_file
+            from .windows.sandbox import (
+                WindowsSandboxError,
+                discardWindowsSandboxRequest,
+                pinStdoutParent,
+                probeWindowsSandboxRequest,
+                stdoutTargetMissing,
+                windowsSandboxLaunchMarkers,
+            )
+            try:
+                markers = windowsSandboxLaunchMarkers(plan)
+                if markers is not None:
+                    resources.callback(discardWindowsSandboxRequest, plan)
+                    if not execution_signal.is_set():
+                        probeWindowsSandboxRequest(plan, execution_signal if plan.stdoutFile is not None else None)
+            except (OSError, ValueError, AtomicFileError, WindowsSandboxError) as error:
+                raise ShellLaunchRejected("MXC 无法准备或应用沙箱策略，命令未执行。") from error
+            try:
+                if plan.stdoutFile is not None and not execution_signal.is_set():
+                    if plan.wslDistribution is not None or (plan.sandbox is not None and markers is None):
+                        raise WindowsSandboxError("当前执行后端不支持可信的标准输出文件。")
+                    resources.enter_context(pinStdoutParent(plan))
+                    if markers is None and not execution_signal.is_set():
+                        stdout_stream = resources.enter_context(create_stdout_file(plan.stdoutFile))
+            except (OSError, ValueError, AtomicFileError, WindowsSandboxError) as error:
+                raise ShellLaunchRejected("标准输出目标已存在或无法安全创建，命令未执行。") from error
+        elif plan.stdoutFile is not None:
+            raise ShellLaunchRejected("当前执行后端不支持可信的标准输出文件，命令未执行。")
+        result = run_foreground_argv(
+            list(plan.argv), plan.cwd, execution_signal, environ=dict(plan.environment), commandLine=plan.commandLine,
+            codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput,
+            captureOutput=captureOutput, onLogOutput=onLogOutput, stdoutFilter=accept_start if markers is not None else None,
+            onStarted=onStarted if markers is None else None, stdoutStream=stdout_stream,
+        )
+        if not result.aborted and not execution_signal.is_set():
+            if markers is not None and not (confirmed or rejected or blocked):
+                raise ShellLaunchUnconfirmed(f"MXC 执行器退出（exit={result.code}），原命令启动未确认。")
+            if blocked and plan.stdoutFile is not None and plan.sandbox is not None and result.code == 1:
+                if (not plan.sandbox.allowsWrite(plan.stdoutFile) and not plan.sandbox.isProtected(plan.stdoutFile)
+                        and stdoutTargetMissing(Path(plan.stdoutFile))):
+                    raise ShellOutputDenied("MXC 在启动命令前拒绝创建沙箱写入范围外的标准输出文件。")
+            if rejected or blocked:
+                raise ShellLaunchRejected("MXC 内无法创建输出文件或原始 Shell 进程，命令未执行。")
+        elif not confirmed and not result.aborted:
+            result = replace(result, aborted=True)
     return replace(result, timedOut=True) if deadline is not None and deadline.expired and result.aborted else result

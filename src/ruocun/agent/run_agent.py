@@ -341,6 +341,7 @@ def prepareAgentRun(
                         getLinuxShellPlan=permit.getLinuxShellPlan,
                         protectedSettings=permit.protectedSettings,
                         authorizeSandboxShell=permit.authorizeSandboxShell, shellTask=permit.shellTask,
+                        hostRetry=permit.hostRetry,
                         searchTools=lambda query: child_registry.searchAndActivateDeferred(query, parent_ctx.lang)
                         + "\n" + child_registry.searchAndActivateMcp(query))
     child_options: StreamChatOptions = {**options, "model": model, "background": True}

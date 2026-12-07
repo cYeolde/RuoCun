@@ -50,6 +50,8 @@ class ShellExecutionPlan:
     workspaceRoot: str | None = None
     additionalWriteDirectories: tuple[str, ...] = ()
     privateLoopback: bool = False
+    stdoutFile: str | None = None
+    stdoutParentIdentity: tuple[int, int] | None = None
 
     def isLocalProjectCheck(self) -> bool:
         """常用项目检查只接受一个已解析的直接命令，其他形式继续走现有复核。"""
@@ -323,3 +325,8 @@ async def prepareShellPlan(
         if result["kind"] == "simple":
             commands.extend(result["subcommands"])
     return replace(plan, analysis=replace(plan.analysis, known=known, commands=tuple(commands)))
+
+
+def supportsShellOutput(shell: str) -> bool:
+    """该后端能在沙箱内把原程序的 stdout 直接连接到指定新文件。"""
+    return os.name == "nt" and shell == "native"

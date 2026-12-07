@@ -22,7 +22,12 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 
-from ..platform.process_tree import ForegroundResult, OutputCallback, scrubbed_env
+from ..platform.process_tree import (
+    ForegroundResult,
+    OutputCallback,
+    ShellOutputDenied,
+    scrubbed_env,
+)
 from ..platform.sandbox import SandboxUnavailable, sandboxExecutionPlan
 from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import ShellExecutionPlan
@@ -795,6 +800,8 @@ class ManagedShellManager:
         entry = await self._start(plan, signal, sandbox_enabled=sandbox_enabled, lease=lease)
         if entry.terminal is not None and entry.terminal.get("started") is False:
             if entry.terminal.get("launch_rejected") is True and self._sandbox_enabled(entry) is True:
+                if entry.terminal.get("output_denied") is True and plan.stdoutFile:
+                    raise ShellOutputDenied("原生沙箱拒绝创建标准输出文件，原命令未启动。")
                 raise ToolRejected("Windows MXC 拒绝启动原始 Shell 进程，命令未执行。")
             raise ToolRejected("Shell 进程未启动，命令未执行。")
         run_id = entry.record.run_ref.run_id

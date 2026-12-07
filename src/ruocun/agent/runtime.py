@@ -1836,6 +1836,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         ctx.protectedSettings = permissions.protectedSettings
         ctx.authorizeSandboxShell = permissions.authorizeSandboxShell
         ctx.shellTask = permissions.shellTask
+        ctx.hostRetry = permissions.hostRetry
         handoff = createAgentHandoff(classifier_context, call_classifier, output)
         ctx.runAgent = createAgentRunner(
             session, ctx, registry, permissions, conversation, options, env=env, project_instructions=project_text,

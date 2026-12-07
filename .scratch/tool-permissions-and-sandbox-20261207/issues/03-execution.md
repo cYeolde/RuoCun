@@ -18,4 +18,12 @@ Blocked by: none
 
 mode-dir-red 记录了原逐次人工路径与四模式的差异，mode-dir-green1 的六种实际注册 Bash 调用通过。host-resume 通过真实 Windows runner 和持久化会话确认，用户关闭沙箱后显式启动的后台 Bash 可重连，旧宿主执行的退役语义保留。scope-final-verified 在固定 Git 与 MXC 的合成环境中完整运行 85 项，全部通过。scope-final-lint 通过，scope-final-types 对 313 个源码文件的严格 mypy 检查通过。宽回归中 Git 专项需将固定 Git 工具路径加入合成环境白名单，补充后推送与动作规则专项均通过。
 
-宿主重试由整合分支补充。三平台策略、WSL2 以及回环验收见平台任务。用户体验验收待进行。
+三平台策略、WSL2 以及回环验收见平台任务。用户体验验收待进行。
+
+### Windows 单次宿主执行
+
+注册 Bash 的原生前台生成器可用 `stdoutFile` 指定新的标准输出文件。MXC 桥用拒绝重解析的独占创建打开该文件。若被策略拒绝，若存核实原程序尚未启动、获批的父目录身份仍然匹配、宿主拥有创建权，才返回与原命令、参数、工作目录和当前任务绑定的一次性凭据。已启动的命令产生普通失败时按原结果返回。Windows 独立 runner 将预启动拒绝写入绑定执行计划摘要的签名收据。宿主运行是另一个已登记的工具调用。
+
+真实 Windows MXC 合成验收的记录位于 `tool-permissions-qa/retry-state/raw`。试验 `retry-capture-target` 的操作系统审计只有两项无关事件，未提供目标文件拒绝，故不能用审计事件数触发重试。`retry-red` 暴露原注册工具缺少输出契约，`retry-green-1` 验证生成器在沙箱内零次启动、独立获准后在宿主启动一次并写出报告，下一条命令回到沙箱。`retry-journal` 验证真实独立 runner 为拒绝、宿主执行和随后普通命令分别保留运行记录。`retry-declined-red/green` 核对先前拒绝的目录不会经新请求获得写入权。
+
+综合复验 retry-integration-green 共 58 项通过，涵盖四种模式、任务和参数变更、后端缺失、普通测试失败和既有目录授权。retry-batch-entry 另从实际工具批处理入口验证报告交付后原目标再次空闲时，旧凭据仍不能重放。

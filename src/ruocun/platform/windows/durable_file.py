@@ -302,77 +302,27 @@ def _open_plain_file(path: Path, *, create_guard: bool) -> Any:
 
     系统结构按 ABI 对齐，RootDirectory 设为空。这个入口只打开路径，不写入调用方内容。
     """
-    from ctypes import wintypes as W
+    from .mxc_bridge import open_plain_handle
 
-    class UnicodeString(_C.Structure):
-        _fields_ = [("Length", W.USHORT), ("MaximumLength", W.USHORT), ("Buffer", W.LPWSTR)]
-
-    class ObjectAttributes(_C.Structure):
-        _fields_ = [
-            ("Length", W.ULONG), ("RootDirectory", W.HANDLE),
-            ("ObjectName", _C.POINTER(UnicodeString)), ("Attributes", W.ULONG),
-            ("SecurityDescriptor", _C.c_void_p), ("SecurityQualityOfService", _C.c_void_p),
-        ]
-
-    class StatusUnion(_C.Union):
-        _fields_ = [("Status", W.LONG), ("Pointer", _C.c_void_p)]
-
-    class IoStatusBlock(_C.Structure):
-        _fields_ = [("Result", StatusUnion), ("Information", _C.c_size_t)]
-
-    if sys.platform != "win32" or (
-        _C.sizeof(_C.c_void_p), _C.sizeof(UnicodeString),
-        _C.sizeof(ObjectAttributes), _C.sizeof(IoStatusBlock),
-        ObjectAttributes.ObjectName.offset, ObjectAttributes.Attributes.offset,
-    ) != (8, 16, 48, 16, 16, 24):
-        raise AtomicFileError("原生私密文件端口只接受已核验的 Windows x64 ABI。")
     _assert_safe_path(path)
-    absolute = _local_absolute_path(path)
-    name = "\\??\\" + str(absolute)
-    encoded_length = len(name.encode("utf-16-le"))
-    if encoded_length > 65530:
-        raise AtomicFileError("私密文件路径超出原生名称长度。")
-    buffer = _C.create_unicode_buffer(name)
-    unicode_name = UnicodeString(encoded_length, encoded_length + 2, _C.cast(buffer, W.LPWSTR))
-    attributes = ObjectAttributes(
-        _C.sizeof(ObjectAttributes), None, _C.pointer(unicode_name),
-        0x40 | 0x1000, None, None,  # 打开对象时忽略大小写并拒绝跟随重解析。
-    )
-    status_block = IoStatusBlock()
-    handle = W.HANDLE()
-    native = _C.WinDLL("ntdll", use_last_error=True)
-    native.NtCreateFile.argtypes = [
-        _C.POINTER(W.HANDLE), W.DWORD, _C.POINTER(ObjectAttributes),
-        _C.POINTER(IoStatusBlock), _C.c_void_p, W.ULONG, W.ULONG, W.ULONG,
-        W.ULONG, _C.c_void_p, W.ULONG,
-    ]
-    native.NtCreateFile.restype = W.LONG
-    # FILE_READ_DATA 使打开操作进入共享冲突检查，才能阻止其它句柄删除锚点。
-    # 此处只持有句柄，实际不读取文件内容。
     access = 0x100000 | 0x80 | 1 | (0x10000 if create_guard else 0)
     options = 0x20 | 0x40 | 0x200000 | (0x1000 if create_guard else 0)
-    status = native.NtCreateFile(
-        _C.byref(handle), access, _C.byref(attributes), _C.byref(status_block),
-        None, 0x80, 1 if create_guard else 3, 2 if create_guard else 1,
-        options, None, 0,
-    )
-    if (
-        status != 0 or status_block.Result.Status != 0
-        or status_block.Information != (2 if create_guard else 1)
-        or not handle.value
-    ):
-        if handle.value:
-            _kernel().CloseHandle(handle)
-        raise AtomicFileError(f"私密文件原子打开被拒绝（NTSTATUS {status & 0xffffffff:08x}）。")
-    return handle
+    try:
+        return open_plain_handle(str(_local_absolute_path(path)), access=access,
+                                 sharing=1 if create_guard else 3, disposition=2 if create_guard else 1,
+                                 options=options)
+    except (OSError, ValueError) as error:
+        raise AtomicFileError("私密文件原子打开被拒绝。") from error
 
 
 def _open_directory_pin(
-    path: Path, *, exclusive_write: bool = False, readonly: bool = False,
+    path: Path, *, exclusive_write: bool = False, readonly: bool = False, require_add_file: bool = False,
 ) -> Any:
     """打开并固定最后一个目录组件，遇到重解析点时拒绝继续。"""
     kernel = _kernel()
     access = _GENERIC_READ | _GENERIC_WRITE if exclusive_write else 0x80
+    if require_add_file:
+        access |= 0x2  # FILE_ADD_FILE，由宿主当前访问令牌核验创建子文件的权利。
     sharing = 1 if exclusive_write or readonly else 1 | 2  # 不开放 FILE_SHARE_DELETE，使已固定的目录无法在操作期间被其他进程删除。
     handle = kernel.CreateFileW(
         str(local_path(path)), access, sharing, None, _OPEN_EXISTING,

@@ -13,7 +13,9 @@ import re
 import secrets
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,6 +25,9 @@ from ..sandbox_policy import privateWorkspaceInputs
 from ..shell_plan import ShellExecutionPlan
 from .durable_file import (
     PrivateDirectory,
+    _assert_safe_path,
+    _kernel,
+    _open_directory_pin,
     atomic_publish,
     ensure_private_dir,
     local_path,
@@ -183,7 +188,7 @@ def windowsSandboxWaitsForWorkload(plan: ShellExecutionPlan) -> bool:
     return bool(plan.argv) and Path(plan.argv[0]).name.casefold() == "wxc-exec.exe"
 
 
-def _verified_request(plan: ShellExecutionPlan) -> tuple[Path, str]:
+def _verified_request(plan: ShellExecutionPlan) -> tuple[Path, str, bytes]:
     if len(plan.argv) != 2 or plan.commandLine is not None:
         raise WindowsSandboxError("Windows 沙箱执行参数未冻结。")
     path = _absolute(plan.argv[1])
@@ -192,25 +197,91 @@ def _verified_request(plan: ShellExecutionPlan) -> tuple[Path, str]:
         raise WindowsSandboxError("Windows 沙箱策略路径未冻结。")
     access_path = local_path(Path(plan.argv[1]))
     verify_private_file(access_path)
-    if hashlib.sha256(access_path.read_bytes()).hexdigest()[:32] != match[2]:
+    content = access_path.read_bytes()
+    if hashlib.sha256(content).hexdigest()[:32] != match[2]:
         raise WindowsSandboxError("Windows 沙箱受控配置已改变，拒绝执行。")
-    return access_path, match[1]
+    return access_path, match[1], content
 
 
-def windowsSandboxLaunchMarkers(plan: ShellExecutionPlan) -> tuple[bytes, bytes] | None:
+def _stdout_arguments(plan: ShellExecutionPlan) -> list[str]:
+    if plan.stdoutFile is None and plan.stdoutParentIdentity is None:
+        return []
+    target = Path(plan.stdoutFile or "")
+    identity = plan.stdoutParentIdentity
+    if (not target.is_absolute() or not re.fullmatch(r"[a-zA-Z]:", target.drive)
+            or len(target.parts) < 2 or str(target) != plan.stdoutFile
+            or any(part in {".", ".."} or part.endswith((" ", ".")) or Path(part).is_reserved()
+                   or any(ord(ch) < 32 or ch in '<>:"|?*' for ch in part) for part in target.parts[1:])
+            or not isinstance(identity, tuple) or len(identity) != 2
+            or any(type(value) is not int or value < 0 for value in identity)):
+        raise WindowsSandboxError("标准输出文件需要已核验的本机绝对路径和父目录身份。")
+    return [str(target), str(identity[0]), str(identity[1])]
+
+
+@contextmanager
+def pinStdoutParent(plan: ShellExecutionPlan) -> Iterator[None]:
+    """固定原始名称的祖先，核验父目录身份与宿主 FILE_ADD_FILE，并排除已有输出。"""
+    import msvcrt
+
+    target = Path(_stdout_arguments(plan)[0])
+    _assert_safe_path(target)
+    with ExitStack() as resources:
+        for directory in reversed(target.parents):
+            handle = _open_directory_pin(directory, require_add_file=directory == target.parent)
+            if directory != target.parent:
+                resources.callback(_kernel().CloseHandle, handle)
+                continue
+            try:
+                descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except BaseException:
+                _kernel().CloseHandle(handle)
+                raise
+            resources.callback(os.close, descriptor)
+            info = os.fstat(descriptor)
+            if (info.st_dev, info.st_ino) != plan.stdoutParentIdentity:
+                raise WindowsSandboxError("输出父目录与审批时的身份不同，命令未执行。")
+        if not stdoutTargetMissing(target):
+            raise WindowsSandboxError("输出目标已存在，命令未执行。")
+        yield
+
+
+def stdoutTargetMissing(target: Path) -> bool:
+    try:
+        local_path(target).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def windowsSandboxLaunchMarkers(plan: ShellExecutionPlan) -> tuple[bytes, ...] | None:
     """核验已冻结的执行策略，返回原命令启动和拒绝的控制帧。"""
     if not windowsSandboxWaitsForWorkload(plan):
         return None
     _executable(plan.argv[0])
-    _, launch_id = _verified_request(plan)
-    from .mxc_bridge import launch_marker
-    return launch_marker(launch_id), launch_marker(launch_id, rejected=True)
+    _, launch_id, content = _verified_request(plan)
+    output = _stdout_arguments(plan)
+    command = json.loads(content)["process"]["commandLine"]
+    if not command.endswith(" " + subprocess.list2cmdline([launch_id, *output])):
+        raise WindowsSandboxError("标准输出目标与已冻结的 MXC 请求不一致。")
+    from .mxc_bridge import launch_marker, output_block_marker
+    markers = (launch_marker(launch_id), launch_marker(launch_id, rejected=True))
+    return (*markers, output_block_marker(launch_id)) if output else markers
 
 
-def probeWindowsSandboxRequest(plan: ShellExecutionPlan) -> None:
+def probeWindowsSandboxRequest(plan: ShellExecutionPlan, signal: threading.Event | None = None) -> None:
     """用固定的 MXC 检查已核验的请求。探测模式永远不启动原命令。"""
+    if signal is not None:
+        from ..process_tree import _Deadline, run_foreground_argv
+
+        result = run_foreground_argv([plan.argv[0], "--probe", plan.argv[1]], plan.cwd,
+                                     _Deadline(signal, 5000), environ=dict(plan.environment), captureOutput=False)
+        if signal.is_set():
+            return
+        if result.aborted or result.code != 0:
+            raise WindowsSandboxError("当前宿主无法应用 MXC 沙箱策略，命令未执行。")
+        return
     try:
-        result = subprocess.run(
+        probe = subprocess.run(
             (plan.argv[0], "--probe", plan.argv[1]), cwd=plan.cwd,
             env=scrubbed_env(dict(plan.environment)), creationflags=subprocess.CREATE_NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -218,7 +289,7 @@ def probeWindowsSandboxRequest(plan: ShellExecutionPlan) -> None:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise WindowsSandboxError("无法完成 MXC 策略预检，命令未执行。") from error
-    if result.returncode != 0:
+    if probe.returncode != 0:
         raise WindowsSandboxError("当前宿主无法应用 MXC 沙箱策略，命令未执行。")
 
 
@@ -227,7 +298,7 @@ def discardWindowsSandboxRequest(plan: ShellExecutionPlan) -> None:
     try:
         path = _absolute(plan.argv[1])
         with PrivateDirectory(path.parent):
-            verified, _ = _verified_request(plan)
+            verified, _, _ = _verified_request(plan)
             verified.unlink()
     except (WindowsSandboxError, AtomicFileError, OSError):
         # 请求清理失败时保留文件。进程树已确认的结果仍可交付。
@@ -278,7 +349,8 @@ def windowsSandboxExecutionPlan(
                 or Path(plan.argv[0]).name.casefold() != "cmd.exe"):
             raise WindowsSandboxError("Windows沙箱不能保真执行该Shell计划，命令未执行。")
         launch_id = secrets.token_hex(16)
-        bridged = subprocess.list2cmdline([str(python), "-I", str(bridge), command, plan.argv[0], str(temporary), launch_id])
+        bridged = subprocess.list2cmdline([str(python), "-I", str(bridge), command, plan.argv[0], str(temporary),
+                                           launch_id, *_stdout_arguments(plan)])
         for text in (command, bridged):
             if len(text.encode("utf-16-le")) // 2 > _MAX_COMMAND_UNITS:
                 raise WindowsSandboxError("Windows沙箱命令超过原生命令行长度限制，命令未执行。")

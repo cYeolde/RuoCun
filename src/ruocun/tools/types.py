@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ..hooks.hooks import HookRuntime
     from ..lsp.manager import LspManager
     from ..memory.memory_audit import MemoryAuditSink
+    from ..permissions.host_retry import HostRetry
     from ..platform.shell_lifetime import ShellTaskLifetime
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.cache_audit import CacheAuditSink
@@ -105,6 +106,7 @@ class ToolContext:
     protectedSettings: tuple[str, ...] = ()
     authorizeSandboxShell: Callable[..., Awaitable[ShellExecutionPlan]] | None = None
     shellTask: Callable[[], ShellTaskLifetime] | None = None
+    hostRetry: HostRetry | None = None
     searchTools: Callable[[str], str] | None = None
     onFileAccessed: Callable[[str], None] | None = None
     onFileWritten: Callable[[str], None] | None = None

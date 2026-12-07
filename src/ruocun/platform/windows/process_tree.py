@@ -74,6 +74,7 @@ def run_managed(
     captureOutput: bool = True, stdinData: bytes | None = None, perStreamLimit: bool = False,
     stdoutFilter: Callable[[bytes], bytes] | None = None,
     onStarted: Callable[[], None] | None = None,
+    stdoutStream: BinaryIO | None = None,
 ) -> tuple[bytes, bytes, int, bool, bool]:
     """返回 stdout、stderr、退出码和取消、超量状态，执行异常继续向上抛出。"""
     import msvcrt
@@ -171,7 +172,8 @@ def run_managed(
             pipes.append(input_fd)
             stdin = os.fdopen(read_fd, "rb", buffering=0)
         with stdin:
-            handles = [msvcrt.get_osfhandle(fd) for fd in (stdin.fileno(), pipes[1], pipes[3])]
+            stdout_fd = stdoutStream.fileno() if stdoutStream is not None else pipes[1]
+            handles = [msvcrt.get_osfhandle(fd) for fd in (stdin.fileno(), stdout_fd, pipes[3])]
             for handle in handles:
                 os.set_handle_inheritable(handle, True)
             startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
