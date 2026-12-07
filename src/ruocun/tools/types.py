@@ -65,6 +65,7 @@ class ToolContext:
     recordSkillUse: Callable[[str], None] | None = None
     adaptSkill: Callable[[str], Awaitable[str]] | None = None
     setMode: Callable[[Literal["normal", "plan"]], None] | None = None
+    planExitMode: Callable[[], str] | None = None
     askChoice: ChoicePrompt | None = None
     ask: Callable[[str], Awaitable[str]] | None = None
     notifyUser: Callable[[str], None] | None = None

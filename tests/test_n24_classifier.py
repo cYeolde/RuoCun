@@ -19,6 +19,7 @@ from ruocun.permissions.classifier_model import (
     createClassifierRunner,
     defaultClassifierModel,
 )
+from ruocun.permissions.gate import ClassifierDenial
 from ruocun.tools.types import ToolContext
 
 
@@ -101,8 +102,8 @@ def test_model_fallback_cache_and_rate_limits():
 @pytest.mark.parametrize("outputs,expected,tokens", [
     (["<block>no"], True, [64]),
     (["<block>yes", "<thinking>review</thinking><block>no</block>"], True, [64,4096]),
-    (["<block>yes", "<thinking>review</thinking><block>yes</block><reason>需要确认</reason>"], False, [64,4096]),
-    (["invalid", "invalid"], False, [64,4096]),
+    (["<block>yes", "<thinking>review</thinking><block>yes</block><reason>需要确认</reason>"], "需要确认", [64,4096]),
+    (["invalid", "invalid"], None, [64,4096]),
 ])
 def test_stages(outputs, expected, tokens):
     received = []
@@ -110,7 +111,12 @@ def test_stages(outputs, expected, tokens):
         received.append(options)
         return outputs[len(received)-1]
     classifier = createPermissionClassifier(lambda: CONTEXT, request, lambda: None, lambda text: None)
-    assert asyncio.run(classifier("Write", '{"path":"a.txt"}', [])) is expected
+    if expected is None:
+        with pytest.raises(ValueError, match="有效结论"):
+            asyncio.run(classifier("Write", '{"path":"a.txt"}', []))
+    else:
+        verdict = asyncio.run(classifier("Write", '{"path":"a.txt"}', []))
+        assert (verdict.reason if isinstance(verdict, ClassifierDenial) else verdict) == expected
     assert [options["maxTokens"] for options in received] == tokens
     assert received[0]["extra"]["stop"] == ["</block>"]
 

@@ -1,14 +1,19 @@
 """把规则判断和工具的权限检查合并，再处理需要审批的调用。
 
-自动模式允许注入的分类器先判安全调用。高风险、分类器未放行或明确要求人工处理的请求都交给终端审批。
+自动模式允许注入的分类器先判安全调用。明确拒绝携带原因，审批服务故障在交互会话中交由用户单次接手。
 """
 from __future__ import annotations
 
-import time
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal
 
-from ..approval.types import ApprovalPrompt, ApprovalRequest, GateDecision, TripNotice
+from ..approval.types import (
+    ApprovalPrompt,
+    ApprovalRequest,
+    BatchDecisions,
+    GateDecision,
+)
 from ..client.types import ChatMessage
 from ..tools.types import Tool
 from .bash.types import BashParser
@@ -17,7 +22,13 @@ from .identity import rememberRule
 from .rules import CallIdentity, parseRule, ruleMatches
 from .settings import PermissionMode, PermissionsConfig
 
-Classifier = Callable[[str, str, list[ChatMessage]], Awaitable[bool]]
+
+@dataclass(frozen=True)
+class ClassifierDenial:
+    reason: str
+
+
+Classifier = Callable[[str, str, list[ChatMessage]], Awaitable[bool | ClassifierDenial]]
 MessageSource = Callable[[], list[ChatMessage]]
 ApprovalSource = Literal["classifier", "human"]
 
@@ -28,6 +39,7 @@ class PermissionGate:
         prompt: ApprovalPrompt, onRemember: Callable[[str], Awaitable[None]],
         addSessionAllow: Callable[[str], None], classify: Classifier | None = None,
         getMessages: MessageSource | None = None, *, parseBash: BashParser | None = None,
+        interactive: bool = True,
         canClassify: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.getMode, self.getRules, self.prompt = getMode, getRules, prompt
@@ -36,37 +48,12 @@ class PermissionGate:
         self.getMessages = getMessages if getMessages is not None else lambda: []
         self.parseBash = parseBash
         self.canClassify = canClassify
+        self.interactive = interactive
         self._lastSources: ContextVar[dict[str, ApprovalSource] | None] = ContextVar("approval_sources", default=None)
-        self.consecutiveDenials = self.totalDenials = 0
-        self.lastResetTime = time.time() * 1000
-        self.pendingTripNotice: TripNotice | None = None
-        self.notifiedThisTrip = False
 
     def lastApprovalSource(self, id: str) -> ApprovalSource | None:
         sources = self._lastSources.get()
         return sources.get(id) if sources is not None else None
-
-    def recordClassifierAllow(self) -> None:
-        self.consecutiveDenials = 0
-
-    def recordClassifierDenial(self) -> None:
-        self.consecutiveDenials += 1
-        self.totalDenials += 1
-        if not self.notifiedThisTrip and (self.consecutiveDenials >= 3 or self.totalDenials >= 20):
-            self.notifiedThisTrip = True
-            self.pendingTripNotice = {"consecutiveDenials": self.consecutiveDenials, "totalDenials": self.totalDenials}
-
-    def consumeTripNotice(self) -> TripNotice | None:
-        notice = self.pendingTripNotice
-        self.pendingTripNotice = None
-        return notice
-
-    def _isTripped(self) -> bool:
-        if time.time() * 1000 - self.lastResetTime > 30 * 60 * 1000:
-            self.consecutiveDenials = self.totalDenials = 0
-            self.lastResetTime = time.time() * 1000
-            self.notifiedThisTrip = False
-        return self.consecutiveDenials >= 3 or self.totalDenials >= 20
 
     def _toolCheck(self, decision: GateDecision, argsJson: str, tool: Tool) -> GateDecision:
         if decision == "deny":
@@ -99,30 +86,37 @@ class PermissionGate:
         return self._toolCheck(decision, argsJson, tool)
 
     async def requestBatch(self, requests: list[ApprovalRequest], *, forceHuman: set[str] | None = None,
-                           current: Callable[[str], bool] | None = None) -> dict[str, bool]:
+                           current: Callable[[str], bool] | None = None) -> BatchDecisions:
         sources: dict[str, ApprovalSource] = {}
         self._lastSources.set(sources)
-        out: dict[str, bool] = {}
+        out = BatchDecisions()
         toAsk = requests
-        if self.getMode() == "auto" and self.classify is not None:
+        if self.getMode() == "auto":
             needHuman: list[ApprovalRequest] = []
-            tripped = self._isTripped()
             for request in requests:
-                if (request.get("dangerous") or tripped or forceHuman is not None and request["id"] in forceHuman
+                if (forceHuman is not None and request["id"] in forceHuman
                         or self.canClassify is not None and not self.canClassify(request["toolName"], request.get("argsJson", ""))):
                     needHuman.append(request)
                     continue
                 try:
-                    allow = await self.classify(request["toolName"], request.get("argsJson", ""), self.getMessages())
+                    if self.classify is None:
+                        raise RuntimeError("未配置自动审批服务")
+                    verdict = await self.classify(request["toolName"], request.get("argsJson", ""), self.getMessages())
                 except Exception:
-                    allow = False
-                if allow:
+                    if self.interactive:
+                        needHuman.append({**request, "noPersist": True, "summary": "自动审批服务未完成判断，请确认本次调用。\n" + request["summary"]})
+                    else:
+                        out[request["id"]] = False
+                        out.reasons[request["id"]] = "自动审批服务未完成判断，无人值守会话已停止本次调用。"
+                        sources[request["id"]] = "classifier"
+                    continue
+                if verdict is True:
                     out[request["id"]] = True
                     sources[request["id"]] = "classifier"
-                    self.recordClassifierAllow()
                 else:
-                    self.recordClassifierDenial()
-                    needHuman.append(request)
+                    out[request["id"]] = False
+                    out.reasons[request["id"]] = verdict.reason if isinstance(verdict, ClassifierDenial) else "自动审批拒绝了本次调用。"
+                    sources[request["id"]] = "classifier"
             if not needHuman:
                 return out
             toAsk = needHuman

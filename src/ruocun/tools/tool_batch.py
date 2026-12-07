@@ -17,6 +17,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..approval.types import BatchDecisions
 from ..client.types import ChatMessage, ImageData
 from ..hooks.hooks import HookDecision, HookOutcome, HookRuntime, HookSpec, RunCtx
 from ..hooks.journal import HookOutcomeUnknown, hookJSON, runJournaledHooks
@@ -138,10 +139,12 @@ async def executeToolBatch(
             todo_missing = True
 
     def stop_reason(tool: Tool) -> str | None:
+        if tool.name.startswith("mcp__") and registry.get(tool.name) is not tool:
+            return "Error: MCP 工具定义已改变，请按当前连接重新申请。"
         if ctx.signal.is_set():
             return _CANCELLED
         if (permission_mode is not None and permission_mode() == "plan"
-                and (tool.capability in _EFFECTS or tool.name.startswith("mcp__"))):
+                and (tool.capability in {"write", "exec", "network"} or tool.name.startswith("mcp__"))):
             return _PLAN_DENIED
         return None
 
@@ -379,7 +382,9 @@ async def executeToolBatch(
             if ctx.signal.is_set():
                 results[call.call_id] = _message(call.call_id, _CANCELLED)
             elif not approved.get(call.call_id, False) or call.hook_decision == "deny":
-                results[call.call_id] = _message(call.call_id, hook_denied(call))
+                reason = approved.reasons.get(call.call_id) if isinstance(approved, BatchDecisions) else None
+                text = f"Error: 工具未执行。{reason}" if reason and call.hook_decision != "deny" else hook_denied(call)
+                results[call.call_id] = _message(call.call_id, text)
                 await audit(call, "hook-deny" if call.hook_decision == "deny" else "denied")
 
     async def settle(groups: Sequence[Sequence[BatchCall]], *, authorize_each: bool = False) -> None:

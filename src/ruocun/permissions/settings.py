@@ -12,6 +12,13 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 from ..config.settings_store import updateUserSettings
 
 PermissionMode = Literal["default", "auto", "bypassPermissions", "plan"]
+_MODE_ORDER = ("plan", "default", "auto", "bypassPermissions")
+
+
+def narrowMode(*modes: PermissionMode) -> PermissionMode:
+    return min(modes, key=_MODE_ORDER.index)
+
+
 RuleKind = Literal["allow", "ask", "deny"]
 MODES = {"default", "auto", "bypassPermissions", "plan"}
 

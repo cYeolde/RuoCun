@@ -250,7 +250,7 @@ class InputBroker:
                     if self._closing or self.on_cycle_mode is None:
                         return
                     mode = await self.on_cycle_mode()
-                    if mode in {"auto", "bypassPermissions"}:
+                    if mode in {"default", "auto", "bypassPermissions", "plan"}:
                         self.emit_event("permission_mode", text=t("ui.modeHint", t("mode." + mode)))
                     else:
                         self.emit_event("notice", text=mode)

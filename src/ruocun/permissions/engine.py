@@ -104,10 +104,12 @@ def _autoEditAllow(p: DecideParams) -> bool:
 def _base(p: DecideParams, ruleDec: Decision | None, *, ast: bool = False) -> Decision:
     if ruleDec == "deny":
         return "deny"
-    if ruleDec != "allow" and p["mode"] != "plan" and isDangerousCall(p["toolName"], p["argsJson"]):
-        return "ask"
+    if p["mode"] == "plan" and (p["capability"] in {"write", "exec", "network"} or p["toolName"].startswith("mcp__")):
+        return "deny"
     if p["mode"] == "bypassPermissions":
         return "allow"
+    if ruleDec != "allow" and p["mode"] != "plan" and isDangerousCall(p["toolName"], p["argsJson"]):
+        return "ask"
     if ruleDec != "allow" and p["mode"] != "plan" and _isSensitiveTargetCall(p):
         return "ask"
     if ruleDec == "ask":
@@ -137,7 +139,7 @@ def _base(p: DecideParams, ruleDec: Decision | None, *, ast: bool = False) -> De
 
 def decide(p: DecideParams) -> Decision:
     identity = toCcIdentity(p["toolName"], p["argsJson"])
-    rule = evaluate(p["rules"], identity) if identity else None
+    rule = evaluate(p["rules"], identity or {"ccTool": p["toolName"], "value": ""})
     if p["mode"] == "plan" and p["toolName"] in {"FetchLockedWheels", "PushBranch"}:
         return "deny"
     result = _base(p, rule)

@@ -98,7 +98,7 @@ zh: dict[str, str] = {'onboard.welcome': '欢迎使用若存 Code。先设置模
  'ui.status.context': '上下文',
  'cmd.model': '切换模型(Pro/Flash)',
  'cmd.plan': '切到只读规划，先确定实施步骤',
- 'cmd.mode': '在智能批准和全权放行之间切换',
+ 'cmd.mode': '选择人工审批、智能批准、全权放行或只读规划',
  'cmd.skills': '打开技能面板，单独或批量启停技能',
  'cmd.init': '扫描本仓库生成 RUOCUN.md 项目指令',
  'cmd.context': '查看上下文占用明细',
