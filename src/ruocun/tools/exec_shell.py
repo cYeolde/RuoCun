@@ -186,17 +186,17 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
             raise ToolRejected("宿主重试需要正在使用的沙箱和独立的一次审批。")
         approved = ctx.hostRetry.consume(args, plan)
         execution_plan = replace(plan, sandbox=None, stdoutFile=str(outputTarget(args)),
-                                 stdoutParentIdentity=approved.parent)
+                                 stdoutParentIdentity=approved.parent, timeoutMs=args.get("timeout_ms"))
         sandbox_enabled = False
     else:
         if "stdoutFile" in args:
             target = outputTarget(args)
             plan = replace(plan, stdoutFile=str(target), stdoutParentIdentity=parent_id)
-        execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
+        execution_plan = await prepareShellExecutionPlan(replace(plan, timeoutMs=args.get("timeout_ms")),
+                                                        ctx, args.get("additionalWriteDirectories"),
                                                         scope=args.get("writeScope", "once"),
                                                         privateLoopback=args.get("privateLoopback", False),
                                                         description=args.get("description", ""))
-    execution_plan = replace(execution_plan, timeoutMs=args.get("timeout_ms"))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
     if background and os.name != "nt":

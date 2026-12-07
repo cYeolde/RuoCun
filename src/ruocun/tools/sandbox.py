@@ -53,7 +53,7 @@ async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, 
                 return hostWslPlan(plan)
             return replace(plan, sandbox=None)
         plan = await prepareSandboxPlan(plan, ctx, requested, scope=scope, toolName=toolName, description=description)
-        return sandboxExecutionPlan(replace(plan, privateLoopback=privateLoopback))
+        return sandboxExecutionPlan(replace(plan, privateLoopback=privateLoopback), monitor=toolName == "Monitor")
     except SandboxUnavailable as error:
         raise ToolRejected(str(error)) from error
 

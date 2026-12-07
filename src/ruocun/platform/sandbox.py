@@ -146,10 +146,6 @@ def _seatbelt(roots: tuple[str, ...], private_inputs: tuple[Path, ...], temporar
                        for name in ("null", "stdin", "stdout", "stderr", "dtracehelper"))
     # macOS 启动程序要读取根目录本身，/bin/sh 还会读取系统的 Shell 选择器。
     profile = (f"(version 1) (allow default) (deny file-read*) (deny file-write*) (deny network*) "
-               # XNU 的 posix_spawn 可以在一次调用内创建新的会话或进程组。
-               # 策略必须完整装载；普通 fork/exec 仍继承这一组和 Seatbelt。
-               f"(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid) "
-               f"(syscall-number SYS_posix_spawn)) (deny job-creation) "
                f'(allow file-read-data (literal "/")) (allow file-read-metadata {ancestors}) '
                f'(allow file-read* (literal "/private/var/select/sh") {workspace} {toolchain} '
             f'{devices} (literal "/dev/urandom") (literal "/dev/random")) (allow file-write* {workspace} {devices})')
@@ -188,7 +184,7 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
                  environ: Mapping[str, str] | None = None, platform: str | None = None, temporary: str | None = None,
                  protectedSettings: tuple[str, ...] = (),
                  workspaceRoot: str | None = None, additionalWriteDirectories: tuple[str, ...] = (),
-                 privateLoopback: bool = False,
+                 privateLoopback: bool = False, requireProcessGroup: bool = False,
                  exists: Callable[[str], bool] = os.path.exists) -> SpawnSpec | SandboxError:
     """为 POSIX 沙箱组装启动参数。Windows 需要完整的原生命令计划。"""
     if disableSandbox:
@@ -217,8 +213,8 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
                 any(ord(char) < 32 for char in item)):
             return {"error": "需要明确的项目目录，不能把系统根或共享临时目录作为沙箱工作区。"}
     if current == "darwin":
-        binary = _binary("sandbox-exec", exists)
-        if binary is None:
+        binary = "/usr/bin/sandbox-exec"
+        if not exists(binary):
             return {"error": "找不到 sandbox-exec，受管 Shell 命令未执行。"}
         if privateLoopback:
             return {"error": "macOS Seatbelt 不支持同次运行私有回环，命令未执行。"}
@@ -226,7 +222,14 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
         if any(path.is_symlink() for path in private_inputs):
             return {"error": "项目凭据入口包含符号链接，无法冻结遮蔽目标，命令未执行。"}
         private_inputs += tuple(Path(item).resolve() for item in protectedSettings)
-        return {"file": binary, "args": ["-p", _seatbelt(roots, private_inputs, temporary), *shell]}
+        profile = _seatbelt(roots, private_inputs, temporary)
+        if additionalWriteDirectories or requireProcessGroup:
+            from .darwin_process_group import GROUP_CHECK, GROUP_POLICY
+            if current == sys.platform and int(getattr(os, "uname")().release.partition(".")[0]) < 19:
+                return {"error": "此 macOS 版本不能约束受管进程组，带时限或可撤回目录授权的命令未执行。"}
+            profile += " " + GROUP_POLICY
+            shell = ["/usr/bin/perl", "-f", "-e", GROUP_CHECK, "--", *shell]
+        return {"file": binary, "args": ["-p", profile, *shell]}
     if current == "linux":
         binary = _binary("bwrap", exists)
         if binary is None:
@@ -245,7 +248,7 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
     return {"error": "当前平台不支持受管 Shell 沙箱，命令未执行。"}
 
 
-def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False) -> ShellExecutionPlan:
+def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False, *, monitor: bool = False) -> ShellExecutionPlan:
     """用本平台的沙箱包装已审批命令，保留计划中的原命令与工作目录。"""
     if disableSandbox:
         raise SandboxUnavailable(_BYPASS_ERROR)
@@ -283,7 +286,8 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False)
     temporary = _mac_temporary(plan.workspaceRoot or plan.cwd) if sys.platform == "darwin" else "/tmp"
     spec = sandboxSpawn(plan.command, plan.cwd, environ=dict(plan.environment), temporary=temporary,
                         protectedSettings=plan.protectedSettings, workspaceRoot=plan.workspaceRoot or plan.cwd,
-                        additionalWriteDirectories=plan.additionalWriteDirectories, privateLoopback=plan.privateLoopback)
+                        additionalWriteDirectories=plan.additionalWriteDirectories, privateLoopback=plan.privateLoopback,
+                        requireProcessGroup=monitor or plan.timeoutMs is not None or plan.stdoutFile is not None)
     if "error" in spec:
         raise SandboxUnavailable(spec["error"])
     argv = (spec["file"], *spec["args"])
