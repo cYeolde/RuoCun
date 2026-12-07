@@ -356,3 +356,22 @@ def test_late_confirmed_shell_exit_releases_a_previously_failed_revocation(tmp_p
         lease.finish()
         await runtime.waitForShellRevocation()
     asyncio.run(scenario())
+
+
+def test_foreground_group_query_failure_keeps_the_directory_lease_unconfirmed(tmp_path, monkeypatch):
+    from ruocun.platform.process_tree import ShellGroupExitUnconfirmed
+    from ruocun.platform.shell_lifetime import ShellTaskLifetime
+    from ruocun.tools import exec_shell
+
+    async def uncertain(*_):
+        raise ShellGroupExitUnconfirmed("fixture group status unknown")
+
+    async def scenario():
+        owner = ShellTaskLifetime()
+        ctx = ToolContext(str(tmp_path), shellTask=lambda: owner)
+        monkeypatch.setattr(exec_shell, "_execute", uncertain)
+        with pytest.raises(ShellGroupExitUnconfirmed):
+            await execShellTool.handler({"command": "echo ready", "additionalWriteDirectories": [str(tmp_path)]}, ctx)
+        with pytest.raises(ShellGroupExitUnconfirmed):
+            await asyncio.gather(*owner.revoke())
+    asyncio.run(scenario())

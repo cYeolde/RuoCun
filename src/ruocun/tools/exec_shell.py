@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from ..permissions.host_retry import outputTarget
 from ..platform.process_tree import (
+    ShellGroupExitUnconfirmed,
     ShellLaunchRejected,
     ShellOutputDenied,
     run_foreground_plan,
@@ -114,6 +115,10 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
             info = outputTarget(args).parent.stat()
             parent_id = (info.st_dev, info.st_ino)
         return await _execute(args, ctx, lease, parent_id)
+    except ShellGroupExitUnconfirmed as error:
+        if lease is not None:
+            lease.fail(error)
+        raise
     except ShellOutputDenied as error:
         if (lease is None or lease.is_set() or not ctx.sandboxEnabled or ctx.hostRetry is None
                 or ctx.getShellPlan is None or "hostRetry" in args or parent_id is None):
@@ -125,7 +130,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         return ShellToolOutput(f"原生沙箱拒绝创建标准输出文件 {args['stdoutFile']}，用户程序尚未启动。"
                                f"可以用原参数及 hostRetry={token} 提交一次单独审批的宿主请求。", failed=True)
     finally:
-        if lease is not None and not lease.transferred:
+        if lease is not None and not lease.transferred and not lease.done.done():
             lease.finish()
 
 

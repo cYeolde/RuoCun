@@ -42,6 +42,10 @@ class ShellOutputDenied(ShellLaunchRejected):
     """原生沙箱在命令启动前拒绝独占创建指定输出，且宿主目录已复核。"""
 
 
+class ShellGroupExitUnconfirmed(RuntimeError):
+    """监管者仍持有组长身份，当前不能确认进程树已经退出。"""
+
+
 @dataclass(frozen=True)
 class ForegroundResult:
     stdout: str
@@ -99,9 +103,8 @@ def _run_posix(
 ) -> tuple[bytes, bytes, int, bool, bool]:
     darwin_group = None
     if sys.platform == "darwin" and len(argv) >= 3 and argv[:2] == ["/usr/bin/sandbox-exec", "-p"]:
-        from .darwin_process_group import GROUP_POLICY, DarwinProcessGroup
-        if GROUP_POLICY in argv[2]:
-            darwin_group = DarwinProcessGroup()
+        from .darwin_process_group import DarwinProcessGroup
+        darwin_group = DarwinProcessGroup()
     try:
         process = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdinData is None else subprocess.PIPE,
@@ -167,7 +170,10 @@ def _run_posix(
     finally:
         # 所有组信号都先于最终 wait。可撤回的 Seatbelt 授权还需确认组内工作已结束。
         if darwin_group:
-            darwin_group.stop(process.pid)
+            try:
+                darwin_group.stop(process.pid)
+            except (OSError, RuntimeError) as error:
+                raise ShellGroupExitUnconfirmed("Seatbelt 进程组退出未确认，目录授权的回收仍待核实。") from error
         else:
             stop_group()
         code = process.wait()

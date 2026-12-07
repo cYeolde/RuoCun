@@ -213,8 +213,7 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
                 any(ord(char) < 32 for char in item)):
             return {"error": "需要明确的项目目录，不能把系统根或共享临时目录作为沙箱工作区。"}
     if current == "darwin":
-        binary = "/usr/bin/sandbox-exec"
-        if not exists(binary):
+        if not exists("/usr/bin/sandbox-exec"):
             return {"error": "找不到 sandbox-exec，受管 Shell 命令未执行。"}
         if privateLoopback:
             return {"error": "macOS Seatbelt 不支持同次运行私有回环，命令未执行。"}
@@ -229,7 +228,7 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
                 return {"error": "此 macOS 版本不能约束受管进程组，带时限或可撤回目录授权的命令未执行。"}
             profile += " " + GROUP_POLICY
             shell = ["/usr/bin/perl", "-f", "-e", GROUP_CHECK, "--", *shell]
-        return {"file": binary, "args": ["-p", profile, *shell]}
+        return {"file": "/usr/bin/sandbox-exec", "args": ["-p", profile, *shell]}
     if current == "linux":
         binary = _binary("bwrap", exists)
         if binary is None:
