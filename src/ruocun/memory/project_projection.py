@@ -101,9 +101,15 @@ def mark_memory(identity: str, version: str, text: str) -> str:
 def filter_projection(messages: list[dict[str, Any]], permitted: Callable[[str, str], bool | str]) -> list[dict[str, Any]]:
     """Create a request-only view; never rewrite the original archive or tool protocol."""
     result = []
+    withdrawn_calls: set[str] = set()
     for message in messages:
+        role = message.get("role")
+        calls = message.get("tool_calls")
+        call_ids = {call["id"] for call in calls if isinstance(call, dict) and isinstance(call.get("id"), str)} \
+            if role == "assistant" and isinstance(calls, list) else set()
+        withdrawn_calls.difference_update(call_ids)
         value = message.get("content")
-        if message.get("role") in {"system", "tool"} and isinstance(value, str) and "[[ruocun-" in value:
+        if role in {"system", "tool"} and isinstance(value, str) and "[[ruocun-" in value:
             def keep(match: re.Match[str]) -> str:
                 state = permitted(unquote(match[1]), unquote(match[2]))
                 return visible_body(match[3], [state])
@@ -113,24 +119,35 @@ def filter_projection(messages: list[dict[str, Any]], permitted: Callable[[str, 
             # A tool result cut at its output limit can end inside the protected block.
             value = re.sub(r"\[\[ruocun-(?:memory|derived) [\s\S]*$", _WITHDRAWN, value)
             message = {**message, "content": value}
+        refs = _message_history_refs(message)
+        withdrawn = any(permitted(identity, version) is False for identity, version in refs)
         if _HISTORY_REFS in message:
-            refs = _message_history_refs(message)
             message = {key: content for key, content in message.items() if key != _HISTORY_REFS}
-            if any(permitted(identity, version) is False for identity, version in refs):
-                message["content"] = _WITHDRAWN
-                for key in ("reasoningContent", "reasoning_content"):
-                    if key in message:
-                        message[key] = _WITHDRAWN
-                for key in ("reasoning_details", "responseItems", "imageData"):
-                    message.pop(key, None)
-                if isinstance(message.get("tool_calls"), list):
-                    message["tool_calls"] = [
-                        {**call, "function": {**call["function"], "arguments": "{}"}}
-                        if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
-                        for call in message["tool_calls"]
-                    ]
+        call_id = message.get("tool_call_id") if role == "tool" else None
+        if isinstance(call_id, str) and call_id in withdrawn_calls:
+            withdrawn = True
+            withdrawn_calls.discard(call_id)
+        if withdrawn:
+            withdrawn_calls.update(call_ids)
+            message = _withdraw_message(message)
         result.append(message)
     return result
+
+
+def _withdraw_message(message: dict[str, Any]) -> dict[str, Any]:
+    safe = {**message, "content": _WITHDRAWN}
+    for key in ("reasoningContent", "reasoning_content"):
+        if key in safe:
+            safe[key] = _WITHDRAWN
+    for key in ("reasoning_details", "responseItems", "imageData"):
+        safe.pop(key, None)
+    if isinstance(safe.get("tool_calls"), list):
+        safe["tool_calls"] = [
+            {**call, "function": {**call["function"], "arguments": "{}"}}
+            if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+            for call in safe["tool_calls"]
+        ]
+    return safe
 
 
 def visible_body(body: str, states: list[bool | str]) -> str:
@@ -145,7 +162,7 @@ def visible_body(body: str, states: list[bool | str]) -> str:
 
 
 def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[dict[str, Any]], *,
-                   enabled: bool = True) -> list[dict[str, Any]]:
+                   enabled: bool = True, allow_history: bool = True) -> list[dict[str, Any]]:
     """在请求边界核对引用。权限不明则移除，来源变更不改变原归档。"""
     if not enabled:
         return filter_projection(messages, lambda _id, _ver: False)
@@ -163,7 +180,7 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
         permissions[key] = (_CHANGED_SOURCE if source_state == "来源已变" else _STALE_SOURCE
                             if source_state == "来源无法核实" else True)
     historical = [(identity, version) for identity, version in versions if identity.startswith("hr-")]
-    if historical:
+    if historical and allow_history:
         from .history_store import HistoryStore
 
         history = HistoryStore(project)
