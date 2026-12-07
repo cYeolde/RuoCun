@@ -871,7 +871,7 @@ class PermissionRuntime:
                        "writeScope": scope, "executionLocation": "sandbox"}
             pending.append((root, {"id": request_id, "toolName": "SandboxWriteDirectory", "capability": "exec",
                                    "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
-                                   "argsJson": json.dumps(details, ensure_ascii=False)}))
+                                   "onceOnly": True, "argsJson": json.dumps(details, ensure_ascii=False)}))
         if pending:
             if not self._interactive and (mode != "auto" or force_human):
                 raise ToolRejected("本次额外目录要求人工确认，无人值守会话已停止执行。")
@@ -881,10 +881,10 @@ class PermissionRuntime:
             for root, request in pending:
                 key = request["id"]
                 if not answers.get(key):
-                    if task.input_id and self.gate.lastApprovalSource(key) == "human":
+                    if scope == "once" and task.input_id and self.gate.lastApprovalSource(key) == "human":
                         task.declined_roots.add(root)
                         task.save()
-                    reason = getattr(answers, "reasons", {}).get(key) or "本次额外目录请求未获批准。"
+                    reason = answers.reasons.get(key) or "本次额外目录请求未获批准。"
                     raise ToolRejected(redactSecrets(self._redact(reason)))
         for requested, root in zip(requested_roots, roots):
             info = Path(root).stat()

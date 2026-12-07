@@ -120,9 +120,16 @@ class PermissionGate:
             if not needHuman:
                 return out
             toAsk = needHuman
+        if not self.interactive:
+            for request in toAsk:
+                out[request["id"]] = False
+                out.reasons[request["id"]] = "本次操作需要人工确认，无人值守会话已停止执行。"
+            return out
         decisions = await self.prompt(toAsk)
         for request in toAsk:
             decision = decisions.get(request["id"], "deny")
+            if request.get("onceOnly") and decision != "once":
+                decision = "deny"
             if current is not None and not current(request["id"]):
                 out[request["id"]] = False
                 continue

@@ -73,6 +73,6 @@ monitorTool = Tool(
                        "description": "额外目录的授权范围，background 可在前台任务完成后继续。"},
         "privateLoopback": {"type": "boolean", "description": "请求本次运行的私有回环。"},
         "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
-                                       "description": "沙箱开启时可请求本次额外可写的绝对目录，需用户批准"},
+                                       "description": "沙箱开启时可请求额外可写的绝对目录，按权限模式及 writeScope 审批。"},
     }, ["command", "description"]),
 )

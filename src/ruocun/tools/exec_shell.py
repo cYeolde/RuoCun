@@ -254,7 +254,7 @@ execShellTool = Tool(
                            "description": "额外目录默认仅限本次，task 在当前任务内复用，background 明确授权本次后台进程树。"},
             "privateLoopback": {"type": "boolean", "description": "请求仅本次沙箱运行内的 TCP 回环。"},
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
-                                           "description": "请求本次额外可写的绝对目录；需逐次用户批准，不代表已获授权"},
+                                           "description": "请求额外可写的绝对目录；按权限模式及 writeScope 审批。WSL2 中按顺序映射到 /grants/1、/grants/2 等。"},
         },
         "required": ["command"],
         "additionalProperties": False,
