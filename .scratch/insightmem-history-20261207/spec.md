@@ -52,7 +52,7 @@
 
 ## 测试决定
 
-**主验收入口为正常交互 CLI。** 在隔离的合成工作区中留下原始消息，另开会话发起任务，通过自动提示、主动深查和发给模型的实际请求观察结果。沿用既有工程记忆 CLI、项目搜索、向量和归档用例，仅为新行为补足必要断言。测试关注用户能看到什么、模型收到什么、云服务实际收到什么。自动验证与用户体验验收分别登记。[若存既有测试](https://github.com/hmmgotit/RuoCun/tree/v2.4.3/tests) · [项目测试基线](../../docs/adr/0009-source-test-baseline.md)
+**主验收入口为正常交互 CLI。** 在隔离的合成工作区中留下原始消息，另开会话发起任务，通过自动提示、主动深查和发给模型的实际请求观察结果。沿用既有工程记忆 CLI、项目搜索、向量和归档用例，仅为新行为补足必要断言。测试关注用户能看到什么、模型收到什么、云服务实际收到什么。自动验证与用户体验验收分别登记。[若存既有测试](https://github.com/hmmgotit/RuoCun/tree/v2.4.3/tests)
 
 | 验收场景 | 可观察的通过条件 |
 | --- | --- |
@@ -69,5 +69,5 @@
 
 ## 补充说明
 
-- **基线。** 先前的工程记忆规格已借鉴 InsightMem 的三路检索思路，本次增加直接复用源码和对获准原文的片段检索。固定版本用于实施对照。适配背离上游默认行为的主要原因是若存需要即时离线可用、工作区隔离与可持续撤回。[先前工程记忆规格](../project-engineering-memory-20261126/spec.md) · [若存 v2.4.3](https://github.com/hmmgotit/RuoCun/tree/v2.4.3) · [InsightMem 固定版本](https://github.com/Kline-song/InsightMem/tree/b34b7c00f1994ea042b83bee318d2a1b33f6cdec) · [第三方来源声明](https://github.com/Kline-song/InsightMem/blob/b34b7c00f1994ea042b83bee318d2a1b33f6cdec/NOTICE.md)
-- **与既有架构决定的关系。** 沿用会话存储与原文归档的职责。新增授权仅扩展项目历史搜索的读取范围，原有按执行范围回查的归档入口继续执行自身边界。任务记忆沿用若存现有的注入与来源核对策略。已撤销的 Hermes 移植方案保留为历史记录。[会话存储](../../docs/adr/0005-runtime-storage-compatibility.md) · [原文归档](../../docs/adr/0020-compaction-transcript-archive.md) · [任务记忆](../../docs/adr/0021-task-aware-memory.md) · [已撤销的 Hermes 方案](../../docs/adr/0024-hermes-memory-and-session-search.md)
+- **基线。** 先前的工程记忆规格已借鉴 InsightMem 的三路检索思路，本次增加直接复用源码和对获准原文的片段检索。固定版本用于实施对照。适配围绕即时离线可用、工作区隔离与持久撤回。[若存 v2.4.3](https://github.com/hmmgotit/RuoCun/tree/v2.4.3) · [InsightMem 固定版本](https://github.com/Kline-song/InsightMem/tree/b34b7c00f1994ea042b83bee318d2a1b33f6cdec) · [第三方来源声明](https://github.com/Kline-song/InsightMem/blob/b34b7c00f1994ea042b83bee318d2a1b33f6cdec/NOTICE.md)
+- **与既有架构决定的关系。** 会话存储与原文归档继续管理执行范围。新增授权用于项目历史搜索。任务记忆沿用若存现有的注入与来源核对策略。[v2.4.3 工程记忆决定](../../docs/adr/0024-project-engineering-memory.md) · [历史原文检索决定](../../docs/adr/0026-project-history-search.md)

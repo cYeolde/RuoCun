@@ -50,6 +50,7 @@ from ..tools.types import ToolContext, allowedInPlan
 from .agent_defs import AgentDefinition
 from .agent_handoff import Handoff
 from .agent_hooks import startAgentHooks, stopAgentHooks
+from .agent_lifecycle import finalAgentText
 from .agent_mcp import AgentMcpRuntime
 from .agent_memory import agentMemoryPrompt
 from .background_types import ExecutionStatus
@@ -68,6 +69,7 @@ from .turn_options import (
     ContextHooks,
     ToolAuthorization,
     ToolFeedbackOptions,
+    TurnEvents,
     TurnPolicy,
 )
 from .worktree import GitBoundaryError, Worktree, finishAgentWorktree, openAgentWorktree
@@ -372,7 +374,14 @@ async def runPreparedAgent(
     on_boundary: Callable[[], Awaitable[None]] | None = None,
 ) -> TurnResult:
     """以同一套子代理回合引擎驱动同步和受管后台执行。"""
+    response_refs: list[list[str]] = []
+
     def request_model(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
+        workspace = prepared.ctx.cwd or prepared.ctx.workspaceRoot
+        resolve_refs = prepared.ctx.projectHistoryRefs
+        if resolve_refs is not None:
+            response_refs[:] = resolve_refs(workspace, opts["messages"])
+
         def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
             view = prepared.ctx.projectMemoryView
             if view is None:
@@ -383,6 +392,10 @@ async def runPreparedAgent(
         if request is not None:
             return request(opts, context)
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
+
+    def protect_assistant(message: ChatMessage) -> None:
+        if response_refs:
+            message["ruocun_history_refs"] = list(response_refs)
 
     def api_tools() -> list[dict[str, Any]]:
         if prepared.exact_tools is not None:
@@ -413,6 +426,7 @@ async def runPreparedAgent(
                 ),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
                 api_tools=api_tools, on_boundary=on_boundary,
+                events=TurnEvents(prepare_assistant=protect_assistant),
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
                 ),
@@ -594,9 +608,7 @@ def createAgentRunner(
                 location = f"\n[隔离目录保留：{tree.root}。]" if tree is not None else ""
                 raise AgentFailure((outcome.error or "子代理未完成。") + location)
             activity = await agentOutputMessages(conversation, journal.record)
-            final_text = next((message["content"] for message in reversed(activity)
-                               if message.get("role") == "assistant" and isinstance(message.get("content"), str)
-                               and message["content"]), "(子代理无最终输出)")
+            final_text = finalAgentText(activity) or "(子代理无最终输出)"
             await journal.finish(child, "completed", final_text)
             # 先保存当前登记，再释放服务进程的工作目录句柄，最后清理 Git 工作树。
             await closePreparedAgentMcp(prepared)

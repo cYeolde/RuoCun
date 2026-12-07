@@ -1104,6 +1104,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     ctx.projectMemoryView = project_memory_view
 
+    def project_history_refs(workspace: str, messages: list[dict[str, Any]]) -> list[list[str]]:
+        if args.no_memory or args.eval:
+            return []
+        root = Path(workspace).resolve()
+        local_project = project_memory if root == cwd else ProjectMemory(user_root, root)
+        return history_refs(messages, project=local_project)
+
+    ctx.projectHistoryRefs = project_history_refs
+
     def request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
         opts, context = bind_request_view(opts, context, lambda msgs: project_memory_view(ctx.cwd or ctx.workspaceRoot, msgs))
         if opts.get("tools"):
@@ -2379,9 +2388,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             response_refs: list[list[str]] = []
 
             def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
-                root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
-                project = project_memory if root == cwd else ProjectMemory(user_root, root)
-                response_refs[:] = [] if args.no_memory else history_refs(opts["messages"], project=project)
+                response_refs[:] = project_history_refs(ctx.cwd or ctx.workspaceRoot, opts["messages"])
                 return request(opts, context)
 
             def protect_assistant(message: dict[str, Any]) -> None:

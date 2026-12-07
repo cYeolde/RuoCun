@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from ..memory.project_projection import mark_derived, memory_versions
 from .background_types import ExecutionStatus
 
 if TYPE_CHECKING:
@@ -12,10 +13,20 @@ if TYPE_CHECKING:
     from .loop import TurnResult
 
 
+def protectHistoryText(text: str, message: ChatMessage) -> str:
+    return mark_derived(text, (pair for pair in memory_versions([message]) if pair[0].startswith("hr-")))
+
+
+def finalAgentText(messages: Sequence[ChatMessage]) -> str:
+    for message in reversed(messages):
+        content = message.get("content")
+        if message.get("role") == "assistant" and isinstance(content, str) and content:
+            return protectHistoryText(content, message)
+    return ""
+
+
 def settleAgentTurn(messages: Sequence[ChatMessage], outcome: TurnResult) -> tuple[ExecutionStatus, str]:
-    last = next((message["content"] for message in reversed(messages)
-                 if message.get("role") == "assistant" and isinstance(message.get("content"), str)
-                 and message["content"]), "")
+    last = finalAgentText(messages)
     if outcome.status == "complete":
         return "completed", last or "(子代理无最终输出)"
     if outcome.status == "cancelled":

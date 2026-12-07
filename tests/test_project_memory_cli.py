@@ -106,7 +106,10 @@ def test_history_finds_fourth_diagnostic_in_new_session_without_embedding(tmp_pa
         assert "failed case gamma" in recovered
     match = cli(tmp_path, "/memory project history search cursor\n/exit\n")
     assert marker in match
-    assert "hr-" in match
+    reference = re.search(r"(?m)^引用 (hr-\S+)", match)
+    assert reference is not None
+    restored = cli(tmp_path, f"/memory project history read {reference[1]}\n/exit\n")
+    assert "failed case gamma" in restored
 
 
 def test_history_cross_workspace_results_preserve_origin_after_revocation(tmp_path):
@@ -176,6 +179,23 @@ def test_history_correct_retains_old_rule_until_its_session_is_forgotten(tmp_pat
         gone = cli(tmp_path, f"/memory project history backfill session {session_id}\n"
                    "/memory project history search 分页服务超时\n/exit\n")
         assert old not in gone
+
+
+def test_history_uses_local_vectors_when_wording_changes(tmp_path):
+    vector_file = tmp_path / "history.vec"
+    vector_file.write_text(
+        "5 3\n断点恢复丢行 1 0 0\ncheckpoint 1 0 0\nflush 1 0 0\nomitted 1 0 0\npalette 0 1 0\n",
+        encoding="utf-8",
+    )
+    marker = "checkpoint flush omitted records"
+    with model(lambda body, number: {"content": "收到。"}) as (url, _):
+        cli(tmp_path, f"/memory project history enable\n{marker}\n/exit\n", url=url)
+    before = cli(tmp_path, "/memory project history search 断点恢复丢行\n/exit\n")
+    assert marker not in before
+    found = cli(tmp_path, f'/memory project vectors local "{vector_file}"\n'
+                "/memory project history rebuild\n"
+                "/memory project history search 断点恢复丢行\n/exit\n")
+    assert marker in found
 
 
 def test_forget_removes_startup_and_manual_read_from_the_next_wire_request(tmp_path):
