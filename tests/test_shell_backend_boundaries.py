@@ -110,6 +110,21 @@ def _verify_seatbelt_tcp(tmp_path):
             assert isolated.code == 77 and "TCP denied" in isolated.stdout, (isolated.code, isolated.stderr)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt process group policy")
+def test_mac_task_grant_preserves_same_group_tools_and_checks_native_spawn(tmp_path):
+    source = Path(__file__).parent / "fixtures" / "ordinary_spawn.c"
+    project, export = tmp_path / "project", tmp_path / "export"
+    project.mkdir()
+    export.mkdir()
+    subprocess.run(["/usr/bin/cc", str(source), "-o", str(project / "ordinary_spawn")], check=True)
+    plan = buildShellPlan("./ordinary_spawn", str(project))
+    ordinary = run_foreground_plan(sandboxExecutionPlan(plan), threading.Event())
+    assert ordinary.code == 0, ordinary.stderr
+    scoped = replace(plan, additionalWriteDirectories=(str(export),))
+    result = run_foreground_plan(sandboxExecutionPlan(scoped), threading.Event())
+    assert result.code == 77 and "native spawn restricted" in result.stdout, (result.code, result.stderr)
+
+
 @pytest.mark.skipif(sys.platform not in {"win32", "darwin"}, reason="MXC and Seatbelt capability gate")
 def test_unverified_private_loopback_refuses_to_launch(tmp_path):
     plan = replace(buildShellPlan("echo launched > started", str(tmp_path)), privateLoopback=True)

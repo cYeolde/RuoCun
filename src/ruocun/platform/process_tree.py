@@ -97,6 +97,11 @@ def _run_posix(
     onStarted: Callable[[], None] | None = None, stdoutFilter: Callable[[bytes], bytes] | None = None,
     stdoutStream: BinaryIO | None = None,
 ) -> tuple[bytes, bytes, int, bool, bool]:
+    darwin_group = None
+    if sys.platform == "darwin" and len(argv) >= 3 and argv[:2] == ["/usr/bin/sandbox-exec", "-p"]:
+        from .darwin_process_group import GROUP_POLICY, DarwinProcessGroup
+        if GROUP_POLICY in argv[2]:
+            darwin_group = DarwinProcessGroup()
     try:
         process = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdinData is None else subprocess.PIPE,
@@ -154,14 +159,17 @@ def _run_posix(
             onStarted()
         for reader in readers:
             reader.start()
-        while process.poll() is None:
+        while not (darwin_group.leader_exited(process.pid) if darwin_group else process.poll() is not None):
             if signal.is_set() or capped.is_set() or read_errors:
                 aborted = signal.is_set()
                 break
             time.sleep(.02)
     finally:
-        # 在等待 Shell 和管道前一次性终止同组子孙，避免回收后再向旧组号发信号。
-        stop_group()
+        # 所有组信号都先于最终 wait。可撤回的 Seatbelt 授权还需确认组内工作已结束。
+        if darwin_group:
+            darwin_group.stop(process.pid)
+        else:
+            stop_group()
         code = process.wait()
     for reader in readers:
         reader.join(10)
