@@ -18,7 +18,7 @@ class AgentRequest:
     task: str
     agent_type: str = "general-purpose"
     model: str | None = None
-    mode: Literal["normal", "plan"] | None = None
+    mode: Literal["normal", "plan", "default", "auto"] | None = None
     fork: bool = False
     isolation: Literal["worktree", "remote"] | None = None
 
@@ -109,7 +109,7 @@ _PROPERTIES: dict[str, dict[str, Any]] = {
     "isolation": {"type": "string", "enum": ["worktree", "remote"]},
     "fork": {"type": "boolean"},
     "model": {"type": "string"},
-    "mode": {"type": "string", "enum": ["normal", "plan"]},
+    "mode": {"type": "string", "enum": ["normal", "plan", "default", "auto"]},
 }
 for _name, _property in _PROPERTIES.items():
     _property["description"] = _TEXT["properties"][_name]

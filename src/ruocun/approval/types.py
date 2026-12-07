@@ -19,9 +19,12 @@ class ApprovalRequest(TypedDict):
     approvalScope: NotRequired[str | None]
 
 
-class TripNotice(TypedDict):
-    consecutiveDenials: int
-    totalDenials: int
+class BatchDecisions(dict[str, bool]):
+    """批准结果保持布尔映射，工具返回可携带每次拒绝的独立原因。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reasons: dict[str, str] = {}
 
 
 ApprovalPrompt = Callable[[list[ApprovalRequest]], Awaitable[dict[str, ApprovalDecision]]]

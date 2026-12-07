@@ -629,11 +629,12 @@ def test_agent_permissions_keep_modes_transcripts_and_approvals_separate(tmp_pat
         parent.acceptUserInput("request", "已接纳的父级委派")
         calls = [BatchCall("write", WRITE, '{"path":"a.ts"}'), BatchCall("read", READ, '{"path":"a.ts"}')]
         assert parent.gate.decide("Write", calls[0].raw_args, WRITE) == "ask"
+        parent.setDeckMode("bypassPermissions")
         for mode, write_allowed in (("auto", True), ("bypassPermissions", True), ("plan", False)):
             child = parent.forAgent(child_dir, child_session, mode)
             assert child.getMode() == mode
             assert await child.authorizeBatch(calls) == {"write": write_allowed, "read": True}
-        assert parent.getMode() == "default" and not prompted
+        assert parent.getMode() == "bypassPermissions" and not prompted
 
         audit = Tool("LocalAudit", "", objectSchema({}, []), "write", unused)
         classification_call = BatchCall("classify", audit, '{"path":"classify.txt"}')
@@ -687,7 +688,7 @@ def test_mode_commands_follow_source_toggle(tmp_path):
         runtime.setMode("plan")
         assert runtime.getMode() == "plan"
         runtime.setMode("normal")
-        assert runtime.getMode() == "auto"  # source setMode clears the override
+        assert runtime.getMode() == "default"  # 批准后恢复进入规划前的模式。
         await runtime.command("/bypass")
         assert runtime.getMode() == "bypassPermissions"
         await runtime.command("/yolo")

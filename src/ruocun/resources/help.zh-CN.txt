@@ -63,7 +63,7 @@
 账户写入确认后生效；删除当前账户沿用原连接，需手动切换或重启采用新配置。
 /model在TTY选择模型，带模型ID切换；官方端点按provider目录，自定义网关可选返回的模型。
 /lang [zh|en]切换并保存语言；/theme切换本次会话主题。
-Shift+Tab 在空闲时切换「智能批准」和「全权放行」，运行中会提示等本轮结束后再按。
+Shift+Tab 在空闲时轮换人工审批、智能批准、全权放行和只读规划，运行中会提示等本轮结束后再按。
 /Config查看当前配置状态，不调用模型；Config工具读取项目/用户设置、写入原生用户设置。
 权限模式和检查点按启动时机读取；Config保存不代表即时重载，theme仍由/theme临时切换。
 Alt+V显式读取Windows剪贴板附图，或输入工作区@图片路径；图片仍受所选模型能力限制。
@@ -82,8 +82,8 @@ Alt+V显式读取Windows剪贴板附图，或输入工作区@图片路径；图�
 压缩采用近期原文保留、工具正文裁剪与旧摘要重整；摘要/裁剪标记可用只读ArchiveRead回查。
 ruocun --cwd <原工作区> --upgrade-session <ID>：先停止使用旧会话的进程，再显式备份并离线升级。
 /mcp 列出服务；reconnect <名>、toggle <名> [on|off]、add <名> <命令> [参数…] 管理连接。
-/mode 查询；/mode <auto|default|全权放行> 切换，yolo/bypass/bypassPermissions为全权放行别名。
-/plan 切换只读规划（不经 /mode plan）；/permissions [list] 查看规则。
+/mode 在空闲交互终端打开四模式菜单；/mode <auto|default|全权放行|plan> 切换，yolo/bypass/bypassPermissions为全权放行别名。
+/plan 切换只读规划；/mode plan 也可进入；/permissions [list] 查看规则。
 /permissions add|remove <allow|ask|deny> <规则> 管理规则；托管及显式兼容来源只读。
 ruocun trust [--cwd 目录] 明确信任项目配置，不连接模型；显式兼容来源保持只读。
 ruocun Skill add <本地路径|Git地址> [--user|--project] 安装完整Skills资源，不连接模型。
@@ -104,7 +104,7 @@ Windows 已分离后台Shell沿用启动时的执行方式，/tasks 显示实际
 EnterPlanMode/ExitPlanMode按需加载；plan限制普通文件写入与命令执行，记忆工具按权限运行。
 Read支持png/jpg/gif/webp，图片需所选模型支持视觉；图片结果随会话保存。
 一次性提示词模式首批工具需包含TodoWrite；恢复既有会话沿已保存状态继续。
-权限按分层deny/ask/allow及有效模式裁决；auto分类器两阶段判断，失败或熔断后转真实TTY人工确认。
+权限按分层deny/ask/allow及有效模式裁决；auto分类器两阶段判断；明确拒绝返回原因，服务故障仅在交互会话转单次人工确认。
 Windows账户解析支持系统凭据keyRef，失败状态在同次查询后准确显示。
 安全工具批最多8路并行，写入和命令执行独占，工具结果按模型调用原序返回。
 headless和pipe不把输入的y当真人批准；规则未放行且需要审批的调用会拒绝。
@@ -130,3 +130,5 @@ Windows 使用微软 MXC（RUOCUN_MXC_EXEC 可指定固定版本路径），Linu
 环境开关使用 RUOCUN_ 前缀。MAX_BUDGET默认提醒，MAX_BUDGET_HARD=1才硬停；
 MAX_TURNS可设回合工具轮数上限；默认不限制。失败后已确认工具不会自动重放。
 会话在 ~/.ruocun/sessions 下按工作目录隔离保存；历史分模型费用不保证完整。
+
+/permissions add deny Action(git.push) 禁止 PushBranch 和可识别的 Shell 推送。单独禁用专用工具可使用 deny PushBranch。

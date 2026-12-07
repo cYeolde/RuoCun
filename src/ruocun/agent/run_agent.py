@@ -29,7 +29,7 @@ from ..memory.project_projection import filter_projection
 from ..obs.backend import observationScope, spanScope
 from ..obs.wrap import wrapRequest
 from ..permissions.runtime import PermissionRuntime
-from ..permissions.settings import PermissionMode
+from ..permissions.settings import PermissionMode, narrowMode
 from ..session.contract import (
     ArchiveImport,
     ArchiveRewrite,
@@ -94,7 +94,7 @@ def buildAgentRegistry(
                              and (not is_async or tool.name in _BACKGROUND_TOOLS)
                              and (tool.name in memory_tools or (tool.name not in definition.disallowed_tools
                                   and (allowed is None or allowed == ("*",) or tool.name in allowed)))
-                             and (not plan or (tool.capability not in {"write", "exec"}
+                             and (not plan or (tool.capability not in {"write", "exec", "network"}
                                               and not tool.name.startswith("mcp__"))))
 
 
@@ -224,16 +224,14 @@ class _AgentJournal:
 
 
 def _child_permission(parent_mode: PermissionMode, requested: str | None, definition: AgentDefinition) -> PermissionMode:
-    selected = requested if requested is not None else definition.permission_mode
-    if selected not in {None, "normal", "plan", "auto", "default", "bypassPermissions"}:
-        raise AgentFailure(f"代理权限模式无效: {selected}。")
-    if parent_mode == "plan" or selected == "plan":
-        return "plan"
-    if selected in {None, "normal", "bypassPermissions"}:
-        return parent_mode
-    if parent_mode == "default":
-        return "default"
-    return "auto" if selected == "auto" else "default"
+    mode = parent_mode
+    for selected in (definition.permission_mode, requested):
+        if selected in {None, "normal"}:
+            continue
+        if selected not in {"plan", "auto", "default", "bypassPermissions"}:
+            raise AgentFailure(f"代理权限模式无效: {selected}。")
+        mode = narrowMode(mode, cast(PermissionMode, selected))
+    return mode
 
 
 def _system_prompt(
@@ -264,7 +262,7 @@ class PreparedAgentRun:
     parent_mode: PermissionMode
     env: Mapping[str, str]
     reasoning_effort: str
-    requested_mode: Literal["normal", "plan"] | None
+    requested_mode: Literal["normal", "plan", "default", "auto"] | None
     parent_permissions: PermissionRuntime
     exact_tools: ToolSnapshot | None = None
     is_async: bool = False
@@ -335,7 +333,7 @@ def prepareAgentRun(
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,
                         sendToTask=None, resumeAgent=None, messageParent=None,
                         archiveRead=None,
-                        setMode=None if mode == "plan" else permit.setMode, askChoice=None,
+                        setMode=None if mode == "plan" else permit.setMode, planExitMode=permit.planExitMode, askChoice=None,
                         requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
                         approveExternalRead=permit.approveExternalRead, approveExternalWrite=permit.approveExternalWrite,
                         onFileWritten=permit.recordFileWrite,
