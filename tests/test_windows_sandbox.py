@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 from dataclasses import replace
@@ -366,11 +365,11 @@ def test_bash_returns_known_rejection_when_mxc_cannot_apply_its_request(backend,
     environment["RUOCUN_MXC_EXEC"] = options["executable"]
     original = replace(original, environment=tuple(sorted(environment.items())))
 
-    def refuse_probe(argv, **kwargs):
+    def refuse_probe(argv, *args, **kwargs):
         assert argv[1] == "--probe" and Path(argv[2]).is_file()
-        return subprocess.CompletedProcess(argv, 1)
+        return b"", b"", 1, False, False
 
-    monkeypatch.setattr(subprocess, "run", refuse_probe)
+    monkeypatch.setattr(process_tree, "run_managed", refuse_probe)
     ctx = ToolContext(original.cwd, getShellPlan=lambda *_: original, sandboxEnabled=True)
     with pytest.raises(ToolRejected, match="MXC.*命令未执行"):
         asyncio.run(execShellTool.handler({"command": original.command}, ctx))
@@ -384,8 +383,10 @@ def test_real_start_frame_is_consumed_before_recording_output(backend, monkeypat
     marker, _ = markers
     started: list[str] = []
 
-    def launch(*args, stdoutFilter, onChunk, **kwargs):
+    def launch(argv, *args, stdoutFilter, onChunk, **kwargs):
         assert not started
+        if argv[1] == "--probe":
+            return b"", b"", 0, False, False
         assert stdoutFilter(marker[:8]) == b""
         assert not started
         stdout = stdoutFilter(marker[8:] + b"workload output\r\n")
@@ -394,10 +395,27 @@ def test_real_start_frame_is_consumed_before_recording_output(backend, monkeypat
         return stdout, b"", 7, False, False
 
     monkeypatch.setattr(process_tree, "run_managed", launch)
-    monkeypatch.setattr(subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0))
     result = run_foreground_plan(wrapped, threading.Event(), onStarted=lambda: started.append("started"))
     assert result.code == 7 and result.stdout.strip() == "workload output"
     assert result.stdoutRaw == b"workload output\r\n"
+    assert not Path(wrapped.argv[1]).exists()
+
+
+def test_canceling_an_ordinary_mxc_probe_never_launches_the_workload(backend, monkeypatch):
+    options, plan = backend
+    wrapped = sandbox.windowsSandboxExecutionPlan(plan, **options)
+    cancellation = threading.Event()
+    stages = []
+
+    def cancel_probe(argv, cwd, env, signal, *args, **kwargs):
+        stages.append(argv[1])
+        cancellation.set()
+        assert signal.is_set()
+        return b"", b"", 1, True, False
+
+    monkeypatch.setattr(process_tree, "run_managed", cancel_probe)
+    result = run_foreground_plan(wrapped, cancellation)
+    assert stages == ["--probe"] and result.aborted and not result.timedOut
     assert not Path(wrapped.argv[1]).exists()
 
 
