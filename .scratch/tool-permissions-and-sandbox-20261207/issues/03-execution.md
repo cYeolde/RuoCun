@@ -2,7 +2,7 @@
 
 Type: task
 
-Status: in-review
+Status: awaiting-user
 
 Blocked by: none
 
@@ -27,3 +27,5 @@ mode-dir-red 记录了原逐次人工路径与四模式的差异，mode-dir-gree
 真实 Windows MXC 合成验收的记录位于 `tool-permissions-qa/retry-state/raw`。试验 `retry-capture-target` 的操作系统审计只有两项无关事件，未提供目标文件拒绝，故不能用审计事件数触发重试。`retry-red` 暴露原注册工具缺少输出契约，`retry-green-1` 验证生成器在沙箱内零次启动、独立获准后在宿主启动一次并写出报告，下一条命令回到沙箱。`retry-journal` 验证真实独立 runner 为拒绝、宿主执行和随后普通命令分别保留运行记录。`retry-declined-red/green` 核对先前拒绝的目录不会经新请求获得写入权。
 
 综合复验 retry-integration-green 共 58 项通过，涵盖四种模式、任务和参数变更、后端缺失、普通测试失败和既有目录授权。retry-batch-entry 另从实际工具批处理入口验证报告交付后原目标再次空闲时，旧凭据仍不能重放。
+
+用户确认三种原生后端均按当前模式独立审批一次宿主请求。Linux 与 macOS 复用 Windows 的审批入口，在原生沙箱确认用户程序未启动、目标位于可写范围外、宿主仍有创建权、父目录身份与新文件名未变化后接受新请求。工具批处理用例检查 Default 向用户询问，Auto 单独同意与拒绝，全权遵守硬性约束，Plan 拒绝。每次运行记录生成器实际启动次数、报告内容和后续命令在沙箱中的文件结果。[原生验收用例](../../../tests/test_posix_shell_output.py)

@@ -1,10 +1,12 @@
 # 若存工具权限与跨平台 Shell 沙箱规格
 
-Status: ready-for-agent
+Status: awaiting-user
 
 基线版本：RuoCun v2.4.2（`cf995437cb3e0e66de33f19ff56743dea75dd168`）
 
 设计及验收入口确认日期：2026-12-07
+
+用户确认 Windows、Linux 和 macOS 原生后端使用相同的单次宿主审批规则。前台报告导出通过结构化的 `stdoutFile` 取得可核实的启动前拒绝证据。平台验收与产品体验分别记录在任务票。
 
 跟踪：[实施与验收任务票](issues/01-permissions-and-sandbox.md)
 
@@ -119,5 +121,5 @@ v2.4.2 已有权限规则、工具自检、两阶段 AI 分类器和三个原生
 
 - 正式版本用于对照现状，本规格描述后续目标。[v2.4.2 发布](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [权限裁决](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/src/ruocun/permissions/gate.py) · [受管 Shell 入口](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/src/ruocun/tools/sandbox.py)
 - 历史决定 ADR-0022、ADR-0023 记录了可选和强制沙箱的不同阶段。本规格调整会话默认值、额外目录的授权范围及单次宿主执行行为，保留后端不可用时拒绝启动的原则。[可选 Shell 沙箱历史规格](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/.scratch/optional-shell-sandbox-20261126/spec.md) · [v2.4.2 Windows 沙箱边界](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/docs/windows-sandbox.md)
-- 验收沿用项目已有测试语义。MCP 审批处理的是调用前授权，远端结果未知时仍沿用已有的不自动重放决定。[ADR-0009](../../docs/adr/0009-source-test-baseline.md) · [ADR-0003](../../docs/adr/0003-mcp-unknown-outcome-no-replay.md)
+- 验收沿用项目已有测试语义。MCP 审批处理的是调用前授权，远端结果未知时沿用项目已有的不自动重放决定。[本次架构记录](../../docs/adr/0025-tool-permissions-and-sandbox.md)
 - 可复用的验收先例。[工具授权范围](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/tests/test_scoped_tool_permissions.py) · [权限运行时](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/tests/test_n1_permissions_runtime.py) · [Windows 原生及 WSL2 条件测试](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/tests/test_windows_sandbox.py) · [POSIX 后端行为检查](https://github.com/hmmgotit/RuoCun/blob/v2.4.2/.github/ci/posix_design.py)

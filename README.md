@@ -86,7 +86,7 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 ## 工具审批与 Shell 沙箱
 
-本分支首次启动使用 Auto，受管 Shell 在当前用户的宿主环境运行。已有的用户级 Default 设置继续生效。`/mode` 可切换 Default（人工审批）、Auto（AI 审批）、全权放行和 Plan（只读规划）。用 `/plan` 进入规划，批准方案时会显示恢复的执行模式。工具与动作的显式 deny 在四种模式都生效。例如可用 `/permissions add deny Action(git.push)` 禁止专用推送工具和能够识别的 Shell 推送。
+本分支首次启动使用 Auto，受管 Shell 在当前用户的宿主环境运行。已有的用户级 Default 和受信项目的 Default 设置继续生效。`/mode` 可切换 Default（人工审批）、Auto（AI 审批）、全权放行和 Plan（只读规划）。用 `/plan` 进入规划，批准方案时会显示恢复的执行模式。工具与动作的显式 deny 在四种模式都生效。例如可用 `/permissions add deny Action(git.push)` 禁止专用推送工具和能够识别的 Shell 推送。
 
 用 `--sandbox` 启动时启用系统沙箱，或在会话中用 `/sandbox on`、`/sandbox off` 切换。`/sandbox` 查看当前状态。权限模式和沙箱开关分别保存于当前会话的运行状态。项目规则扩大免审范围后，用 `/permissions review` 查看具体变更，再输入显示的批量认可命令。[权限与沙箱规格](.scratch/tool-permissions-and-sandbox-20261207/spec.md)
 
@@ -105,6 +105,8 @@ py -3.11 -m venv .venv
 ```
 
 启用沙箱后，Windows 原生命令使用 Microsoft MXC，Linux 使用 Bubblewrap，macOS 使用 Seatbelt。Windows 上显式选用 Linux 测试环境时，前台 Bash 可在 WSL2 内使用 Bubblewrap。所选后端不可用时，本条命令停止并报告原因。[Windows 沙箱与本地服务测试](docs/windows-sandbox.md)
+
+三个原生后端都支持前台报告导出。例如用 `stdoutFile` 指定报告的新文件路径后，若系统沙箱在生成器启动前拒绝创建该文件，可以为原命令单独申请一次宿主执行。Default 询问用户，Auto 按宿主权限重新审批，全权放行遵守硬性限制，Plan 阻止执行。下一条命令继续使用原沙箱设置。[报告导出与审批条件](docs/windows-sandbox.md#将报告直接写入新文件)
 
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 

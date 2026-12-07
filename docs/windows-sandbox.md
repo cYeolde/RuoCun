@@ -39,7 +39,7 @@ Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sa
 
 ## 将报告直接写入新文件
 
-Windows 原生前台 Bash 可通过 `stdoutFile` 把标准输出连到一个新的绝对路径。例如，命令 `python report.py` 负责生成报告，`stdoutFile` 指定已有目录中的 `D:\Reports\result.json`。程序的诊断仍通过标准错误返回。
+Windows、Linux 和 macOS 的原生前台 Bash 可通过 `stdoutFile` 把标准输出连到一个新的绝对路径。例如，命令 `python report.py` 负责生成报告，`stdoutFile` 指定已有目录中的 `D:\Reports\result.json`。在 Linux 或 macOS 上填写本机的绝对路径。程序的诊断仍通过标准错误返回。此参数适用于 `shell="native"`。
 
 若原生沙箱拒绝创建目标文件，且若存确认生成器还没有启动，工具结果会给出本次拒绝原因和 `hostRetry` 凭据。保留原参数并附上该凭据即可申请单次宿主执行。审批会说明任务、工作目录、命令和输出文件。Default 交给用户，Auto 审查本次宿主调用，全权放行仍须通过硬性检查，Plan 阻止执行。凭据仅在当前任务内有效，下一条普通命令继续使用原沙箱设置。
 

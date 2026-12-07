@@ -2,7 +2,7 @@
 
 Type: task
 
-Status: claimed
+Status: awaiting-user
 
 Blocked by: 02-approval.md, 03-execution.md, 04-backends.md, 05-config.md
 
@@ -18,7 +18,16 @@ Blocked by: 02-approval.md, 03-execution.md, 04-backends.md, 05-config.md
 
 ## 验证证据
 
-规格与验收入口已确认。实现状态：待实施。自动测试：待运行。用户体验验收：pending。
+实现位于 `codex/tool-permissions-integration`，以正式 v2.4.2 为基线。用户确认由四种模式独立处理一次宿主请求。注册工具的审批和原生子进程的文件、网络效果均已单独核验。
+
+| 验收入口 | 已验证的行为 |
+| --- | --- |
+| 工具调用与会话 | Default、Auto、全权放行及 Plan，显式 deny/ask、动作规则、MCP 逐次审批、子代理权限收窄、项目规则认可及已有 Default 的迁移。[审批记录](02-approval.md) · [项目与会话](05-config.md) |
+| 前台和后台命令 | 工作区与启动目录、单次和任务目录授权、独立后台授权、进程回收、调用时限和单次宿主审批。[执行记录](03-execution.md) |
+| 原生沙箱 | Windows MXC、Linux Bubblewrap、macOS Seatbelt 的文件与网络边界。Windows 发起的 WSL2 路线另有实测。私有 TCP 回环适用于 Linux 和显式 WSL2。MXC 与 Seatbelt 在启动前报告能力限制。[平台记录](04-backends.md) |
+| 终端 | 使用安装后的 Windows wheel，在真实 Windows Terminal 的两种窗口尺寸切换沙箱及 Plan，退出 Plan 后恢复 Default。[终端记录](05-config.md) |
+
+Linux 和 macOS 验收运行的是源码适配器及已注册工具。可安装的 wheel 面向 Windows x64 / CPython 3.11。Auto 的允许、拒绝和服务故障使用受控模型响应，人工体验验收为 pending。
 
 ## Comments
 
