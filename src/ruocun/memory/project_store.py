@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS mutation_receipts (
 
 _CONTENT_SIZE = "length(CAST(text||condition||source AS BLOB))"
 _EXPIRE_UNUSED_AFTER = 30 * 86400
+_RULE_CORRECTIONS = """CREATE TABLE IF NOT EXISTS project_rule_corrections (
+    owner TEXT, source_id TEXT, record TEXT, version INTEGER, corrected_at INTEGER,
+    PRIMARY KEY(owner, source_id)
+)"""
 
 
 def _discard_vector(conn: sqlite3.Connection, identity: str) -> None:
@@ -338,7 +342,7 @@ class ProjectMemory:
         if not self.enabled or not text.strip() or len(text) > 4096 or findSecrets(text):
             return False
         with self._connection(write=True) as conn:
-            row = conn.execute("SELECT version,condition FROM records WHERE id=? AND owner=? AND active=1",
+            row = conn.execute("SELECT version,condition,source_id FROM records WHERE id=? AND owner=? AND active=1",
                                (identity, self._key)).fetchone()
             if row is None or (expected_version is not None and expected_version != row[0]):
                 return False
@@ -347,6 +351,9 @@ class ProjectMemory:
             # 明确更正来自当前用户。先前技术结论的源码指纹不能为新正文背书。
             conn.execute("UPDATE records SET text=?, kind='rule', source='user_stated', source_hash='',"
                          "version=version+1, last_used=? WHERE id=?", (text, int(time.time()), identity))
+            conn.execute(_RULE_CORRECTIONS)
+            conn.execute("INSERT OR REPLACE INTO project_rule_corrections VALUES(?,?,?,?,?)",
+                         (self._key, row["source_id"], identity, row["version"] + 1, int(time.time())))
             _discard_vector(conn, identity)
             if operation_id:
                 conn.execute("INSERT INTO mutation_receipts VALUES(?,?)", (operation_id, identity))
