@@ -2,10 +2,21 @@
 
 Type: task
 
-Status: ready-for-agent
+Status: awaiting-user
+
+负责人：`codex/tool-permissions-backends`，起点 `d7654abf`。从真实子进程观察文件读写、启动目录和连接结果。
 
 Blocked by: none
 
 [规格及验收表](../spec.md)。项目根与启动目录、平台额外目录、凭据和私有回环。
 
-自动证据：待实施。用户体验验收：pending。
+## 实施与证据
+
+- `ShellExecutionPlan` 固定项目根、实际 cwd、已批准的额外目录和私有回环选择。MXC、Seatbelt 和 Bubblewrap 使用项目根及已批准目录构建写策略，扫描每个写根的原有凭据和生效规则。WSL2 使用 `/workspace` 与按请求顺序排列的 `/grants/N`。
+- 同次运行私有 TCP 通过 Bubblewrap 独立网络命名空间提供。普通模式额外限制创建套接字；显式私有回环只允许 IPv4/IPv6。MXC 和 Seatbelt 对显式私有回环在启动前返回各自的能力限制。
+- 新的真实子进程用例首先在两个 Windows 入口因缺少项目根字段而失败。修复后证实二者从 `server` 写同级 `client` 及唯一获批的区外目录成功。凭据与自定义规则保持隐藏且不可写，未获批的相邻目录保持原样。新增默认 TCP 用例揭示 WSL2 仍可连接本次服务，安装继承型网络过滤器后，新用例通过。
+- Windows 11 + 固定 MXC 1.1.0，以及 Windows 显式 WSL2 + Ubuntu 24.04 + 固定 Bubblewrap 上运行 `tests/test_shell_backend_boundaries.py`，共 9 项通过。MXC 拒绝访问测试前已实际连通的宿主回环和非回环 IPv4 监听。WSL2 显式私有回环仅连接同次运行服务，拒绝宿主回环、另一沙箱服务、宿主非回环受控端点。两条路线分别用真实子进程持续写获批目录，取消后文件大小停止增长。
+- 另从该 WSL2 内核以普通用户、只读系统工具链和固定 Bubblewrap 启动 Linux 原生适配器。Python 3.12.3 实测 4 项通过，2 个仅适用其他平台的用例跳过。该结果与 Windows 发起 WSL2 的入口分开记录。Windows 既有范围回归加本票为 47 项通过，1 个依赖任务 03 接入的新工具参数用例留待集成回归。所改平台源码通过 Ruff 与 mypy。
+- macOS Seatbelt 已接入额外目录、规则遮蔽和私有回环拒绝，并将真实子进程用例接入原生 macOS/Ubuntu CI。当前宿主没有 macOS 系统，本地没有原生 Seatbelt 执行结果。原生边界 CI 遇后端缺失会报错。
+
+用户体验验收：pending。

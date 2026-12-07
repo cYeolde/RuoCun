@@ -98,7 +98,7 @@ en: dict[str, str] = {'onboard.welcome': 'Welcome to RuoCun Code. Set up your mo
  'ui.status.context': 'Context',
  'cmd.model': 'Switch model (Pro/Flash)',
  'cmd.plan': 'Switch to read-only planning',
- 'cmd.mode': 'Switch permission mode (smart/full grant toggle)',
+ 'cmd.mode': 'Choose manual approval, smart approval, full grant or read-only planning',
  'cmd.skills': 'Toggle skills (picker, built-in and third-party)',
  'cmd.init': 'Generate RUOCUN.md from the repository’s commands and conventions',
  'cmd.context': 'Show context usage breakdown',

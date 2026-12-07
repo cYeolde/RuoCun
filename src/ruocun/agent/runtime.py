@@ -1499,8 +1499,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             projectTrusted=onboarding_trust,
             readOnlyRoots=[user_root / "skills", user_root / "plugins"],
         )
-        if long_task:
-            permissions.setGoalMode(True)
         task_directory = sessions_root / selected
         saved_inputs: tuple[AcceptedInput, ...] = ()
         if args.resume and (task_directory / "task-permissions.json").is_file():
@@ -1824,13 +1822,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         permissions.bindAudit(sessions_root / selected, env, redact=conversation.redact)
 
         async def authorize_batch(calls: Sequence[BatchCall]) -> dict[str, bool]:
-            decisions = await permissions.authorizeBatch(calls, executionCwd=Path(ctx.cwd or cwd),
-                                                        workspaceRoot=Path(ctx.executionRoot))
-            if permissions.gate.consumeTripNotice() is not None:
-                output("[智能判定已暂停] 分类器多次拒绝，后续操作转人工确认。")
-            return decisions
+            return await permissions.authorizeBatch(calls, executionCwd=Path(ctx.cwd or cwd),
+                                                    workspaceRoot=Path(ctx.executionRoot))
 
         ctx.setMode = permissions.setMode
+        ctx.planExitMode = permissions.planExitMode
         ctx.approveExternalRead, ctx.approveExternalWrite = permissions.approveExternalRead, permissions.approveExternalWrite
         ctx.onFileWritten = permissions.recordFileWrite
         ctx.getShellPlan = permissions.getShellPlan
@@ -1893,7 +1889,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if definition is None or continuation.previous.kind != "agent":
                 raise ValueError("找不到原代理定义或缺少精确恢复现场，请查看转录后新建任务。")
             requested_mode = saved.get("requestedMode")
-            if requested_mode not in (None, "normal", "plan") or not isinstance(saved.get("workspaceRoot"), str):
+            if requested_mode not in (None, "normal", "plan", "default", "auto") or not isinstance(saved.get("workspaceRoot"), str):
                 raise ValueError("原代理权限或工作区无法核实，未授权继续。")
             try:
                 project = cwd.resolve(strict=True)
@@ -1969,13 +1965,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if conversation.blocked:
                     return t("ui.modeSaveUnconfirmed")
                 previous_mode = permissions.getMode()
-                if previous_mode == "plan":
-                    return t("ui.modePlan")
 
                 async def change_mode() -> None:
-                    # 两种模式复用同一份持久会话，覆盖值仅在当前进程内生效。
                     await conversation.save(session)
-                    mode = "bypassPermissions" if previous_mode == "auto" else "auto"
+                    modes = ("default", "auto", "bypassPermissions", "plan")
+                    mode = modes[(modes.index(previous_mode) + 1) % len(modes)]
                     await permissions.command("/mode " + mode)
                     options["tools"] = api_tools()
 
@@ -2768,7 +2762,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if enabled != long_task:
                     await pause_settled()
                     await persist_goal_mode(enabled)
-                    permissions.setGoalMode(enabled)
                     long_task = enabled
                 if has_target:
                     return False, 0
@@ -3016,10 +3009,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 return True, 0
             if name in {"mode", "plan", "bypass", "yolo", "permissions"}:
                 async with permission_commands:
-                    mutating = permissions.isMutatingCommand(text)
+                    command_text = text
+                    if name == "mode" and not args_text and broker is not None and not active:
+                        choices = {t("mode." + mode): mode for mode in ("default", "auto", "bypassPermissions", "plan")}
+                        selected_mode = await broker.ask_choice(t("cmd.mode"), list(choices))
+                        if selected_mode is None or selected_mode not in choices:
+                            return True, 0
+                        command_text = "/mode " + choices[selected_mode]
+                    mutating = permissions.isMutatingCommand(command_text)
                     if mutating:
                         await pause_settled()
-                    handled = await permissions.command(text)
+                    handled = await permissions.command(command_text)
                     if handled:
                         output(handled)
                     if mutating:

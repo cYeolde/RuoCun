@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 
@@ -100,6 +101,37 @@ def ruleMatches(rule: ParsedRule, identity: CallIdentity) -> bool:
             "/" not in pattern and regexp.search(_utf16Units(value.rsplit("/", 1)[-1])) is not None
         )
     return _glob(specifier).search(_utf16Units(value)) is not None if "*" in specifier else value == specifier
+
+
+def recognizesGitPush(command: str, *, windows: bool) -> bool:
+    """识别静态 Git 子命令。参数中的 push 一词不代表动作。"""
+    lexer = shlex.shlex(command, posix=not windows, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = "" if windows else "#"
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    segment: list[str] = []
+    for token in [*words, ";"]:
+        if not all(char in ";&|()\n" for char in token):
+            segment.append(token.strip('"') if windows else token)
+            continue
+        index = 0
+        while index < len(segment) and (segment[index] in {"command", "env", "&"}
+                                         or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=", segment[index])):
+            index += 1
+        if index < len(segment):
+            program = segment[index].replace("\\", "/").rsplit("/", 1)[-1]
+            if (program.casefold() if windows else program) in {"git", "git.exe"}:
+                index += 1
+                while index < len(segment) and segment[index].startswith("-"):
+                    index += 2 if segment[index] in {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"} else 1
+                if segment[index:index + 1] == ["push"]:
+                    return True
+        segment.clear()
+    return False
 
 
 def splitBashCommands(command: str) -> list[str]:

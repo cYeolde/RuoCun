@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ from typing import Literal, cast
 
 from ..approval.stdin_prompt import makeApprovalPrompt
 from ..approval.store import appendAlwaysApproved, loadAlwaysApproved
-from ..approval.types import ApprovalPrompt, ApprovalRequest
+from ..approval.types import ApprovalPrompt, ApprovalRequest, BatchDecisions
 from ..config.compat import Compatibility, CompatibilitySource, auto_approve
 from ..config.trust import hasProjectConfig, shouldTrustProject
 from ..platform.sandbox_policy import (
@@ -49,7 +50,14 @@ from .engine import (
 from .gate import Classifier, MessageSource, PermissionGate
 from .identity import rememberRule, toCcIdentity
 from .perm_audit import PermAuditSink, PermDecision, createPermAuditSink
-from .rules import CallIdentity, Decision, evaluate, parseRule, ruleMatches
+from .rules import (
+    CallIdentity,
+    Decision,
+    evaluate,
+    parseRule,
+    recognizesGitPush,
+    ruleMatches,
+)
 from .secrets import redactSecrets
 from .settings import (
     PermissionMode,
@@ -60,12 +68,14 @@ from .settings import (
     emptyPermissions,
     enterpriseSettingsPath,
     mergePermissions,
+    narrowMode,
     parseSettings,
     removeRule,
 )
 from .task_scope import FileEffect, TaskScope, networkEffect
 from .task_scope import canonical as _canonical
 
+_GIT_PUSH: CallIdentity = {"ccTool": "Action", "value": "git.push"}
 _KINDS: tuple[RuleKind, ...] = ("allow", "ask", "deny")
 
 
@@ -110,7 +120,7 @@ def isMutatingCommand(text: str) -> bool:
     if parts[0] in ("/plan", "/bypass", "/yolo"):
         return True
     if parts[0] == "/mode":
-        return len(parts) > 1 and parts[1] in ("auto", "default", "yolo", "bypass", "bypassPermissions", "全权放行")
+        return len(parts) > 1 and parts[1] in ("auto", "default", "plan", "yolo", "bypass", "bypassPermissions", "全权放行")
     return (parts[0] == "/permissions" and len(parts) > 3
             and parts[1] in ("add", "remove") and parts[2] in ("allow", "ask", "deny"))
 
@@ -164,6 +174,9 @@ class PermissionRuntime:
         self._interactiveRules = emptyPermissions()
         self._ruleOwners: dict[str, _Tier] = {}
         self._override: PermissionMode | None = None
+        self._planReturn: PermissionMode = "auto"
+        self._parent: PermissionRuntime | None = None
+        self._ceiling: PermissionMode = "bypassPermissions"
         self._yolo = yolo
         self._prompt, self._interactive = prompt, interactive
         self._readOnlyRoots = tuple(readOnlyRoots)
@@ -181,20 +194,10 @@ class PermissionRuntime:
         self._shellPlans: ContextVar[Mapping[tuple[str, str], ShellExecutionPlan]] = ContextVar("shell_plans", default=MappingProxyType({}))
         self._approvedShellPlans: ContextVar[Mapping[tuple[str, str], ShellExecutionPlan]] = ContextVar("approved_shell_plans", default=MappingProxyType({}))
         self.gate = PermissionGate(self.getMode, self.getRules, prompt, self._remember, self._sessionAllow.append,
-                                   canClassify=self._canClassify)
+                                   canClassify=self._canClassify, interactive=self._interactive)
 
-    def _canClassify(self, name: str, raw: str) -> bool:
-        if not self._task.active or not self._task.input_id:
-            return False
-        if name not in {"Bash", "Monitor"}:
-            return True
-        try:
-            args = json.loads(raw)
-            command = args["command"]
-        except (ValueError, KeyError, TypeError):
-            return False
-        plan = self._shellPlans.get().get((args.get("shell", "native"), command))
-        return plan is not None and plan.analysis.known
+    def _canClassify(self, _name: str, _raw: str) -> bool:
+        return self._task.active and bool(self._task.input_id)
 
     def getLinuxShellPlan(self, command: str, cwd: str) -> ShellExecutionPlan:
         return self.getShellPlan(command, cwd, "linux")
@@ -246,15 +249,15 @@ class PermissionRuntime:
             return "deny"
         if mode == "plan":
             return "deny"
-        if not plan.analysis.known:
-            return "ask"
-        if self._dangerousShell(plan):
-            return "ask"
         if mode == "bypassPermissions":
             return "allow"
+        if not plan.analysis.known or self._dangerousShell(plan):
+            return "ask"
         if bound in rules["ask"] or any(ruleMatches(parseRule(rule), identity) for rule in rules["ask"] for identity in identities):
             return "ask"
         if bound in rules["allow"]:
+            return "allow"
+        if evaluate(rules, _GIT_PUSH) == "allow" and self._plainGitPush(plan):
             return "allow"
         # 只有识别了实际命令语法，才使用整条命令的允许规则。
         if any(ruleMatches(parseRule(rule), {"ccTool": "Bash", "value": plan.command}) for rule in rules["allow"]):
@@ -267,6 +270,20 @@ class PermissionRuntime:
             if _under(plan.cwd, [self.cwd]) and plan.isLocalProjectCheck():
                 return "allow"
         return "ask"
+
+    def _plainGitPush(self, plan: ShellExecutionPlan) -> bool:
+        # 动作 allow 仅放行普通的单条推送。复合命令及改变 Git 执行配置的选项另审。
+        if not plan.analysis.known or not re.fullmatch(
+            r"git(?:\.exe)? +push(?: +(?:--dry-run|--porcelain|--set-upstream|-u))*"
+            r"(?: +[a-zA-Z0-9][a-zA-Z0-9._/-]*){0,2}", plan.command.strip(),
+        ):
+            return False
+        if plan.dialect == "cmd":
+            wrappers = plan.analysis.wrappers
+            executable = wrappers[0][7:] if len(wrappers) == 1 and wrappers[0].startswith("native ") else None
+        else:
+            executable = shutil.which("git", path=dict(plan.environment).get("PATH", os.defpath))
+        return bool(executable and not _under(executable, [self.cwd]))
 
     @staticmethod
     def _shellScope(plan: ShellExecutionPlan) -> str:
@@ -458,10 +475,12 @@ class PermissionRuntime:
 
     def forAgent(self, cwd: Path, session: Session, mode: PermissionMode) -> PermissionRuntime:
         """子代理沿用父级规则和审批入口，模式、一次性状态和对话由子代理各自维护。"""
+        mode = narrowMode(self.getMode(), mode)
         child = PermissionRuntime(cwd, session, [], self._prompt, self._interactive,
                                   mode == "bypassPermissions", self._readOnlyRoots,
                                   self._fileApprovals if _canonical(cwd) == _canonical(self.cwd) else set(),
                                   executionEnv=self._executionEnv, sandboxPolicy=self.sandboxPolicy, userRoot=self._userRoot)
+        child._parent, child._ceiling = self, mode
         child._rules = copy.deepcopy(self.getRules())
         child._ruleFiles.update(self._ruleFiles)
         child._task = self._task
@@ -485,26 +504,35 @@ class PermissionRuntime:
     def getMode(self) -> PermissionMode:
         if self.session.mode == "plan":
             return "plan"
-        if self._yolo:
-            return "bypassPermissions"
-        return self._override or self._rules.get("defaultMode", "auto")
+        mode: PermissionMode = "bypassPermissions" if self._yolo else self._override or self._rules.get("defaultMode", "auto")
+        return narrowMode(mode, self._ceiling, self._parent.getMode()) if self._parent else mode
 
     def getRules(self) -> PermissionsConfig:
-        return {**self._rules, "allow": self._rules["allow"] + self._sessionAllow}
+        rules: PermissionsConfig = {**self._rules, "allow": self._rules["allow"] + self._sessionAllow}
+        if self._parent is not None:
+            parent_rules = self._parent.getRules()
+            for kind in ("deny", "ask"):
+                rules[kind] = list(dict.fromkeys([*rules[kind], *parent_rules[kind]]))
+        return rules
+
+    def planExitMode(self) -> PermissionMode:
+        return self._planReturn
 
     def setMode(self, mode: Literal["normal", "plan"]) -> None:
-        self.session.mode = mode
-        if mode == "normal":
-            self._override = None
+        if mode == "plan":
+            if self.getMode() != "plan":
+                self._planReturn = self.getMode()
+            self.session.mode = "plan"
+        elif self.getMode() == "plan":
+            self.setDeckMode(self.planExitMode())
 
     def setDeckMode(self, mode: PermissionMode) -> None:
-        self.session.mode = "plan" if mode == "plan" else "normal"
+        if mode == "plan":
+            self.setMode("plan")
+            return
+        self.session.mode = "normal"
         self._yolo = mode == "bypassPermissions"
-        self._override = mode if mode in {"default", "auto"} else None
-
-    def setGoalMode(self, enabled: bool) -> None:
-        if not self._yolo and (not enabled or self.session.mode != "plan"):
-            self._override = "auto" if enabled else None
+        self._override = mode
 
     @staticmethod
     def isMutatingCommand(text: str) -> bool:
@@ -518,7 +546,7 @@ class PermissionRuntime:
         task = self._task
         effects: dict[str, FileEffect] = {}
         network_effects: dict[str, str] = {}
-        decisions: dict[str, bool] = {}
+        decisions = BatchDecisions()
         requests: list[ApprovalRequest] = []
         force_human: set[str] = set()
         plans: dict[tuple[str, str], ShellExecutionPlan] = {}
@@ -551,6 +579,12 @@ class PermissionRuntime:
         self._approvedShellPlans.set(MappingProxyType({}))
         for call in calls:
             tool, raw = call.tool, call.raw_args
+            if tool.name == "Config":
+                config_args = json.loads(raw)
+                key = config_args.get("setting", "").split(".")[0]
+                if "value" in config_args and (self.getMode() == "plan" or self._parent and key in {"permissions", "sandbox"}):
+                    decisions[call.call_id] = False
+                    continue
             if call.call_id in unavailable:
                 decisions[call.call_id] = False
                 continue
@@ -586,9 +620,8 @@ class PermissionRuntime:
                     shell_decision = self._shellDecision(plan)
                     if shell_decision == "deny":
                         decision = "deny"
-                    elif self._dangerousShell(plan) or not plan.analysis.known:
+                    elif self.getMode() != "bypassPermissions" and (self._dangerousShell(plan) or not plan.analysis.known):
                         decision = "ask"
-                        force_human.add(call.call_id)
             if (tool.name == "WebSearch" and decision == "ask" and self.getMode() == "auto"
                     and task.active and directlyRequestedSearch(task.original, raw)):
                 identity = toCcIdentity(tool.name, raw)
@@ -597,13 +630,15 @@ class PermissionRuntime:
             if tool.name == "PushBranch" and decision != "deny":
                 identity = toCcIdentity(tool.name, raw)
                 configured = evaluate(self.getRules(), identity) if identity else None
+                if configured is None and evaluate(self.getRules(), _GIT_PUSH) == "allow":
+                    configured = "allow"
+                    decision = "allow"
                 push = json.loads(raw)
                 direct = self._requestedPush == (task.input_id, push)
                 if direct and task.active and self.getMode() == "auto" and configured is None:
                     decision = "allow"
-                elif configured != "allow" or "expectedRemoteCommit" in push:
+                elif self.getMode() != "bypassPermissions" and (configured != "allow" or "expectedRemoteCommit" in push):
                     decision = "ask"
-                    force_human.add(call.call_id)
             hook = call.hook_decision
             rules = self.getRules()
             identity = toCcIdentity(tool.name, raw) or {"ccTool": tool.name, "value": ""}
@@ -611,6 +646,10 @@ class PermissionRuntime:
             if plan is not None:
                 identities += [{"ccTool": "Bash", "value": part}
                                for part in (*plan.analysis.commands, plan.command)]
+            if tool.name == "PushBranch" or plan is not None and any(
+                recognizesGitPush(part, windows=plan.dialect == "cmd") for part in plan.analysis.commands
+            ):
+                identities.append(_GIT_PUSH)
             exact = rememberRule(tool.name, raw, tool.approvalScope) if tool.name.startswith("mcp__") else None
 
             def matches(entries: list[str]) -> bool:
@@ -619,14 +658,12 @@ class PermissionRuntime:
 
             if hook == "deny" or matches(rules["deny"]):
                 decision = "deny"
-            elif decision != "deny" and (hook == "ask" or matches(rules["ask"])):
+            elif decision != "deny" and self.getMode() != "bypassPermissions" and (hook == "ask" or matches(rules["ask"])):
                 decision = "ask"
                 force_human.add(call.call_id)
             credential = requiresCredentialApproval(tool.name, raw, executionCwd or self.cwd)
-            if credential and decision != "deny":
+            if credential and decision != "deny" and self.getMode() != "bypassPermissions":
                 decision = "ask"
-                force_human.add(call.call_id)
-            if tool.name.startswith("mcp__") and tool.approvalScope is None:
                 force_human.add(call.call_id)
             if decision != "ask":
                 decisions[call.call_id] = decision == "allow"
@@ -663,9 +700,10 @@ class PermissionRuntime:
         if requests:
             answers = await self.gate.requestBatch(requests, forceHuman=force_human, current=current)
             decisions.update((request["id"], answers.get(request["id"], False)) for request in requests)
+            decisions.reasons.update({key: redactSecrets(self._redact(reason)) for key, reason in answers.reasons.items()})
             if self._interactive and task.input_id and task.active:
-                refused = {effects[key] for key in asked if key in effects and not decisions[key]}
-                refused_network = {network_effects[key] for key in asked if key in network_effects and not decisions[key]}
+                refused = {effects[key] for key in asked if key in effects and not decisions[key] and self.gate.lastApprovalSource(key) == "human"}
+                refused_network = {network_effects[key] for key in asked if key in network_effects and not decisions[key] and self.gate.lastApprovalSource(key) == "human"}
                 if refused or refused_network:
                     task.denials.update(refused)
                     task.network_denials.update(refused_network)
@@ -716,7 +754,7 @@ class PermissionRuntime:
             return False
         once = (grants.write if write else grants.read) if grants is not None else None
         key = _canonical(absolute)
-        if write and self._controlFile(key):
+        if write and (self.getMode() == "plan" or self._controlFile(key)):
             return False
         task = self._task
         scoped = task.decision(key, write, claim=True)
@@ -726,7 +764,7 @@ class PermissionRuntime:
             return True
         entry = ("file-write:" if write else "file-read:") + key
         extra = [Path(os.path.abspath(self.cwd / path)) for path in self._rules["additionalDirectories"]]
-        if self._yolo or entry in self._fileApprovals or (once is not None and key in once) or _under(absolute, extra):
+        if self.getMode() == "bypassPermissions" or entry in self._fileApprovals or (once is not None and key in once) or _under(absolute, extra):
             return True
         if not write and _under(absolute, self._readOnlyRoots, includeRoot=False):
             return True
@@ -867,29 +905,23 @@ class PermissionRuntime:
             return None
         name = parts[0]
         if name == "/plan":
-            self.session.mode = "normal" if self.session.mode == "plan" else "plan"
-            return "已进入 plan 模式(只读+提方案)" if self.session.mode == "plan" else "已回到 normal 模式"
+            self.setMode("normal" if self.getMode() == "plan" else "plan")
+            return f"当前权限模式为 {self.getMode()}。"
         if name in ("/bypass", "/yolo"):
-            if self._yolo:
-                self._yolo, self._override = False, None
-                return "全权放行已关闭:恢复智能判定审批。"
-            self.session.mode, self._yolo, self._override = "normal", True, None
-            return "⚡ 全权放行:免审批已开启(权限全交出去,deny 规则与危险命令仍拦)。慎用。"
+            self.setDeckMode("auto" if self.getMode() == "bypassPermissions" else "bypassPermissions")
+            return f"当前权限模式为 {self.getMode()}。"
         if name == "/mode":
             arg = parts[1] if len(parts) > 1 else ""
+            choices = "default（人工审批）、auto（自动审批）、全权放行、plan（只读规划）"
             if not arg:
-                mode = "全权放行" if self.getMode() == "bypassPermissions" else "智能判定" if self.getMode() == "auto" else self.getMode()
-                return f"当前权限模式:{mode}。可用 /mode <auto|全权放行|default>；plan 只读规划用 /plan 进入。auto 按配置使用分类器，分类失败转人工审批。"
-            if arg == "plan":
-                return 'plan 是只读规划权限模式,不经 /mode 切换——用 /plan(会话只读)或 settings.defaultMode = "plan"/`--permission-mode plan` 进入。'
-            if arg in ("yolo", "bypass", "bypassPermissions", "全权放行"):
-                self.session.mode, self._yolo, self._override = "normal", True, None
-                return "⚡ 全权放行:免审批已开启(权限全交出去,deny 规则与危险命令仍拦)。慎用。"
-            if arg in ("default", "auto"):
-                self.session.mode, self._yolo = "normal", False
-                self._override = cast(PermissionMode, arg)
-                return "⊙ 智能判定:只读命令/工作区内编辑自动放行；其余由分类器判定，失败转人工审批；deny 规则/危险命令仍拦。" if arg == "auto" else "权限模式已设为 default(写/执行前询问)"
-            return f"未知模式:{arg}(可选 auto / 全权放行 / default)"
+                return f"当前权限模式为 {self.getMode()}。使用 /mode 选择 {choices}。"
+            if arg in {"yolo", "bypass", "bypassPermissions", "全权放行"}:
+                self.setDeckMode("bypassPermissions")
+            elif arg in {"default", "auto", "plan"}:
+                self.setDeckMode(cast(PermissionMode, arg))
+            else:
+                return f"未知模式 {arg}。可选 {choices}。"
+            return f"当前权限模式为 {self.getMode()}。"
         if name != "/permissions":
             return None
         sub = parts[1] if len(parts) > 1 else "list"
