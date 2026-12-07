@@ -44,12 +44,12 @@ def main() -> int:
                    "! (printf outside > ../blocked.txt) 2>/dev/null")
         plan = buildShellPlan(command, str(workspace), environ={"HOME": tmp, "PATH": "/usr/bin:/bin",
                                                                "SYNTHETIC_API_KEY": "fixture"})
-        context = ToolContext(str(workspace))
+        context = ToolContext(str(workspace), sandboxEnabled=True)
         if "error" in sandboxSpawn(command, str(workspace)):
             try:
                 asyncio.run(prepareShellExecutionPlan(plan, context))
             except ToolRejected as error:
-                print(f"System sandbox unavailable; command refused: {error}")
+                raise SystemExit(f"Native acceptance requires a working system sandbox: {error}") from error
             else:
                 raise AssertionError("Shell executed without the selected system backend")
         else:

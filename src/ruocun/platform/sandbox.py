@@ -15,7 +15,11 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
 
-from .sandbox_policy import linuxPrivateInputs, privateWorkspaceInputs
+from .sandbox_policy import (
+    linuxPrivateInputs,
+    privateWorkspaceInputs,
+    sandboxDirectories,
+)
 
 if TYPE_CHECKING:
     from .shell_plan import ShellExecutionPlan
@@ -35,6 +39,46 @@ _MAC_TOOLCHAIN = (
     "/System/Volumes/Preboot/Cryptexes/OS/usr", "/opt/homebrew/bin", "/opt/homebrew/Cellar",
     "/opt/homebrew/opt", "/usr/local/bin", "/usr/local/Cellar", "/usr/local/opt",
 )
+
+# Bubblewrap 为每次命令建立网络命名空间并启动 lo。普通模式禁止创建通信端点，
+# 私有回环仅开放该命名空间的 IPv4/IPv6，避免文件型套接字连接到宿主服务。
+# 父子进程仍可使用继承的管道或匿名 socketpair。
+_LINUX_NETWORK = """\
+import ctypes as c, errno, os, socket, sys
+try:
+    lib = c.CDLL('libseccomp.so.2')
+    lib.seccomp_init.argtypes = [c.c_uint32]
+    lib.seccomp_init.restype = c.c_void_p
+    lib.seccomp_load.argtypes = [c.c_void_p]
+    lib.seccomp_release.argtypes = [c.c_void_p]
+    lib.seccomp_syscall_resolve_name.argtypes = [c.c_char_p]
+    class Arg(c.Structure):
+        _fields_ = [('arg', c.c_uint), ('op', c.c_uint), ('a', c.c_uint64), ('b', c.c_uint64)]
+    lib.seccomp_rule_add_array.argtypes = [c.c_void_p, c.c_uint32, c.c_int, c.c_uint, c.POINTER(Arg)]
+    ctx = lib.seccomp_init(0x7fff0000)  # SCMP_ACT_ALLOW
+    if not ctx:
+        raise RuntimeError()
+    try:
+        rules = [(b'io_uring_setup', None)]
+        if sys.argv[1] == 'loopback':
+            # libseccomp: SCMP_CMP_LT=2, EQ=4, GT=6. Permit only AF_INET and AF_INET6.
+            rules += [(b'socket', Arg(0, 2, socket.AF_INET, 0)), (b'socket', Arg(0, 6, socket.AF_INET6, 0))]
+            rules += [(b'socket', Arg(0, 4, family, 0)) for family in range(socket.AF_INET + 1, socket.AF_INET6)]
+        else:
+            rules.append((b'socket', None))
+        for name, predicate in rules:
+            syscall = lib.seccomp_syscall_resolve_name(name)
+            if syscall < 0 or lib.seccomp_rule_add_array(ctx, 0x50000 | errno.EPERM, syscall,
+                    int(predicate is not None), c.byref(predicate) if predicate is not None else None) != 0:
+                raise RuntimeError()
+        if lib.seccomp_load(ctx) != 0:
+            raise RuntimeError()
+    finally:
+        lib.seccomp_release(ctx)
+except (OSError, RuntimeError, AttributeError):
+    sys.exit('Linux 沙箱无法加载网络隔离策略，命令未执行。')
+os.execv(sys.argv[2], sys.argv[2:])
+"""
 
 
 class SandboxUnavailable(RuntimeError):
@@ -92,8 +136,8 @@ def _mac_temporary(cwd: str) -> str:
     return str(project)
 
 
-def _seatbelt(cwd: str, private_inputs: tuple[Path, ...], temporary: str | None) -> str:
-    writable = (cwd, temporary) if temporary else (cwd,)
+def _seatbelt(roots: tuple[str, ...], private_inputs: tuple[Path, ...], temporary: str | None) -> str:
+    writable = (*roots, temporary) if temporary else roots
     workspace = " ".join(_seatbelt_path(path) for path in writable)
     toolchain = " ".join(_seatbelt_path(path) for path in _MAC_TOOLCHAIN)
     parents = {str(parent) for path in (*_MAC_TOOLCHAIN, *writable) for parent in PurePosixPath(path).parents}
@@ -112,14 +156,17 @@ def _seatbelt(cwd: str, private_inputs: tuple[Path, ...], temporary: str | None)
 
 
 def linuxSandboxArgs(cwd: str, command: str, environ: Mapping[str, str],
-                     private_inputs: list[tuple[str, bool]]) -> list[str]:
+                     private_inputs: list[tuple[str, bool]], *,
+                     mounts: tuple[tuple[str, str], ...] = (), privateLoopback: bool = False) -> list[str]:
     # 从空的挂载命名空间开始，进程表和回环接口也只属于本次运行。
     args = ["--unshare-pid", "--unshare-ipc", "--unshare-net", "--die-with-parent", "--new-session",
             "--cap-drop", "ALL"]
     for path in _LINUX_TOOLCHAIN:
         args.extend(("--ro-bind-try", path, path))
-    args.extend(("--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "--bind", cwd, cwd,
-                 "--chdir", cwd, "--clearenv"))
+    args.extend(("--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"))
+    for source, destination in mounts or ((cwd, cwd),):
+        args.extend(("--bind", source, destination))
+    args.extend(("--chdir", cwd, "--clearenv"))
     for path, directory in private_inputs:
         if directory:
             args.extend(("--tmpfs", path, "--remount-ro", path))
@@ -129,47 +176,66 @@ def linuxSandboxArgs(cwd: str, command: str, environ: Mapping[str, str],
     args.extend(("--remount-ro", "/"))
     for name, value in _posix_environment(environ, "/tmp").items():
         args.extend(("--setenv", name, value))
+    args.extend(("/usr/bin/python3", "-I", "-S", "-c", _LINUX_NETWORK, "loopback" if privateLoopback else "offline"))
     return [*args, "/bin/sh", "-c", command]
 
 
 def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
                  environ: Mapping[str, str] | None = None, platform: str | None = None, temporary: str | None = None,
                  protectedSettings: tuple[str, ...] = (),
+                 workspaceRoot: str | None = None, additionalWriteDirectories: tuple[str, ...] = (),
+                 privateLoopback: bool = False,
                  exists: Callable[[str], bool] = os.path.exists) -> SpawnSpec | SandboxError:
     """为 POSIX 沙箱组装启动参数。Windows 需要完整的原生命令计划。"""
     if disableSandbox:
         return {"error": _BYPASS_ERROR}
     current = sys.platform if platform is None else platform
     shell = ["/bin/sh", "-c", command]
-    if current in ("linux", "darwin"):
-        root = PurePosixPath(cwd)
+    if current == "linux" and current == sys.platform:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None or geteuid() == 0:
+            return {"error": "Linux 项目沙箱要求普通用户，不能以 root 身份启动命令。"}
+    roots = (workspaceRoot or cwd, *additionalWriteDirectories)
+    if (current in ("linux", "darwin") and current == sys.platform
+            and (workspaceRoot is not None or additionalWriteDirectories or Path(cwd).is_dir())):
+        try:
+            roots = tuple(map(str, sandboxDirectories(roots[0], cwd, additionalWriteDirectories, protectedSettings)))
+        except (OSError, ValueError) as error:
+            return {"error": f"无法保护沙箱目录，命令未执行：{error}"}
+    for item in roots if current in ("linux", "darwin") else ():
+        root = PurePosixPath(item)
+        toolchain = _MAC_TOOLCHAIN if current == "darwin" else _LINUX_TOOLCHAIN
         if (not root.is_absolute() or root == root.parent or ".." in root.parts or
                 str(root) in {"/tmp", "/private/tmp", "/var/tmp", "/home", "/Users"} or
+                any(root.is_relative_to(path) or PurePosixPath(path).is_relative_to(root)
+                    for path in (*toolchain, "/etc", "/dev", "/proc", "/sys")) or
                 len(root.parts) == 3 and root.parts[1] == "mnt" and len(root.name) == 1 or
-                any(ord(char) < 32 for char in cwd)):
+                any(ord(char) < 32 for char in item)):
             return {"error": "需要明确的项目目录，不能把系统根或共享临时目录作为沙箱工作区。"}
     if current == "darwin":
         binary = _binary("sandbox-exec", exists)
         if binary is None:
             return {"error": "找不到 sandbox-exec，受管 Shell 命令未执行。"}
-        private_inputs = privateWorkspaceInputs(Path(cwd)) if current == sys.platform else ()
+        if privateLoopback:
+            return {"error": "macOS Seatbelt 不支持同次运行私有回环，命令未执行。"}
+        private_inputs = tuple(p for item in roots for p in privateWorkspaceInputs(Path(item))) if current == sys.platform else ()
         if any(path.is_symlink() for path in private_inputs):
             return {"error": "项目凭据入口包含符号链接，无法冻结遮蔽目标，命令未执行。"}
-        private_inputs += tuple(Path(item) for item in protectedSettings)
-        return {"file": binary, "args": ["-p", _seatbelt(cwd, private_inputs, temporary), *shell]}
+        private_inputs += tuple(Path(item).resolve() for item in protectedSettings)
+        return {"file": binary, "args": ["-p", _seatbelt(roots, private_inputs, temporary), *shell]}
     if current == "linux":
-        geteuid = getattr(os, "geteuid", None)
-        if current == sys.platform and (geteuid is None or geteuid() == 0):
-            return {"error": "Linux 项目沙箱要求普通用户，不能以 root 身份启动命令。"}
         binary = _binary("bwrap", exists)
         if binary is None:
             return {"error": "找不到 bwrap(请装 bubblewrap)，受管 Shell 命令未执行。"}
         try:
-            masks = linuxPrivateInputs(Path(cwd), protectedSettings) if current == sys.platform else {}
+            masks = {path: directory for item in roots for path, directory in
+                     linuxPrivateInputs(Path(item), protectedSettings).items()} if current == sys.platform else {}
         except (ValueError, OSError) as error:
             return {"error": f"无法保护项目凭据或规则文件，命令未执行：{error}"}
         private = [(str(path), directory) for path, directory in masks.items()]
-        return {"file": binary, "args": linuxSandboxArgs(cwd, command, os.environ if environ is None else environ, private)}
+        mounts = tuple((item, item) for item in roots)
+        return {"file": binary, "args": linuxSandboxArgs(cwd, command, os.environ if environ is None else environ,
+                                                        private, mounts=mounts, privateLoopback=privateLoopback)}
     if current == "win32":
         return {"error": "Windows MXC 沙箱需要原生 Shell 执行计划。"}
     return {"error": "当前平台不支持受管 Shell 沙箱，命令未执行。"}
@@ -189,13 +255,18 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False)
             validateWindowsSandbox,
             windowsSandboxExecutionPlan,
         )
+        if plan.privateLoopback:
+            raise SandboxUnavailable("Windows 原生 MXC 尚未验证同次运行私有回环，命令未执行。")
         try:
-            policy = plan.sandbox or createSandboxPolicy(plan.cwd, dict(plan.environment))
+            policy = plan.sandbox or createSandboxPolicy(plan.workspaceRoot or plan.cwd, dict(plan.environment))
             if policy is None:
                 raise SandboxUnavailable("Windows MXC 沙箱缺少执行策略，命令未执行。")
             if plan.sandbox is not None and plan.argv and plan.commandLine is None and canonical(plan.argv[0]) == policy.executable:
                 validateWindowsSandbox(policy.executable)
                 return plan
+            roots = sandboxDirectories(plan.workspaceRoot or policy.writableRoots[0], plan.cwd,
+                                       plan.additionalWriteDirectories or policy.writableRoots[1:], plan.protectedSettings)
+            policy = replace(policy, writableRoots=tuple(map(str, roots)))
             environment = sandboxEnvironment(dict(plan.environment), policy)
             frozen = replace(plan, environment=tuple(sorted(environment.items())), sandbox=policy)
             return windowsSandboxExecutionPlan(
@@ -205,9 +276,10 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False)
             )
         except (OSError, ValueError, WindowsSandboxError) as error:
             raise SandboxUnavailable(f"Windows MXC 沙箱启动准备失败，命令未执行：{error}") from error
-    temporary = _mac_temporary(plan.cwd) if sys.platform == "darwin" else "/tmp"
+    temporary = _mac_temporary(plan.workspaceRoot or plan.cwd) if sys.platform == "darwin" else "/tmp"
     spec = sandboxSpawn(plan.command, plan.cwd, environ=dict(plan.environment), temporary=temporary,
-                        protectedSettings=plan.protectedSettings)
+                        protectedSettings=plan.protectedSettings, workspaceRoot=plan.workspaceRoot or plan.cwd,
+                        additionalWriteDirectories=plan.additionalWriteDirectories, privateLoopback=plan.privateLoopback)
     if "error" in spec:
         raise SandboxUnavailable(spec["error"])
     argv = (spec["file"], *spec["args"])

@@ -10,7 +10,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
-from ..sandbox_policy import linuxPrivateInputs
+from ..sandbox_policy import linuxPrivateInputs, sandboxDirectories
 from ..shell_plan import ShellExecutionPlan
 
 _BWRAP_HASH = "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
@@ -24,7 +24,10 @@ if 'microsoft-standard-wsl2' not in os.uname().release.lower():
     sys.exit('需要 WSL2 内核，命令未执行。')
 if os.geteuid() == 0:
     sys.exit('WSL2 Linux 测试需要普通用户，不能以 root 身份启动命令。')
-args[args.index('--bind') + 1] = os.getcwd()
+for index, arg in enumerate(args[:-3]):
+    if arg == '--bind':
+        args[index + 1] = subprocess.check_output(
+            ['/usr/bin/wslpath', '-u', args[index + 1]], text=True).strip()
 binary = '/usr/bin/bwrap'
 if os.path.isfile(binary):
     for part in ('/usr', '/usr/bin', binary):
@@ -81,11 +84,18 @@ def sandboxWslPlan(plan: ShellExecutionPlan) -> ShellExecutionPlan:
         if registration != plan.wslDistribution:
             raise ValueError("审批后默认 WSL2 发行版已经改变。")
         launcher = _launcher()
-        root = Path(plan.cwd).resolve(strict=True)
-        if not root.is_dir() or root == root.parent or not root.drive.endswith(":"):
-            raise ValueError("WSL2 工作区必须是本地卷上的项目目录。")
-        private = [("/workspace/" + path.relative_to(root).as_posix(), directory)
+        roots = sandboxDirectories(plan.workspaceRoot or plan.cwd, plan.cwd, plan.additionalWriteDirectories,
+                                   plan.protectedSettings)
+        if any(not root.drive.endswith(":") for root in roots):
+            raise ValueError("WSL2 沙箱只接受本地卷上的目录。")
+        mounts = tuple((str(root), "/workspace" if index == 0 else f"/grants/{index}")
+                       for index, root in enumerate(roots))
+        private = [(guest + "/" + path.relative_to(root).as_posix(), directory)
+                   for root, (_, guest) in zip(roots, mounts)
                    for path, directory in linuxPrivateInputs(root, plan.protectedSettings).items()]
+        cwd = Path(plan.cwd).resolve(strict=True)
+        guest_cwd = next(guest + "/" + cwd.relative_to(root).as_posix() for root, (_, guest) in zip(roots, mounts)
+                         if cwd.is_relative_to(root))
         values = dict(plan.environment)
         portable = next((value for key, value in values.items() if key.casefold() == "ruocun_bwrap_exec"), "")
         if portable and (not Path(portable).is_absolute() or not Path(portable).drive.endswith(":")):
@@ -94,9 +104,10 @@ def sandboxWslPlan(plan: ShellExecutionPlan) -> ShellExecutionPlan:
             home = next((value for key, value in values.items() if key.casefold() == "userprofile"), "")
             dependency = Path(home) / ".ruocun/dependencies/bubblewrap/ubuntu-24.04-x64/bwrap"
             portable = str(dependency) if home and dependency.is_file() else ""
-        args = linuxSandboxArgs("/workspace", plan.command, {"PATH": "/usr/bin:/bin"}, private)
+        args = linuxSandboxArgs(guest_cwd, plan.command, {"PATH": "/usr/bin:/bin"}, private, mounts=mounts,
+                                privateLoopback=plan.privateLoopback)
         payload = base64.b64encode(json.dumps((args, portable, _BWRAP_HASH), ensure_ascii=True).encode("ascii")).decode("ascii")
-        argv = (str(launcher), "--distribution", name, "--cd", str(root), "--exec", "/usr/bin/env", "-i",
+        argv = (str(launcher), "--distribution", name, "--cd", str(cwd), "--exec", "/usr/bin/env", "-i",
                 "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "/usr/bin/python3", "-I", "-S", "-c", _BOOTSTRAP, payload)
         if len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 >= 32767:
             raise ValueError("Linux 测试命令超过 Windows 的启动参数长度。")

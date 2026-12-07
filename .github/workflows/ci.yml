@@ -76,6 +76,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install Linux isolation dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y bubblewrap libseccomp2
+      - name: Install the test runner
+        run: python -I -m pip install pytest==8.4.2
       - name: Compile and exercise the source adapter
         shell: bash
         run: |
@@ -83,3 +88,6 @@ jobs:
           trap 'rm -rf -- "$probe_home"' EXIT
           env -i HOME="$probe_home" TMPDIR="$probe_home" PATH=/usr/bin:/bin LC_ALL=C \
             "$(command -v python)" -I -B -X utf8 .github/ci/posix_design.py
+          env -i HOME="$probe_home" TMPDIR="$probe_home" PATH=/usr/bin:/bin LC_ALL=C \
+            "$(command -v python)" -I -B -X utf8 -c \
+            'import sys, pytest; sys.path.insert(0, "src"); sys.exit(pytest.main(["-q", "tests/test_shell_backend_boundaries.py"]))'

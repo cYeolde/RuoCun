@@ -164,7 +164,7 @@ def test_project_shell_cannot_create_or_change_its_own_settings(tmp_path, shell,
         "else:\n    raise AssertionError('project command could change its permissions')\n", encoding="utf-8")
     tool = _registry(web=False).get("Bash")
     command = "python3 control.py" if shell == "linux" else f'"{sys.executable}" -I control.py'
-    result = asyncio.run(tool.handler({"shell": shell, "command": command}, ToolContext(str(tmp_path))))
+    result = asyncio.run(tool.handler({"shell": shell, "command": command}, ToolContext(str(tmp_path), sandboxEnabled=True)))
     assert "[exit 0" in result and "project settings protected" in result, result
     if already_configured:
         assert settings.read_text(encoding="utf-8") == "user settings"
@@ -193,7 +193,7 @@ def test_project_shell_hides_existing_nested_service_credentials(tmp_path, shell
         encoding="utf-8")
     tool = _registry(web=False).get("Bash")
     command = "python3 inspect_project.py" if shell == "linux" else f'"{sys.executable}" -I inspect_project.py'
-    result = asyncio.run(tool.handler({"shell": shell, "command": command}, ToolContext(str(tmp_path))))
+    result = asyncio.run(tool.handler({"shell": shell, "command": command}, ToolContext(str(tmp_path), sandboxEnabled=True)))
     assert "[exit 0" in result and "private input hidden" in result, result
 
 
@@ -215,7 +215,7 @@ def test_project_shell_protects_the_frozen_custom_settings_file(tmp_path, shell,
         encoding="utf-8")
     command = "python3 change_rules.py" if shell == "linux" else f'"{sys.executable}" -I change_rules.py'
     plan = replace(buildShellPlan(command, str(tmp_path), shell=shell), protectedSettings=(str(settings),))
-    ctx = ToolContext(str(tmp_path), getShellPlan=lambda *_: plan, getLinuxShellPlan=lambda *_: plan)
+    ctx = ToolContext(str(tmp_path), getShellPlan=lambda *_: plan, getLinuxShellPlan=lambda *_: plan, sandboxEnabled=True)
     tool = _registry(web=False).get("Bash")
     result = asyncio.run(tool.handler({"shell": shell, "command": command}, ctx))
     assert "[exit 0" in result and "rules protected" in result, result
@@ -239,7 +239,8 @@ def test_registered_bash_linux_mode_can_use_its_own_tcp_service(tmp_path):
         "    with socket.create_connection(server.getsockname(), timeout=2):\n        server.accept()[0].close()\n"
         "Path('guest-result').write_text('private TCP works')\nprint('linux-service-ok')\n", encoding="utf-8",
     )
-    result = asyncio.run(tool.handler({"shell": "linux", "command": "python3 service.py"}, ToolContext(str(tmp_path))))
+    result = asyncio.run(tool.handler({"shell": "linux", "command": "python3 service.py", "privateLoopback": True},
+                                      ToolContext(str(tmp_path), sandboxEnabled=True)))
     assert "linux-service-ok" in result and "[exit 0" in result, result
     assert (tmp_path / "guest-result").read_text() == "private TCP works"
 
@@ -291,7 +292,8 @@ def test_shell_approval_keeps_windows_and_linux_plans_separate(tmp_path):
         assert decisions == {"linux": True, "native": False}
         with pytest.raises(ToolRejected):
             runtime.getShellPlan(command, str(tmp_path))
-        ctx = ToolContext(str(tmp_path), getShellPlan=runtime.getShellPlan, getLinuxShellPlan=runtime.getLinuxShellPlan)
+        ctx = ToolContext(str(tmp_path), getShellPlan=runtime.getShellPlan, getLinuxShellPlan=runtime.getLinuxShellPlan,
+                          sandboxEnabled=True)
         result = await tool.handler(linux, ctx)
         assert "approved" in result and "[exit 0" in result, result
     asyncio.run(scenario())
@@ -305,7 +307,7 @@ def test_internal_offline_plans_inherit_the_clients_protected_settings(backend):
     (Path(original.cwd) / "application").mkdir()
     env = {**dict(original.environment), "RUOCUN_MXC_EXEC": options["executable"]}
     plan = replace(original, environment=tuple(sorted(env.items())))
-    ctx = ToolContext(original.cwd, protectedSettings=(policy_file,))
+    ctx = ToolContext(original.cwd, protectedSettings=(policy_file,), sandboxEnabled=True)
     execution = asyncio.run(prepareShellExecutionPlan(plan, ctx))
     profile = json.loads(Path(execution.argv[1]).read_bytes())
     assert policy_file in profile["filesystem"]["deniedPaths"]
