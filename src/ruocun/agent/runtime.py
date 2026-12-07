@@ -80,7 +80,12 @@ from ..memory.memory_audit import (
     RecallCounts,
     createMemoryAuditSink,
 )
-from ..memory.project_projection import history_refs, mark_derived, memory_versions, workspace_view
+from ..memory.project_projection import (
+    history_refs,
+    mark_derived,
+    memory_versions,
+    workspace_view,
+)
 from ..memory.project_store import ProjectMemory
 from ..memory.retrieval import buildMemoryChecks, buildTaskMemory
 from ..memory.store import MemoryStore
@@ -122,7 +127,13 @@ from ..session.checkpoint import (
     readCheckpointEnabled,
 )
 from ..session.context_window import parseContextWindow
-from ..session.contract import AcceptedInput, RecoveryView, RunRecord, RunRef, StoreError
+from ..session.contract import (
+    AcceptedInput,
+    RecoveryView,
+    RunRecord,
+    RunRef,
+    StoreError,
+)
 from ..session.conversation import Conversation
 from ..session.inputs import modelInput, originalInput
 from ..session.log import findResumable, listSessions, loadState
