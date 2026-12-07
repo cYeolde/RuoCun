@@ -26,3 +26,4 @@ Blocked by: none
 - 首轮 [macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47795739440/job/146548921699) 的系统 Shell 冒烟通过，边界组为 1 passed、3 failed、2 skipped。文件与网络用例在工作负载内执行前即遇到 `/usr/bin/python3` 的 Xcode 选择器读取被拒。持续写入用例未观察到第三次写入。
 - 分支 `codex/tool-permissions-macos` 改用系统 Shell 验证工作区、导出和子进程取消。TCP 程序由宿主编译，在宿主及 Seatbelt 下使用相同二进制。宿主先证明同次运行可以收发连接且可以连接外部的测试监听；沙箱必须由相应套接字系统调用返回 EPERM 或 EACCES。编译、启动、计时或一般连接失败均导致该用例失败。
 - 本地合成环境实测 Windows 发起 WSL2 的两个共用 Shell 工作负载，2 passed，项目固定版本 Ruff 通过。原生 macOS 结果以接续 CI 为准。
+- [第二轮 macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47796886721/job/146552778519) 实测 3 passed、1 failed、2 skipped。写入、网络以及私有回环启动拒绝通过。取消组成功发出第一次 SIGKILL 并回收父进程，随后向同一组第二次发信号时收到 EPERM。前台 POSIX 监管现统一在退出循环时发一次组信号，然后等待子进程及输出管道关闭，保留组信号本身的错误检查。
