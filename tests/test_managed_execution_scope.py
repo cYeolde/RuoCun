@@ -1,0 +1,231 @@
+"""通过已注册 Bash 和真实子进程验证执行位置、时限和单次授权。"""
+import asyncio
+import json
+import os
+import sys
+
+import pytest
+
+from ruocun.permissions.runtime import PermissionRuntime
+from ruocun.session.session import Session
+from ruocun.tools.tool_batch import BatchCall
+from ruocun.tools.exec_shell import execShellTool
+from ruocun.tools.registry import ToolRegistry
+from ruocun.tools.types import ToolContext
+
+
+def test_host_shell_uses_selected_workspace_and_user_execution_location(tmp_path):
+    project = tmp_path / "project"
+    server = project / "server"
+    server.mkdir(parents=True)
+    outside = tmp_path / "report"
+    registry = ToolRegistry()
+    registry.register(execShellTool)
+    command = 'echo synthetic > "' + str(outside) + '"'
+    ctx = ToolContext(str(project), cwd=str(server), sandboxEnabled=False)
+    result = asyncio.run(registry.dispatch("Bash", json.dumps({"command": command}), ctx))
+    assert "[exit 0," in result
+    assert outside.read_text().strip() == "synthetic"
+
+
+def test_foreground_timeout_terminates_tree_without_canceling_next_call(tmp_path):
+    async def scenario():
+        registry = ToolRegistry()
+        registry.register(execShellTool)
+        script = tmp_path / "wait.py"
+        script.write_text("import time\nfrom pathlib import Path\ntime.sleep(1)\nPath('late').touch()\n")
+        ctx = ToolContext(str(tmp_path), sandboxEnabled=False)
+        command = f'"{sys.executable}" -I "{script}"'
+        result = await registry.dispatch("Bash", json.dumps({"command": command, "timeout_ms": 100}), ctx)
+        assert "超时" in result and "100ms" in result
+        assert not ctx.signal.is_set()
+        assert "[exit 0," in await registry.dispatch("Bash", json.dumps({"command": "echo alive"}), ctx)
+        await asyncio.sleep(1.1)
+        assert not (tmp_path / "late").exists()
+    asyncio.run(scenario())
+
+
+@pytest.mark.native_mxc
+@pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
+def test_directory_grant_scope_through_registered_bash(tmp_path):
+    async def scenario():
+        project, outside = tmp_path / "project", tmp_path / "outside"
+        project.mkdir()
+        outside.mkdir()
+        server = project / "server"
+        server.mkdir()
+        prompts = []
+        async def approve(requests):
+            prompts.extend(item for item in requests if item["id"] == "sandbox-shell-write")
+            return {item["id"]: "once" for item in requests}
+
+        runtime = PermissionRuntime(project, Session("", "synthetic", env={}), [], approve, True, True, (), set())
+        registry = ToolRegistry()
+        registry.register(execShellTool)
+        ctx = ToolContext(str(project), cwd=str(server), getShellPlan=runtime.getShellPlan,
+                          authorizeSandboxShell=runtime.authorizeSandboxShell, shellTask=runtime.shellTask,
+                          sandboxEnabled=True)
+        async def write(path, scope=None):
+            args = {"command": f'echo synthetic>"{path}"'}
+            if scope:
+                args.update(additionalWriteDirectories=[str(outside)], writeScope=scope)
+            raw = json.dumps(args)
+            assert (await runtime.authorizeBatch([BatchCall("shell", execShellTool, raw)], executionCwd=server))["shell"]
+            return await registry.dispatch("Bash", raw, ctx)
+
+        runtime.acceptUserInput("task-one", "导出两份合成测试报告")
+        assert "[exit 0," in await write(project / "sibling")
+        assert "[exit 0," in await write(outside / "a", "once")
+        assert "exit 0," not in await write(outside / "denied")
+        assert "[exit 0," in await write(outside / "b", "task")
+        assert "[exit 0," in await write(outside / "c", "task")
+        assert len(prompts) == 2
+        runtime.endTask()
+        await runtime.waitForShellRevocation()
+        runtime.acceptUserInput("task-two", "开始新的导出")
+        assert "[exit 0," in await write(outside / "d", "task")
+        assert len(prompts) == 3
+        assert sorted(path.name for path in outside.iterdir()) == list("abcd")
+    asyncio.run(scenario())
+
+
+@pytest.mark.native_mxc
+@pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
+def test_task_end_stops_scoped_monitor_but_independent_monitor_writes_until_stop(tmp_path):
+    from pathlib import Path
+    from ruocun.agent.background_runtime import BackgroundRuntime
+    from ruocun.agent.tasks import TaskManager
+    from ruocun.session.conversation import Conversation
+    from ruocun.session.runtime import verify_controlled_runtime, verify_official_archive
+    from ruocun.tools.monitor import monitorTool
+    from ruocun.tools.task_stop import taskStopTool
+
+    async def wait(check):
+        async with asyncio.timeout(12):
+            while not check():
+                await asyncio.sleep(.03)
+
+    async def scenario():
+        project, reports = tmp_path / "project", tmp_path / "reports"
+        project.mkdir()
+        reports.mkdir()
+        script = project / "ticker.py"
+        script.write_text("import sys,time\nfrom pathlib import Path\n"
+                          "for i in range(400):\n with Path(sys.argv[1]).open('ab') as f: f.write(b'.')\n time.sleep(.05)\n")
+        archive = Path(__file__).parent / "fixtures/sqlite-dll-win-x64-3540100.zip"
+        sqlite = verify_controlled_runtime(verify_official_archive(archive.resolve(), tmp_path / "dll"))
+        session = Session("", "synthetic", env={})
+        store = await Conversation.open(tmp_path / "session", "scope", project, sqlite, session, "synthetic-key", resume=False)
+        background = BackgroundRuntime(store=store, workspaceRoot=project)
+        await background.bind()
+        manager = TaskManager(store, background)
+        prompts = []
+        async def approve(requests):
+            prompts.extend(item for item in requests if item["id"] == "sandbox-shell-write")
+            return {item["id"]: "once" for item in requests}
+        permits = PermissionRuntime(project, session, [], approve, True, True, (), set())
+        permits.acceptUserInput("one", "检查两个合成持续监控")
+        registry = ToolRegistry()
+        for tool in (monitorTool, taskStopTool):
+            registry.register(tool)
+        ctx = ToolContext(str(project), taskManager=manager, sandboxEnabled=True,
+                          getShellPlan=permits.getShellPlan, authorizeSandboxShell=permits.authorizeSandboxShell,
+                          shellTask=permits.shellTask)
+        async def start(name):
+            args = {"command": f'"{sys.executable}" -I "{script}" "{reports / name}"', "description": name,
+                    "additionalWriteDirectories": [str(reports)], "writeScope": name, "persistent": True}
+            raw = json.dumps(args)
+            assert await permits.authorize(monitorTool, raw)
+            await store.intent(name, "Monitor", raw, True)
+            ack = await registry.dispatch("Monitor", raw, ctx)
+            await store.result(name, ack)
+            return next(task for task in manager.all() if task.description == name)
+        try:
+            scoped = await start("task")
+            independent = await start("background")
+            first, second = reports / "task", reports / "background"
+            await wait(lambda: first.exists() and second.exists())
+            permits.endTask()
+            await permits.waitForShellRevocation()
+            assert scoped.status == "canceled"
+            fixed, advancing = first.stat().st_size, second.stat().st_size
+            await wait(lambda: second.stat().st_size > advancing)
+            assert first.stat().st_size == fixed
+            assert len(prompts) == 2 and "后台进程树" in prompts[-1]["summary"]
+            args = json.dumps({"id": independent.id})
+            await store.intent("stop", "TaskStop", args, True)
+            await store.result("stop", await registry.dispatch("TaskStop", args, ctx))
+            await wait(lambda: independent.status == "canceled")
+            fixed = second.stat().st_size
+            await asyncio.sleep(.2)
+            assert second.stat().st_size == fixed
+        finally:
+            await manager.close()
+            await store.close()
+    asyncio.run(scenario())
+
+
+def test_file_tools_resolve_relative_to_cwd_within_open_project(tmp_path):
+    from ruocun.tools.write_file import writeFileTool
+
+    project = tmp_path / "project"
+    server, client = project / "server", project / "client"
+    server.mkdir(parents=True)
+    client.mkdir()
+    ctx = ToolContext(str(project), cwd=str(server))
+    registry = ToolRegistry()
+    registry.register(writeFileTool)
+    asyncio.run(registry.dispatch("Write", json.dumps({"path": "../client/report.txt", "content": "ok"}), ctx))
+    assert (client / "report.txt").read_text() == "ok"
+
+
+@pytest.mark.native_mxc
+@pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
+def test_detached_bash_loses_task_directory_at_task_end(tmp_path):
+    from test_n15_managed_shell import _CODE, _run_case
+
+    scenario = r'''
+from ruocun.permissions.runtime import PermissionRuntime
+from ruocun.tools.exec_shell import execShellTool
+from ruocun.tools.registry import ToolRegistry
+from ruocun.tools.types import ToolContext
+
+async def scenario():
+    store, session = await open_store()
+    manager = ManagedShellManager(root/'session', 'one', store,
+        runner_command=role+['--ruocun-shell-runner'], helper_command=role+['--ruocun-ipc-helper'])
+    project, reports = root/'project', root/'external-reports'
+    project.mkdir()
+    reports.mkdir()
+    async def approve(requests):
+        return {item['id']: 'once' for item in requests}
+    runtime = PermissionRuntime(project, session, [], approve, True, True, (), set())
+    runtime.acceptUserInput('scoped-bash', '运行合成报告生成器')
+    reg = ToolRegistry()
+    reg.register(execShellTool)
+    ctx = ToolContext(str(project), getShellPlan=runtime.getShellPlan, authorizeSandboxShell=runtime.authorizeSandboxShell,
+                      managedShell=manager, sandboxEnabled=True, shellTask=runtime.shellTask)
+    try:
+        script = project/'writer.py'
+        script.write_text("import sys,time\nfrom pathlib import Path\nfor i in range(400):\n with Path(sys.argv[1]).open('ab') as f:f.write(b'x')\n time.sleep(.05)\n")
+        target = reports/'ticks'
+        raw = json.dumps({'command': f'"{sys.executable}" -I "{script}" "{target}"', 'background':True,
+                          'writeScope':'task', 'additionalWriteDirectories':[str(reports)]})
+        await store.intent('run','Bash',raw,True)
+        assert await runtime.authorize(execShellTool, raw)
+        ack = await reg.dispatch('Bash', raw, ctx)
+        await store.result('run',ack)
+        async with asyncio.timeout(12):
+            while not target.exists(): await asyncio.sleep(.03)
+        runtime.endTask()
+        await runtime.waitForShellRevocation()
+        stopped = target.stat().st_size
+        await asyncio.sleep(.2)
+        assert target.stat().st_size == stopped
+        assert (await store.recover())[0].status == 'canceled'
+    finally:
+        await cleanup(manager,store)
+
+asyncio.run(scenario())
+'''
+    _run_case(_CODE[:_CODE.index("async def scenario():")] + scenario, tmp_path)

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ..hooks.hooks import HookRuntime
     from ..lsp.manager import LspManager
     from ..memory.memory_audit import MemoryAuditSink
+    from ..platform.shell_lifetime import ShellTaskLifetime
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.cache_audit import CacheAuditSink
     from .agent import AgentRequest
@@ -95,7 +96,8 @@ class ToolContext:
     getShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
     getLinuxShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
     protectedSettings: tuple[str, ...] = ()
-    authorizeSandboxShell: Callable[[ShellExecutionPlan, list[str]], Awaitable[ShellExecutionPlan]] | None = None
+    authorizeSandboxShell: Callable[..., Awaitable[ShellExecutionPlan]] | None = None
+    shellTask: Callable[[], ShellTaskLifetime] | None = None
     searchTools: Callable[[str], str] | None = None
     onFileAccessed: Callable[[str], None] | None = None
     onFileWritten: Callable[[str], None] | None = None
@@ -108,6 +110,10 @@ class ToolContext:
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
     webAccess: WebAccess = field(default_factory=WebAccess)
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+
+    @property
+    def executionRoot(self) -> str:
+        return self.activeWorktree.worktree.root if self.activeWorktree is not None else self.workspaceRoot
 
 
 @dataclass(frozen=True)

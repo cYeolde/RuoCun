@@ -46,6 +46,10 @@ class ShellExecutionPlan:
     sandbox: SandboxPolicy | None = None
     wslDistribution: str | None = None
     protectedSettings: tuple[str, ...] = ()
+    timeoutMs: int | None = None
+    workspaceRoot: str | None = None
+    additionalWriteDirectories: tuple[str, ...] = ()
+    privateLoopback: bool = False
 
     def isLocalProjectCheck(self) -> bool:
         """常用项目检查只接受一个已解析的直接命令，其他形式继续走现有复核。"""

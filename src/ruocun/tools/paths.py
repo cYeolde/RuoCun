@@ -76,7 +76,7 @@ def detectImageFormat(data: bytes) -> str | None:
 
 
 async def approvedPath(ctx: ToolContext, p: str, *, write: bool = False) -> str:
-    absolute, external = await runFileIO(classifyPath, ctx.cwd or ctx.workspaceRoot, p)
+    absolute, external = await runFileIO(classifyPath, ctx.executionRoot, os.path.join(ctx.cwd or ctx.executionRoot, p))
     if ctx.signal.is_set():
         raise InterruptedError("工具调用已取消")
     if external:

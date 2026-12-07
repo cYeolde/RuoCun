@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
@@ -47,6 +47,21 @@ class ForegroundResult:
     stderrRaw: bytes = b""
     decodingDiagnostics: tuple[str, ...] = ()
     outputCapped: bool = False
+    timedOut: bool = False
+
+
+class _Deadline(threading.Event):
+    def __init__(self, parent: threading.Event, milliseconds: int) -> None:
+        super().__init__()
+        self.parent = parent
+        self.deadline = time.monotonic() + milliseconds / 1000
+        self.expired = False
+
+    def is_set(self) -> bool:
+        if self.parent.is_set() or super().is_set():
+            return True
+        self.expired = time.monotonic() >= self.deadline
+        return self.expired
 
 
 def scrubbed_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -249,6 +264,7 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
             if markers is not None:
                 discardWindowsSandboxRequest(plan)
             raise ShellLaunchRejected("MXC 无法准备或应用沙箱策略，命令未执行。") from error
+    deadline = _Deadline(signal, plan.timeoutMs) if plan.timeoutMs is not None else None
     received = bytearray()
 
     def accept_start(chunk: bytes) -> bytes:
@@ -274,7 +290,7 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
         return chunk[needed:]
 
     result = run_foreground_argv(
-        list(plan.argv), plan.cwd, signal, environ=dict(plan.environment), commandLine=plan.commandLine,
+        list(plan.argv), plan.cwd, deadline or signal, environ=dict(plan.environment), commandLine=plan.commandLine,
         codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput,
         captureOutput=captureOutput, onLogOutput=onLogOutput, stdoutFilter=accept_start if markers is not None else None,
         onStarted=onStarted if markers is None else None,
@@ -286,4 +302,4 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
         discardWindowsSandboxRequest(plan)
     if rejected and not result.aborted:
         raise ShellLaunchRejected("MXC 内无法创建原始 Shell 进程，命令未执行。")
-    return result
+    return replace(result, timedOut=True) if deadline is not None and deadline.expired and result.aborted else result

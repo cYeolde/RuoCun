@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from threading import Event
 
     from ..client.types import ImageData
+    from ..platform.shell_lifetime import ShellLease
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.conversation import Conversation
     from ..session.session import Session
@@ -124,6 +125,7 @@ class _MonitorExecution:
     plan: ShellExecutionPlan
     signal: Event
     sandbox_enabled: bool
+    lease: ShellLease | None = None
     executor: asyncio.Task[None] | None = None
 
 
@@ -273,7 +275,7 @@ class TaskManager:
                 task.error = safe
 
     async def launch_monitor(self, plan: ShellExecutionPlan, description: str, *, timeout_ms: int | None,
-                             parent: ToolRef, parent_signal: Event, sandbox_enabled: bool) -> BgTask:
+                             parent: ToolRef, parent_signal: Event, sandbox_enabled: bool, lease: ShellLease | None = None) -> BgTask:
         async with self._lock:
             if self._closed or self.conversation.blocked or parent_signal.is_set():
                 raise ToolRejected("当前会话不能启动监控，命令未执行。")
@@ -284,11 +286,13 @@ class TaskManager:
                 "monitor_epoch": self.conversation.owner_epoch, "parent_tool_ref": asdict(parent), "description": safe,
                 "command": plan.command, "cwd": plan.cwd, "timeout_ms": timeout_ms, "persistent": timeout_ms is None,
             })
-            execution = _MonitorExecution(task, record, plan, threading.Event(), sandbox_enabled)
+            execution = _MonitorExecution(task, record, plan, lease or threading.Event(), sandbox_enabled, lease)
             await self._publish_monitor(execution, "launching")
             self._monitors[ref.run_id] = execution
             self._tasks[task.id] = task
             execution.executor = asyncio.create_task(self._execute_monitor(execution), name="ruocun-monitor-" + ref.run_id)
+            if lease is not None:
+                lease.transfer()
             return task
 
     async def _execute_monitor(self, execution: _MonitorExecution) -> None:
@@ -320,7 +324,7 @@ class TaskManager:
             result = await runMonitor(execution.plan, task.description, execution.signal,
                                       timeout_ms=execution.record.snapshot["timeout_ms"], emit=emit,
                                       onStarted=confirm_start, sandbox_enabled=execution.sandbox_enabled)
-            status: ExecutionStatus = "canceled" if task.status == "canceling" else "completed"
+            status: ExecutionStatus = "canceled" if task.status == "canceling" or execution.lease is not None and execution.lease.is_set() else "completed"
         except (SandboxUnavailable, ShellLaunchRejected) as error:
             status, result = "failed", str(error)
         except BaseException as error:
@@ -332,6 +336,8 @@ class TaskManager:
             self.conversation.blocked = True
             self.background.fail(error)
         finally:
+            if execution.lease is not None:
+                execution.lease.finish()
             self._monitors.pop(task.runId, None)
             self._gc()
 

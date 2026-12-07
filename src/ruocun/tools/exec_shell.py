@@ -11,15 +11,17 @@ import re
 import shutil
 import sys
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
+from ..platform.shell_lifetime import ShellLease
 from ..platform.process_tree import ShellLaunchRejected, run_foreground_plan
 from ..platform.sandbox_policy import SandboxPolicy
 from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath
-from .sandbox import prepareShellExecutionPlan
+from .sandbox import directoryLease, prepareShellExecutionPlan
 from .types import Tool, ToolContext, ToolRejected
 
 _PYTHON_INLINE = re.compile(r"(?:^|[\s;&|])python3?\s+-c\b")
@@ -95,15 +97,24 @@ def _spill_output(content: str, cwd: str, *, workspace_only: bool = False, polic
 
 
 async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    lease = directoryLease(args, ctx, background=bool(args.get("background")))
+    try:
+        return await _execute(args, ctx, lease)
+    finally:
+        if lease is not None and not lease.transferred:
+            lease.finish()
+
+
+async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | None = None) -> str:
     global _pythonInlineStreak, _pythonInlineNudged
     background = bool(args.get("background"))
-    unsupported = set(args) - {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories", "shell"}
+    unsupported = set(args) - {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories", "shell", "timeout_ms", "writeScope", "privateLoopback"}
     if unsupported:
         return "首版不支持这些Bash参数；命令未执行：" + ", ".join(sorted(unsupported))
     if args.get("dangerouslyDisableSandbox") is True:
         raise ToolRejected("受管 Shell 不能整次绕过系统沙箱，命令未执行。")
     command = args["command"]
-    execution_signal = ctx.signal
+    execution_signal = lease or ctx.signal
     if execution_signal.is_set():
         return "[已中断,运行 0s]"
     sleep = re.match(r"^\s*sleep\s+(\d+(?:\.\d+)?)\s*(?:&&|;|\||$)", command)
@@ -142,7 +153,10 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
                 buildShellPlan(command, cwd, analyze=False, shell="linux"))
     else:
         plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
-    execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"))
+    execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
+                                                     scope=args.get("writeScope", "once"),
+                                                     privateLoopback=args.get("privateLoopback", False))
+    execution_plan = replace(execution_plan, timeoutMs=args.get("timeout_ms"))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
     if background and os.name != "nt":
@@ -152,7 +166,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     output_callback = ctx.onShellOutput
     if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
         managed = await ctx.managedShell.execute(execution_plan, execution_signal, background=background,
-                                                 onOutput=output_callback)
+                                                 onOutput=output_callback, sandbox_enabled=ctx.sandboxEnabled, lease=lease, prepared=True)
         if isinstance(managed, str):
             return (backup_notice + "\n" if backup_notice else "") + managed
         result = managed
@@ -201,7 +215,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         parts.append(result.stdout.rstrip())
     if result.stderr.strip():
         parts.append("[stderr]\n" + result.stderr.rstrip())
-    status = "已中断" if result.aborted else f"exit {result.code}"
+    status = f"超时 {execution_plan.timeoutMs}ms" if result.timedOut else "已中断" if result.aborted else f"exit {result.code}"
     parts.append(f"[{status},运行 {round(result.elapsedMs / 1000)}s]")
     if inline and _pythonInlineStreak >= 3 and not _pythonInlineNudged:
         _pythonInlineNudged = True
@@ -221,10 +235,10 @@ execShellTool = Tool(
     description=(
         "在工作区前台执行Shell命令，返回stdout/stderr和退出码。Windows默认使用cmd语法；"
         "PowerShell/pwsh/Bash须显式调用，按实际方言审批；非Windows使用/bin/sh。"
-        "没有超时，Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
+        "默认不设时限，可用 timeout_ms 指定毫秒数。Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
         "Shell退出后遗留的受管子孙也会停止。查询内容用Grep、查路径用Glob、读文件用Read。"
-        "通过审批的命令在系统沙箱内执行。后端不可用时拒绝启动。"
-        "Windows 启用沙箱时可用 additionalWriteDirectories 请求本次额外写目录，需用户批准。"
+        "执行位置由用户的会话沙箱开关决定。开启沙箱而后端不可用时停止启动。"
+        "沙箱可用 additionalWriteDirectories 请求额外写目录，writeScope 指定授权时长。"
     ),
     schema={
         "type": "object",
@@ -233,7 +247,11 @@ execShellTool = Tool(
             "shell": {"type": "string", "enum": ["native", "linux"],
                       "description": "Windows 下需要任务内 TCP 服务的前台测试选 linux，使用 WSL2 /bin/sh 和独立回环。服务及客户端须在同次调用中启动。native 使用原生 Shell。"},
             "description": {"type": "string", "description": "命令的语义描述（用于审计日志）"},
+            "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "可选的本次命令及其子进程时限，单位毫秒。"},
             "background": {"type": "boolean", "description": "true启动为可重连后台Shell，默认false"},
+            "writeScope": {"type": "string", "enum": ["once", "task", "background"],
+                           "description": "额外目录默认仅限本次，task 在当前任务内复用，background 明确授权本次后台进程树。"},
+            "privateLoopback": {"type": "boolean", "description": "请求仅本次沙箱运行内的 TCP 回环。"},
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
                                            "description": "请求本次额外可写的绝对目录；需逐次用户批准，不代表已获授权"},
         },

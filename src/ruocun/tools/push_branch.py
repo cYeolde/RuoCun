@@ -152,7 +152,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
             plan = await prepareShellExecutionPlan(buildShellPlan(command, str(root), analyze=False), ctx)
             packaged = await asyncio.to_thread(run_foreground_plan, plan, ctx.signal)
             if packaged.code or ctx.signal.is_set() or not bundle.resolve().is_relative_to(root):
-                raise GitBoundaryError("项目沙箱没有生成可用的分支数据包。")
+                raise GitBoundaryError("未在选定的执行环境中生成可用的分支数据包。")
             return await asyncio.to_thread(_transfer, git, bundle, args, ctx.signal)
     except (OSError, ValueError, GitMutationUnknown, ToolRejected) as error:
         return f"Error: {error}"

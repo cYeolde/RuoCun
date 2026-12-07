@@ -2,10 +2,16 @@
 
 Type: task
 
-Status: ready-for-agent
+Status: in-progress
 
 Blocked by: none
 
-[规格及验收表](../spec.md)。开关、宿主重试、三种额外目录授权、后台与时限。
+[规格及验收表](../spec.md)
 
-自动证据：待实施。用户体验验收：pending。
+入口一、二均已由规格确认。已注册 Bash、Monitor、TaskStop 和 Write 使用进程侧可观察的文件结果。Bash 的 writeScope 取 once、task 或 background，后者须显式启动后台运行。任务内的第二次请求可复用同一已批准目录，进程和运行器按任务结束信号回收，调用方等待退出后才完成该任务。向当前任务借用权限的独立 Windows runner 同时监督原控制器的进程身份。Host 和 Sandbox 的执行位置记入已签名的运行清单，历史宿主进程沿用旧退役规则。
+
+### 自动证据
+
+在 tools/run.py 的合成 HOME、配置和 PATH 环境下，用固定的 Microsoft MXC 1.1.0 进行 Windows 验证。Windows 原生 shell-routing-red/green 捕获宿主开关错误，timeout-red/green 捕获时限参数缺失、确认 100ms 后进程树退出且下一次调用正常。scope-red、scope-green2 先复现 server 子目录写入同工作区兄弟路径被拒，修正后目录授权与既有 Monitor 相关 20 项通过。file-root-red/green 核对内置 Write 和受管 Shell 使用相同边界。lifetime-monitor 验证一个任务级 Monitor 和另一个独立后台授权的 Monitor 同时持续写入获批目录，任务结束后仅后者继续，TaskStop 后两份文件均停止增长。detached-scope 验证 Windows Bash 后台受管进程在任务结束后写入停止，终态为 canceled。
+
+宿主重试由整合分支补充。三平台策略、WSL2 以及回环验收见平台任务。用户体验验收待进行。

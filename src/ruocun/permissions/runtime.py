@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -31,6 +32,7 @@ from ..platform.sandbox_policy import (
     createSandboxPolicy,
     sandboxEnvironment,
 )
+from ..platform.shell_lifetime import ShellTaskLifetime
 from ..platform.shell_plan import ShellExecutionPlan, prepareShellPlan
 from ..session.contract import AcceptedInput
 from ..session.session import Session
@@ -180,6 +182,7 @@ class PermissionRuntime:
         self._readOnlyRoots = tuple(readOnlyRoots)
         self._fileApprovals = {entry for entry in alwaysApproved if entry.startswith(("file-read:", "file-write:"))}
         self._task = TaskScope()
+        self._retiringShells: set[asyncio.Future[None]] = set()
         self._requestedPush: tuple[str, dict[str, str] | None] = ("", None)
         self._taskFile: Path | None = None
         self._pendingTask: TaskScope | None = None
@@ -373,8 +376,22 @@ class PermissionRuntime:
                     return None
         return FileEffect.for_tool(tool, json.dumps({"path": str(canonical)}), self.cwd)
 
+    def shellTask(self) -> ShellTaskLifetime:
+        return self._task.shell_lifetime
+
+    async def waitForShellRevocation(self) -> None:
+        pending = tuple(self._retiringShells)
+        if pending:
+            await asyncio.gather(*(asyncio.shield(item) for item in pending))
+            self._retiringShells.difference_update(pending)
+
+    def revokeShellTask(self) -> None:
+        self._retiringShells.update(self._task.shell_lifetime.revoke())
+        self._task.shell_roots.clear()
+
     def endTask(self) -> None:
         self._task.active = False
+        self.revokeShellTask()
         self._pendingTask = None
         if self._taskFile is not None:
             self._taskFile.unlink(missing_ok=True)
@@ -524,7 +541,8 @@ class PermissionRuntime:
     async def _remember(self, rule: str) -> None:
         await appendRule(self.localSettingsFile, rule)
 
-    async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None) -> dict[str, bool]:
+    async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None,
+                             workspaceRoot: Path | None = None) -> dict[str, bool]:
         task = self._task
         effects: dict[str, FileEffect] = {}
         network_effects: dict[str, str] = {}
@@ -552,9 +570,10 @@ class PermissionRuntime:
                         unavailable.add(call.call_id)
                         continue
                     policy = self.sandboxPolicy if prepared_plan.wslDistribution is None else None
-                    if policy is not None and tuple(map(_canonical, policy.writableRoots)) != (_canonical(prepared_plan.cwd),):
-                        policy = replace(policy, writableRoots=(_canonical(prepared_plan.cwd),))
-                    plans[key] = replace(prepared_plan, sandbox=policy or prepared_plan.sandbox,
+                    workspace = str((workspaceRoot or self.cwd).resolve())
+                    if policy is not None and tuple(map(_canonical, policy.writableRoots)) != (_canonical(workspace),):
+                        policy = replace(policy, writableRoots=(_canonical(workspace),))
+                    plans[key] = replace(prepared_plan, workspaceRoot=workspace, sandbox=policy or prepared_plan.sandbox,
                                          protectedSettings=self.protectedSettings)
         self._shellPlans.set(MappingProxyType(plans))
         self._approvedShellPlans.set(MappingProxyType({}))
@@ -783,25 +802,36 @@ class PermissionRuntime:
     async def approveExternalWrite(self, absolute: str) -> bool:
         return await self._approveExternal(absolute, write=True)
 
-    async def authorizeSandboxShell(self, plan: ShellExecutionPlan, requested_roots: list[str]) -> ShellExecutionPlan:
-        """把人工批准的额外根目录绑定到本次执行，命令缓存不持有这些授权。"""
+    async def authorizeSandboxShell(self, plan: ShellExecutionPlan, requested_roots: list[str],
+                                    scope: str = "once") -> ShellExecutionPlan:
+        """冻结实际目录身份。任务授权仅在当前已接纳任务的命令间复用。"""
         if not requested_roots:
             return plan
-        approved = self.getShellPlan(plan.command, plan.cwd)
-        policy = approved.sandbox or createSandboxPolicy(approved.cwd, dict(approved.environment))
-        if policy is None:
-            raise ToolRejected("额外写入目录仅适用于 Windows 沙箱。")
-        if plan.sandbox != policy:
-            raise ToolRejected("Shell执行计划的基本沙箱策略不匹配，命令未执行。")
-        expected = replace(approved, sandbox=policy,
+        if scope not in {"once", "task", "background"} or scope == "task" and not self._task.input_id:
+            raise ToolRejected("额外目录授权范围无效或尚无已接纳的任务。")
+        shell = "linux" if plan.wslDistribution else "native"
+        if (shell, plan.command) not in self._approvedShellPlans.get() and ("linux", plan.command) in self._approvedShellPlans.get():
+            shell = "linux"
+        approved = self.getShellPlan(plan.command, plan.cwd, shell)
+        root_path = approved.workspaceRoot or str(self.cwd.resolve())
+        policy = None if plan.wslDistribution else approved.sandbox or createSandboxPolicy(root_path, dict(approved.environment))
+        expected = replace(approved, sandbox=policy, workspaceRoot=plan.workspaceRoot,
                            environment=tuple(sorted(sandboxEnvironment(dict(approved.environment), policy).items())))
-        if plan != expected:
-            raise ToolRejected("额外写入目录必须绑定已批准的Shell执行计划，命令未执行。")
+        if (plan.workspaceRoot is not None and _canonical(plan.workspaceRoot) != _canonical(root_path)
+                or plan != expected or plan.additionalWriteDirectories):
+            raise ToolRejected("额外目录必须绑定已批准的工作区和 Shell 执行计划。")
+        protected = (*self.protectedSettings, *map(str, self._readOnlyRoots),
+                     *(policy.protectedRoots if policy else ()))
+        def protected_root(root: str) -> bool:
+            return (self._controlFile(root) or any(_under(root, [Path(item)]) or _under(item, [Path(root)])
+                                                    for item in protected))
         if not isinstance(requested_roots, list):
             raise ToolRejected("额外写入目录必须是路径列表，命令未执行。")
         roots: list[str] = []
         task = self._task
         pending: list[tuple[str, ApprovalRequest]] = []
+        identities: dict[str, tuple[int, int]] = {}
+        labels = {"once": "仅本次命令", "task": "当前任务内复用", "background": "仅本次后台进程树，允许跨过任务结束"}
         for requested in requested_roots:
             if (not isinstance(requested, str) or not requested or requested != requested.strip()
                     or "\0" in requested or not os.path.isabs(requested)):
@@ -809,9 +839,9 @@ class PermissionRuntime:
             root = _canonical(requested)
             if not Path(root).is_dir() or root == _canonical(Path(root).anchor):
                 raise ToolRejected("额外写入路径必须是已存在的目录且不能是磁盘根目录，命令未执行。")
-            if self._controlFile(root) or policy.isProtected(root) or any(_under(protected, [Path(root)]) for protected in policy.protectedRoots):
+            if protected_root(root):
                 raise ToolRejected("额外写入目录与受保护路径重叠，命令未执行。")
-            if policy.allowsWrite(root):
+            if _under(root, [Path(root_path)]) or _under(root_path, [Path(root)]) or policy and policy.allowsWrite(root):
                 raise ToolRejected("该目录已在基本写入范围内，无需申请额外授权，命令未执行。")
             if any(_under(root, [Path(existing)]) or _under(existing, [Path(root)]) for existing in roots):
                 raise ToolRejected("额外写入目录重复或相互包含，命令未执行。")
@@ -819,11 +849,15 @@ class PermissionRuntime:
             scoped = task.directory_decision(root)
             if scoped is False:
                 raise ToolRejected("该额外目录与当前任务的授权冲突，命令未执行。")
-            if scoped is None:
-                summary = "仅本次命令增加写入目录：" + requested + "\n实际目标：" + root + "\n" + plan.summary()
+            info = Path(root).stat()
+            identities[root] = (info.st_dev, info.st_ino)
+            reusable = scope != "background" and task.shell_roots.get(root) == identities[root]
+            if not reusable and (scoped is None or scope == "background"):
+                summary = (f"沙箱增加写入目录（{labels[scope]}）：" + requested + "\n实际目标：" + root
+                           + "\n任务：" + task.input_id + " " + task.original + "\n" + plan.summary())
                 pending.append((root, {
                     "id": "sandbox-shell-write" if not pending else f"sandbox-shell-write-{len(pending) + 1}",
-                    "toolName": "沙箱目录授权（仅本次）", "capability": "exec",
+                    "toolName": f"沙箱目录授权（{labels[scope]}）", "capability": "exec",
                     "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
                 }))
         if self.getMode() == "plan" or pending and not self._interactive:
@@ -839,12 +873,17 @@ class PermissionRuntime:
                     task.save()
             if any(answers.get(request["id"]) != "once" for _, request in pending):
                 raise ToolRejected("用户未批准本次额外写入目录，命令未执行。")
-        if any(_canonical(requested) != root or task.directory_decision(root) is False or self._controlFile(root)
-               or policy.isProtected(root) or not Path(root).is_dir()
-               or any(_under(protected, [Path(root)]) for protected in policy.protectedRoots)
-               for requested, root in zip(requested_roots, roots)):
-            raise ToolRejected("审批期间额外写入目录的实际目标已改变，命令未执行。")
-        return replace(plan, sandbox=replace(policy, writableRoots=(*policy.writableRoots, *roots)))
+        for requested, root in zip(requested_roots, roots):
+            info = Path(root).stat()
+            if (_canonical(requested) != root or not task.active or task is not self._task
+                    or task.directory_decision(root) is False or protected_root(root)
+                    or (info.st_dev, info.st_ino) != identities[root]):
+                raise ToolRejected("审批期间任务或额外目录已改变，命令未执行。")
+        if scope == "task":
+            task.shell_roots.update(identities)
+        if policy is not None:
+            policy = replace(policy, writableRoots=(*policy.writableRoots, *roots))
+        return replace(plan, sandbox=policy, additionalWriteDirectories=tuple(roots))
 
     async def command(self, text: str) -> str | None:
         parts = text.strip().split()
