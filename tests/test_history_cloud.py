@@ -15,14 +15,18 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from ruocun.config.compat import DEFAULT_COMPATIBILITY
 from ruocun.memory.history_search import search_history
 from ruocun.memory.history_store import HistoryStore
 from ruocun.memory.history_vectors import set_history_cloud
 from ruocun.memory.project_store import ProjectMemory
 from ruocun.memory.project_vectors import configureVectors
+from ruocun.memory.store import MemoryStore
 from ruocun.platform.windows.durable_file import ensure_private_dir
 from ruocun.session.conversation import Conversation
 from ruocun.session.session import Session
+from ruocun.tools.memory_read import makeMemoryReadTool
+from ruocun.tools.types import ToolContext
 
 
 @contextmanager
@@ -108,6 +112,14 @@ async def scenario():
         await search_history(b, "expected palette=4", limit=1)
         assert any(reader_body in request["input"] for request in posted_b)
         initial_b = len(posted_b)
+
+        source_hit = (await search_history(b, "expected cursor=51", source=a.cwd, limit=1))[0]
+        assert b.capture(reader_body, source_id="synthetic/b", kind="observation")
+        tool = makeMemoryReadTool(MemoryStore(b.cwd, account, DEFAULT_COMPATIBILITY), b)
+        ctx = ToolContext(workspaceRoot=str(b.cwd), historySourceRefs=(source_hit.ref,))
+        for mode in ("history", "project"):
+            await tool.handler({"mode": mode, "query": source_body}, ctx)
+        assert not posted_a and len(posted_b) == initial_b
 
         set_history_cloud(a, True)
         await find_source(b, source=a.cwd)

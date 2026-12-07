@@ -96,9 +96,9 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             else:
                 from ..memory.history_search import search_history
 
-                hits = await search_history(project, query, source=source, limit=args.get("limit", 6),
-                                            allow_remote=await _allow_remote_query(project, ctx))
-                body = render_history_hits(hits, query=query)
+                history_hits = await search_history(project, query, source=source, limit=args.get("limit", 6),
+                                                    allow_remote=await _allow_remote_query(project, ctx))
+                body = render_history_hits(history_hits, query=query)
             return body or "（未找到当前可读的历史原文）"
         entries = await store.load()
         tracked = project is not None and project.enabled
