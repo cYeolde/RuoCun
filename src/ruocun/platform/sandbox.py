@@ -146,6 +146,10 @@ def _seatbelt(roots: tuple[str, ...], private_inputs: tuple[Path, ...], temporar
                        for name in ("null", "stdin", "stdout", "stderr", "dtracehelper"))
     # macOS 启动程序要读取根目录本身，/bin/sh 还会读取系统的 Shell 选择器。
     profile = (f"(version 1) (allow default) (deny file-read*) (deny file-write*) (deny network*) "
+               # XNU 的 posix_spawn 可以在一次调用内创建新的会话或进程组。
+               # 策略必须完整装载；普通 fork/exec 仍继承这一组和 Seatbelt。
+               f"(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid) "
+               f"(syscall-number SYS_posix_spawn)) (deny job-creation) "
                f'(allow file-read-data (literal "/")) (allow file-read-metadata {ancestors}) '
                f'(allow file-read* (literal "/private/var/select/sh") {workspace} {toolchain} '
             f'{devices} (literal "/dev/urandom") (literal "/dev/random")) (allow file-write* {workspace} {devices})')
