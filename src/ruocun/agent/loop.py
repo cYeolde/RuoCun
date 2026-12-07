@@ -413,6 +413,8 @@ async def run_turn(
         assistant["content"] = content
         if saved_calls:
             assistant["tool_calls"] = saved_calls
+        if events.prepare_assistant is not None:
+            events.prepare_assistant(assistant)
         session.messages.append(assistant)
         await save()
         if events.on_assistant_saved is not None:

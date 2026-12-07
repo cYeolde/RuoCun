@@ -14,6 +14,7 @@ import math
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -70,13 +71,16 @@ from ..i18n.i18n import (
 from ..memory.command import isMutatingMemoryCommand, memoryCommand
 from ..memory.consolidate import maybeConsolidate
 from ..memory.gc import MemoryPruneUnconfirmed, gcMemories
+from ..memory.history_output import render_history
+from ..memory.history_search import search_history
+from ..memory.history_store import HistoryStore
 from ..memory.inject import StartupMemorySnapshot, buildStartupMemorySnapshot
 from ..memory.memory_audit import (
     ConsolidationAudit,
     RecallCounts,
     createMemoryAuditSink,
 )
-from ..memory.project_projection import mark_derived, memory_versions, workspace_view
+from ..memory.project_projection import history_refs, mark_derived, memory_versions, workspace_view
 from ..memory.project_store import ProjectMemory
 from ..memory.retrieval import buildMemoryChecks, buildTaskMemory
 from ..memory.store import MemoryStore
@@ -118,7 +122,7 @@ from ..session.checkpoint import (
     readCheckpointEnabled,
 )
 from ..session.context_window import parseContextWindow
-from ..session.contract import AcceptedInput, RecoveryView, RunRecord, RunRef
+from ..session.contract import AcceptedInput, RecoveryView, RunRecord, RunRef, StoreError
 from ..session.conversation import Conversation
 from ..session.inputs import modelInput, originalInput
 from ..session.log import findResumable, listSessions, loadState
@@ -606,6 +610,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     runtime = verify_controlled_runtime(dll)
     memory_store = MemoryStore(cwd, user_root, extension_sources)
     project_memory = ProjectMemory(user_root, cwd)
+    project_history_store = HistoryStore(project_memory)
 
     def project_writable() -> bool:
         return (not args.no_memory and not args.eval and not args.learning_off_explicit
@@ -614,7 +619,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     def register_memory_tools() -> None:
         selected_project = project_memory if project_memory.enabled else None
-        registry.register(makeMemoryReadTool(memory_store, None if args.no_memory else selected_project))
+        history_project = project_memory if not args.eval and project_history_store.enabled else selected_project
+        registry.register(makeMemoryReadTool(memory_store, None if args.no_memory else history_project,
+                                             allow_history=not args.no_memory and not args.eval))
         registry.register(makeMemoryWriteTool(memory_store, project=selected_project,
             allow_project_write=project_writable, project_user_request=lambda: (current_input_id, current_original or "")))
 
@@ -1410,22 +1417,42 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         task_store = memory_store if task_root == cwd else MemoryStore(task_root, user_root, compat.DEFAULT_COMPATIBILITY)
         task_project = project_memory if task_root == cwd else ProjectMemory(user_root, task_root)
         project_reads = not args.no_memory and task_project.enabled
+        history_reads = not args.no_memory and not args.eval and HistoryStore(task_project).enabled
         if (not outcome.block and not args.no_memory
-                and (project_reads or controlled_learning or getattr(args, "memory_strategy", "startup") == "task")):
+                and (project_reads or history_reads or controlled_learning
+                     or getattr(args, "memory_strategy", "startup") == "task")):
             current = modelInput(item.payload) if projection is None else projection
             query = current if isinstance(current, str) else "\n".join(
                 str(part.get("text", "")) for part in current if part.get("type") == "text")
+            history_text = ""
+            if history_reads:
+                try:
+                    hits = await search_history(task_project, conversation.redact(query), limit=2, include_superseded=False)
+                    for hit in hits:
+                        history_text = render_history(hit, max_chars=1180)
+                        if history_text:
+                            history_text = "[项目历史证据，当前规则和代码须另行核对]\n" + history_text
+                            break
+                except (OSError, sqlite3.Error, StoreError, ValueError):
+                    output("历史搜索暂不可用，本轮继续。")
+            max_items = 1 if history_text else 2
+            max_chars = 2400 - (len(history_text) + 2 if history_text else 0)
             if project_reads:
                 from ..memory.project_search import buildProjectRecall
                 task_memory = await buildProjectRecall(task_store, task_project, query,
-                                                       startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot())
+                    startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot(),
+                    maxItems=max_items, maxChars=max_chars)
             elif controlled_learning:
-                task_memory = await buildMemoryChecks(task_store, query, startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot())
-            else:
+                task_memory = await buildMemoryChecks(task_store, query,
+                    startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot(),
+                    maxItems=max_items, maxChars=max_chars)
+            elif getattr(args, "memory_strategy", "startup") == "task":
                 task_memory = await buildTaskMemory(task_store, query, excludeFullText=startup_snapshot.full_ids if task_root == cwd else (),
-                                                   maxItems=2, maxChars=2400)
-            if task_memory.text:
+                                                   maxItems=max_items, maxChars=max_chars)
+            if task_memory is not None and task_memory.text:
                 contexts.append(task_memory.text)
+            if history_text:
+                contexts.append(history_text)
         accepted = await conversation.consume_user(session, input_id, model_content=projection, rejected=outcome.block,
                                                    hook_context="\n\n".join(contexts))
         if accepted and task_memory is not None:
@@ -2296,6 +2323,22 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             async def switch_recovery_account(name: str) -> bool:
                 return await switch_account(name, current_turn=lambda: current_scheduler.is_current(generation))
 
+            history_warned = False
+
+            async def capture_history() -> None:
+                nonlocal history_warned
+                if (args.no_memory or args.eval or args.learning_off_explicit
+                        or (args.prompt and args.project_memory_write is None)
+                        or Path(ctx.cwd or ctx.workspaceRoot).resolve() != cwd
+                        or not project_history_store.enabled):
+                    return
+                try:
+                    await asyncio.to_thread(project_history_store.capture, runtime, selected)
+                except (OSError, sqlite3.Error, StoreError, ValueError):
+                    if not history_warned:
+                        output("历史索引写入未确认，原会话已保存。")
+                        history_warned = True
+
             async def model_boundary() -> None:
                 nonlocal first_recovered_request
                 if first_recovered_request:
@@ -2303,6 +2346,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 else:
                     await boundary()
                 await reflector.drain()
+                await capture_history()
                 if environment_notices and current_scheduler.is_current(generation):
                     notices = environment_notices[:]
                     await conversation.replace_context(session, [*session.messages, {
@@ -2321,6 +2365,18 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     }).wait()
 
             wake_lock = acquireWakeLock(environ=env)
+            response_refs: list[list[str]] = []
+
+            def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
+                root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
+                project = project_memory if root == cwd else ProjectMemory(user_root, root)
+                response_refs[:] = [] if args.no_memory else history_refs(opts["messages"], project=project)
+                return request(opts, context)
+
+            def protect_assistant(message: dict[str, Any]) -> None:
+                if response_refs:
+                    message["ruocun_history_refs"] = list(response_refs)
+
             try:
                 with wait_scope(background) as control, observationScope(sessionId=selected, identity="main", depth=0), spanScope("turn"):
                     result = await run_turn(
@@ -2329,11 +2385,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             authorize_batch=authorize_batch,
                             call_scope=permissions.callScope, permission_mode=permissions.getMode,
                         ),
-                        request=request, journal=conversation, api_tools=api_tools,
+                        request=tracked_request, journal=conversation, api_tools=api_tools,
                         on_boundary=model_boundary, wait_control=control,
                         on_tool_boundary=None if args.no_skills else publish_skills,
                         events=TurnEvents(
                             on_delta=delta, on_tool_result=tool_result, notice=output,
+                            prepare_assistant=protect_assistant,
                             on_assistant_saved=assistant_saved if broker is not None or deck is not None else None,
                             on_tool_message=(
                                 tool_saved if broker is not None or deck is not None or controlled_learning or project_writable() else None
@@ -2367,6 +2424,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if result.status == "cancelled" or result.status == "complete" and scheduler.is_current(generation):
                     permissions.endTask()
                     await permissions.waitForShellRevocation()
+                if scheduler.is_current(generation):
+                    await capture_history()
                 if result.status == "complete" and scheduler.is_current(generation):
                     project_plan: dict[str, Any] = {}
                     if project_writable():
@@ -2969,6 +3028,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     command_project = project_memory if command_root == cwd else ProjectMemory(user_root, command_root)
                     command_store = memory_store if command_root == cwd else MemoryStore(command_root, user_root, compat.DEFAULT_COMPATIBILITY)
                     enabling = args_text == ["project", "enable"] and not command_project.enabled
+                    history_enabling = args_text[:3] == ["project", "history", "enable"] and not HistoryStore(command_project).enabled
                     handled = await projectCommand(text, command_project, command_store, runtime)
                     if handled is None:
                         handled = await memoryCommand(text, command_store, project=command_project)
@@ -2978,6 +3038,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         startup_snapshot = await buildStartupMemorySnapshot(memory_store, tracked=True, project=project_memory)
                         memory_text = startup_snapshot.text
                         await refresh_system_prompt()
+                    elif history_enabling and command_root == cwd and project_history_store.enabled and not args.no_memory:
+                        register_memory_tools()
+                        options["tools"] = api_tools()
                 except Exception:
                     output("记忆操作结果未确认，现场已保留；请先核对原生记忆目录。")
                     return True, 1

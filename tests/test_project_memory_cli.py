@@ -1,6 +1,7 @@
 """Product CLI boundaries with a synthetic account and a loopback model."""
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -79,6 +80,102 @@ def model(respond):
 def tool_call(name, arguments, number):
     return {"role": "assistant", "tool_calls": [{"index": 0, "id": f"synthetic-{number}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def test_history_finds_fourth_diagnostic_in_new_session_without_embedding(tmp_path):
+    marker = "expected cursor=51, got 50"
+    test_script = tmp_path / "work" / "fixture_paging.py"
+    test_script.parent.mkdir()
+    test_script.write_text(
+        "print('failed case alpha\\nfailed case beta\\nfailed case gamma\\nexpected cursor=51, got 50')\n"
+        "raise SystemExit(1)\n", encoding="utf-8",
+    )
+
+    def respond(body, number):
+        if number == 1:
+            executable = str(Path(sys.executable))
+            return tool_call("Bash", {"command": f'"{executable}" fixture_paging.py'}, number)
+        return {"content": "已定位分页异常。"}
+
+    with model(respond) as (url, requests):
+        cli(tmp_path, "/memory project history enable\n复现分页游标问题。\n/exit\n", url=url)
+        assert marker in str(requests[1]["messages"])
+        before = len(requests)
+        cli(tmp_path, "检查 expected cursor=51, got 50 附近的失败日志。\n/exit\n", url=url)
+        recovered = str(requests[before]["messages"])
+        assert "failed case gamma" in recovered
+    match = cli(tmp_path, "/memory project history search cursor\n/exit\n")
+    assert marker in match
+    assert "hr-" in match
+
+
+def test_history_cross_workspace_results_preserve_origin_after_revocation(tmp_path):
+    source = tmp_path / "source"
+    reader = tmp_path / "reader"
+    reader.mkdir()
+    marker = "CURSOR-ARCHIVE-731"
+    calls = 0
+
+    def respond(body, number):
+        nonlocal calls
+        if any(m.get("role") == "user" and "查询旧指令" in m.get("content", "") for m in body["messages"]):
+            if calls == 0:
+                calls += 1
+                return tool_call("MemoryRead", {"mode": "history", "query": "archive cursor",
+                                               "workspace": str(source)}, number)
+            if calls == 1:
+                calls += 1
+                return {"content": f"找到 {marker}。"}
+        return {"content": "已核对。"}
+
+    with model(respond) as (url, requests):
+        cli(tmp_path, f"/memory project history enable\narchive cursor {marker}\n"
+            f'/memory project history grant "{reader}"\n/exit\n', cwd=source, url=url)
+        prior_dbs = set((tmp_path / "account").rglob("session.db"))
+        cli(tmp_path, "/memory project history enable\n查询旧指令。\n/exit\n", cwd=reader, url=url)
+        assert marker in str(requests[-1]["messages"])
+        reader_dbs = set((tmp_path / "account").rglob("session.db")) - prior_dbs
+        assert len(reader_dbs) == 1
+        session_id = next(iter(reader_dbs)).parent.name
+        cli(tmp_path, "/memory project history backfill all\n/exit\n", cwd=reader)
+        local_search = cli(tmp_path, "/memory project history search archive cursor\n/exit\n", cwd=reader)
+        assert marker not in local_search
+        cli(tmp_path, f'/memory project history revoke "{reader}"\n/exit\n', cwd=source)
+        cli(tmp_path, "继续这次排查。\n/exit\n", cwd=reader, url=url, options=("--continue", session_id))
+        assert marker not in str(requests[-1]["messages"])
+
+
+def test_history_enable_does_not_backfill_without_selection(tmp_path):
+    marker = "PAGING-HISTORICAL-948"
+    with model(lambda body, number: {"content": "收到。"}) as (url, _):
+        cli(tmp_path, f"之前的游标日志 {marker}。\n/exit\n", url=url)
+    before = cli(tmp_path, "/memory project history enable\n/memory project history search HISTORICAL\n/exit\n")
+    assert marker not in before
+    after = cli(tmp_path, "/memory project history backfill all\n/memory project history search HISTORICAL\n/exit\n")
+    assert marker in after
+
+
+def test_history_correct_retains_old_rule_until_its_session_is_forgotten(tmp_path):
+    old = "今后这个项目的分页服务超时必须设为 30 秒。"
+    current = "今后这个项目的分页服务超时必须设为 10 秒。"
+    with model(lambda body, number: {"content": "收到。"}) as (url, requests):
+        created = cli(tmp_path, "/memory project enable\n/memory project history enable\n"
+                      + old + "\n/memory project list\n/exit\n", url=url)
+        rule = re.search(r"pm-[0-9a-f]{32}", created)
+        assert rule is not None
+        session_db = next((tmp_path / "account").rglob("session.db"))
+        session_id = session_db.parent.name
+        cli(tmp_path, f"/memory project correct {rule[0]} {current}\n/exit\n")
+        earlier = cli(tmp_path, "/memory project history search 分页服务超时\n/exit\n")
+        assert old in earlier
+        assert "取代" in earlier
+        cli(tmp_path, "核对分页服务超时。\n/exit\n", url=url)
+        assert current in str(requests[-1]["messages"])
+        assert old not in str(requests[-1]["messages"])
+        cli(tmp_path, f"/memory project history forget session {session_id}\n/exit\n")
+        gone = cli(tmp_path, f"/memory project history backfill session {session_id}\n"
+                   "/memory project history search 分页服务超时\n/exit\n")
+        assert old not in gone
 
 
 def test_forget_removes_startup_and_manual_read_from_the_next_wire_request(tmp_path):

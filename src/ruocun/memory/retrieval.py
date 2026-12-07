@@ -226,7 +226,7 @@ async def buildTaskMemory(
 
 async def buildMemoryChecks(
     store: MemoryStore, query: str, *, startup: StartupMemorySnapshot,
-    project: ProjectMemory | None = None,
+    project: ProjectMemory | None = None, maxItems: int = 2, maxChars: int = 2400,
 ) -> TaskRecallResult:
     """在含可信指令的 2400 字符预算内，提供至多两条旧错检查。
 
@@ -234,5 +234,5 @@ async def buildMemoryChecks(
     """
     if project is not None and project.enabled:
         from .project_search import buildProjectRecall
-        return await buildProjectRecall(store, project, query, startup=startup)
-    return await _buildTaskMemory(store, query, maxItems=2, maxChars=2400, startup=startup)
+        return await buildProjectRecall(store, project, query, startup=startup, maxItems=maxItems, maxChars=maxChars)
+    return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars, startup=startup)
