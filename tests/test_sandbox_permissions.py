@@ -43,7 +43,7 @@ def _policy(tmp_path: Path) -> SandboxPolicy:
 
 def _runtime(tmp_path: Path, policy: SandboxPolicy, prompt, *, interactive: bool = True) -> PermissionRuntime:
     return PermissionRuntime(tmp_path / "project", Session("", "synthetic", env={}), [], prompt,
-                             interactive, True, (), {"external-write"},
+                             interactive, False, (), {"external-write"},
                              executionEnv={"SYSTEMROOT": r"C:\Windows", "PATH": r"C:\Windows\System32",
                                            "ComSpec": r"C:\Windows\System32\cmd.exe"}, sandboxPolicy=policy)
 
@@ -283,6 +283,7 @@ def test_shell_expansion_is_denied_headless_and_for_non_once_answers(tmp_path):
 
         runtime = _runtime(tmp_path, policy, prompt)
         plan = await _approved_plan(runtime)
+        runtime.setDeckMode("default")
         for _ in range(3):
             with pytest.raises(ToolRejected):
                 await runtime.authorizeSandboxShell(plan, [str(tmp_path / "outside")])

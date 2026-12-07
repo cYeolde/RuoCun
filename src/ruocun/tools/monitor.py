@@ -47,7 +47,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     try:
         plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
                                                scope=args.get("writeScope", "once"),
-                                               privateLoopback=args.get("privateLoopback", False))
+                                               privateLoopback=args.get("privateLoopback", False),
+                                               toolName="Monitor", description=args["description"])
         timeout = None if args.get("persistent", False) else args.get("timeout_ms", 300000)
         task = await manager.launch_monitor(plan, args["description"], timeout_ms=timeout,
                                             parent=manager.conversation.current_agent_parent(), parent_signal=ctx.signal,

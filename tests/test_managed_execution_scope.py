@@ -8,9 +8,9 @@ import pytest
 
 from ruocun.permissions.runtime import PermissionRuntime
 from ruocun.session.session import Session
-from ruocun.tools.tool_batch import BatchCall
 from ruocun.tools.exec_shell import execShellTool
 from ruocun.tools.registry import ToolRegistry
+from ruocun.tools.tool_batch import BatchCall
 from ruocun.tools.types import ToolContext
 
 
@@ -73,6 +73,7 @@ def test_directory_grant_scope_through_registered_bash(tmp_path):
             assert (await runtime.authorizeBatch([BatchCall("shell", execShellTool, raw)], executionCwd=server))["shell"]
             return await registry.dispatch("Bash", raw, ctx)
 
+        runtime.setDeckMode("default")
         runtime.acceptUserInput("task-one", "导出两份合成测试报告")
         assert "[exit 0," in await write(project / "sibling")
         assert "[exit 0," in await write(outside / "a", "once")
@@ -93,10 +94,14 @@ def test_directory_grant_scope_through_registered_bash(tmp_path):
 @pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
 def test_task_end_stops_scoped_monitor_but_independent_monitor_writes_until_stop(tmp_path):
     from pathlib import Path
+
     from ruocun.agent.background_runtime import BackgroundRuntime
     from ruocun.agent.tasks import TaskManager
     from ruocun.session.conversation import Conversation
-    from ruocun.session.runtime import verify_controlled_runtime, verify_official_archive
+    from ruocun.session.runtime import (
+        verify_controlled_runtime,
+        verify_official_archive,
+    )
     from ruocun.tools.monitor import monitorTool
     from ruocun.tools.task_stop import taskStopTool
 
@@ -124,6 +129,7 @@ def test_task_end_stops_scoped_monitor_but_independent_monitor_writes_until_stop
             prompts.extend(item for item in requests if item["id"] == "sandbox-shell-write")
             return {item["id"]: "once" for item in requests}
         permits = PermissionRuntime(project, session, [], approve, True, True, (), set())
+        permits.setDeckMode("default")
         permits.acceptUserInput("one", "检查两个合成持续监控")
         registry = ToolRegistry()
         for tool in (monitorTool, taskStopTool):
@@ -229,3 +235,62 @@ async def scenario():
 asyncio.run(scenario())
 '''
     _run_case(_CODE[:_CODE.index("async def scenario():")] + scenario, tmp_path)
+
+
+@pytest.mark.native_mxc
+@pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
+@pytest.mark.parametrize(("mode", "rule", "execute", "source"), [
+    ("default", None, False, "human"), ("auto", None, True, "classifier"),
+    ("auto", "ask", False, "human"), ("bypassPermissions", "ask", True, None),
+    ("bypassPermissions", "deny", False, None), ("plan", None, False, None),
+])
+def test_extra_directory_approval_uses_mode_for_concrete_scope(tmp_path, mode, rule, execute, source):
+    from ruocun.config.compat import Compatibility
+    from ruocun.permissions.runtime import createPermissionRuntime
+    from ruocun.permissions.settings import emptyPermissions
+    from ruocun.tools.types import ToolRejected
+
+    async def scenario():
+        project, reports = tmp_path / "project", tmp_path / "reports"
+        project.mkdir()
+        reports.mkdir()
+        target = reports / "scoped.txt"
+        sources = []
+        async def ask(requests):
+            for request in requests:
+                if request["toolName"] == "SandboxWriteDirectory":
+                    sources.append("human")
+            return {item["id"]: "deny" if item["toolName"] == "SandboxWriteDirectory" else "once" for item in requests}
+        async def classify(tool, raw, messages):
+            if tool == "SandboxWriteDirectory":
+                details = json.loads(raw)
+                assert os.path.normcase(details["directory"]) == os.path.normcase(str(reports))
+                assert details["writeScope"] == "task" and details["description"] == "产出测试报告"
+                assert details["command"] == command and details["taskId"] == "reports"
+                sources.append("classifier")
+            return True
+        config = {**emptyPermissions(), "allow": ["Bash"]}
+        if rule:
+            config[rule] = ["SandboxWriteDirectory"]
+        runtime = await createPermissionRuntime(project, tmp_path/"user", Compatibility(1, ()),
+                                                Session("", "s", env={}), config, input, env={}, interactive=True,
+                                                approvalPrompt=ask, projectTrusted=True)
+        runtime.acceptUserInput("reports", "生成一份合成测试报告")
+        runtime.setDeckMode(mode)
+        runtime.bindClassifier(classify, lambda: [])
+        ctx = ToolContext(str(project), getShellPlan=runtime.getShellPlan, shellTask=runtime.shellTask,
+                          authorizeSandboxShell=runtime.authorizeSandboxShell, sandboxEnabled=True)
+        reg = ToolRegistry()
+        reg.register(execShellTool)
+        command = f'echo synthetic>"{target}"'
+        raw = json.dumps({"command": command, "description": "产出测试报告",
+                          "writeScope": "task", "additionalWriteDirectories": [str(reports)]})
+        if await runtime.authorize(execShellTool, raw):
+            if execute:
+                assert "exit 0," in await reg.dispatch("Bash", raw, ctx)
+            else:
+                with pytest.raises(ToolRejected):
+                    await reg.dispatch("Bash", raw, ctx)
+        assert target.exists() == execute
+        assert sources == ([source] if source else [])
+    asyncio.run(scenario())

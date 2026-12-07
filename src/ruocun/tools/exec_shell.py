@@ -15,9 +15,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from ..platform.shell_lifetime import ShellLease
 from ..platform.process_tree import ShellLaunchRejected, run_foreground_plan
 from ..platform.sandbox_policy import SandboxPolicy
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath
@@ -155,7 +155,8 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
         plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
     execution_plan = await prepareShellExecutionPlan(plan, ctx, args.get("additionalWriteDirectories"),
                                                      scope=args.get("writeScope", "once"),
-                                                     privateLoopback=args.get("privateLoopback", False))
+                                                     privateLoopback=args.get("privateLoopback", False),
+                                                     description=args.get("description", ""))
     execution_plan = replace(execution_plan, timeoutMs=args.get("timeout_ms"))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
