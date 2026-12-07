@@ -20,7 +20,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..file_contract import AtomicFileError
-from ..process_tree import scrubbed_env
 from ..sandbox_policy import privateWorkspaceInputs
 from ..shell_plan import ShellExecutionPlan
 from .durable_file import (
@@ -268,28 +267,13 @@ def windowsSandboxLaunchMarkers(plan: ShellExecutionPlan) -> tuple[bytes, ...] |
     return (*markers, output_block_marker(launch_id)) if output else markers
 
 
-def probeWindowsSandboxRequest(plan: ShellExecutionPlan, signal: threading.Event | None = None) -> None:
+def probeWindowsSandboxRequest(plan: ShellExecutionPlan, signal: threading.Event) -> None:
     """用固定的 MXC 检查已核验的请求。探测模式永远不启动原命令。"""
-    if signal is not None:
-        from ..process_tree import _Deadline, run_foreground_argv
+    from ..process_tree import _Deadline, run_foreground_argv
 
-        result = run_foreground_argv([plan.argv[0], "--probe", plan.argv[1]], plan.cwd,
-                                     _Deadline(signal, 5000), environ=dict(plan.environment), captureOutput=False)
-        if signal.is_set():
-            return
-        if result.aborted or result.code != 0:
-            raise WindowsSandboxError("当前宿主无法应用 MXC 沙箱策略，命令未执行。")
-        return
-    try:
-        probe = subprocess.run(
-            (plan.argv[0], "--probe", plan.argv[1]), cwd=plan.cwd,
-            env=scrubbed_env(dict(plan.environment)), creationflags=subprocess.CREATE_NO_WINDOW,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise WindowsSandboxError("无法完成 MXC 策略预检，命令未执行。") from error
-    if probe.returncode != 0:
+    result = run_foreground_argv([plan.argv[0], "--probe", plan.argv[1]], plan.cwd,
+                                 _Deadline(signal, 5000), environ=dict(plan.environment), captureOutput=False)
+    if not signal.is_set() and (result.aborted or result.code != 0):
         raise WindowsSandboxError("当前宿主无法应用 MXC 沙箱策略，命令未执行。")
 
 

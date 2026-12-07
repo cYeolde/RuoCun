@@ -311,7 +311,7 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
                 if markers is not None:
                     resources.callback(discardWindowsSandboxRequest, plan)
                     if not execution_signal.is_set():
-                        probeWindowsSandboxRequest(plan, execution_signal if plan.stdoutFile is not None else None)
+                        probeWindowsSandboxRequest(plan, execution_signal)
             except (OSError, ValueError, AtomicFileError, WindowsSandboxError) as error:
                 raise ShellLaunchRejected("MXC 无法准备或应用沙箱策略，命令未执行。") from error
             try:

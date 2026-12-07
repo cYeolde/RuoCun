@@ -799,6 +799,9 @@ class ManagedShellManager:
             raise ToolRejected(str(error)) from error
         entry = await self._start(plan, signal, sandbox_enabled=sandbox_enabled, lease=lease)
         if entry.terminal is not None and entry.terminal.get("started") is False:
+            if entry.terminal.get("timed_out") is True:
+                return ForegroundResult("", "", entry.terminal["code"], True, entry.terminal["elapsed_ms"],
+                                        timedOut=True)
             if entry.terminal.get("launch_rejected") is True and self._sandbox_enabled(entry) is True:
                 if entry.terminal.get("output_denied") is True and plan.stdoutFile:
                     raise ShellOutputDenied("原生沙箱拒绝创建标准输出文件，原命令未启动。")

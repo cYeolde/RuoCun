@@ -197,7 +197,13 @@ async def scenario():
         assert report.read_text().strip() == 'managed-report'
         following = await call('next-sandbox', {'command':f'echo following>"{outside / "following"}"'})
         assert 'exit 0' not in following and not (outside/'following').exists()
-        assert len(await store.recover()) == 3
+        timeout = await call('short-deadline', {'command':'echo started>short-deadline-ran', 'timeout_ms':1})
+        assert '超时 1ms' in timeout and not (project/'short-deadline-ran').exists(), timeout
+        records = await store.recover()
+        assert len(records) == 4
+        expired = next(record for record in records if record.status == 'canceled')
+        receipt = json.loads((Path(expired.snapshot['run_dir'])/'terminal.json').read_text('utf-8'))
+        assert receipt['payload']['started'] is False and receipt['payload']['timed_out'] is True
     finally:
         await cleanup(manager, store)
 asyncio.run(scenario())
