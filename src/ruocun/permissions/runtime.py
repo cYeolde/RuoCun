@@ -537,7 +537,7 @@ class PermissionRuntime:
         return {
             "yolo": self._yolo, "externalRead": False, "externalWrite": False,
             **({"fileApprovals": sorted(self._fileApprovals)} if self._fileApprovals else {}),
-            "additionalDirectories": sorted(_canonical(self.cwd / path) for path in self._rules["additionalDirectories"]),
+            "additionalDirectories": sorted(_canonical(self.cwd / path) for path in self.getRules()["additionalDirectories"]),
             "readOnlyRoots": sorted(_canonical(path) for path in self._readOnlyRoots),
         }
 
@@ -551,6 +551,8 @@ class PermissionRuntime:
         rules: PermissionsConfig = {**self._rules, "allow": self._rules["allow"] + self._sessionAllow}
         if self._parent is not None:
             parent_rules = self._parent.getRules()
+            rules["allow"] = list(dict.fromkeys([*parent_rules["allow"], *self._sessionAllow]))
+            rules["additionalDirectories"] = [_canonical(self._parent.cwd / path) for path in parent_rules["additionalDirectories"]]
             for kind in ("deny", "ask"):
                 rules[kind] = list(dict.fromkeys([*rules[kind], *parent_rules[kind]]))
         return rules
@@ -845,7 +847,7 @@ class PermissionRuntime:
         if not write and key in task.written and task.written[key] == task.fingerprint(key):
             return True
         entry = ("file-write:" if write else "file-read:") + key
-        extra = [Path(os.path.abspath(self.cwd / path)) for path in self._rules["additionalDirectories"]]
+        extra = [Path(os.path.abspath(self.cwd / path)) for path in self.getRules()["additionalDirectories"]]
         if self.getMode() == "bypassPermissions" or entry in self._fileApprovals or (once is not None and key in once) or _under(absolute, extra):
             return True
         if not write and _under(absolute, self._readOnlyRoots, includeRoot=False):

@@ -310,6 +310,8 @@ async def executeToolBatch(
                 # 给每次 Read 单独留出图片结果槽，避免并行读取串用结果。
                 # 读取基线、取消信号和技能回调继续使用业务循环的共享上下文。
                 call_ctx = replace(dispatch_ctx, currentImageData=None) if tool.name == "Read" else dispatch_ctx
+                if tool.name in {"Bash", "Monitor", "FetchLockedWheels"}:
+                    call_ctx = replace(call_ctx, sandboxEnabled=ctx.currentSandboxEnabled(), sessionSandboxEnabled=None)
                 started_at, trace_ok = time.monotonic(), False
                 try:
                     with observationScope(toolCallId=call_id):

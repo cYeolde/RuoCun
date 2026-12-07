@@ -116,6 +116,7 @@ class ToolContext:
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
     sandboxEnabled: bool = True
+    sessionSandboxEnabled: Callable[[], bool] | None = None
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
     webAccess: WebAccess = field(default_factory=WebAccess)
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
@@ -123,6 +124,9 @@ class ToolContext:
     @property
     def executionRoot(self) -> str:
         return self.activeWorktree.worktree.root if self.activeWorktree is not None else self.workspaceRoot
+
+    def currentSandboxEnabled(self) -> bool:
+        return self.sessionSandboxEnabled() if self.sessionSandboxEnabled else self.sandboxEnabled
 
 
 @dataclass(frozen=True)
