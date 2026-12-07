@@ -43,3 +43,45 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+--- InsightMem (fixed commit b34b7c00f1994ea042b83bee318d2a1b33f6cdec) ---
+MIT License
+
+Copyright (c) 2026 InsightMem contributors
+
+This license applies to the original contributions in this repository.
+Portions derived from third-party work are identified in NOTICE.md and are
+not relicensed by this file.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# Third-party provenance
+
+InsightMem derives from the InvMem implementation published by
+wenxiaof345-ctrl at https://github.com/wenxiaof345-ctrl/vanilla-rag-memory .
+The source snapshot used for the original integration was
+`31ab7bf9cfa3ee3c4f986e82f6e7a00b134ba8ca`.
+
+The upstream repository did not declare a license when this notice was written
+on 2026-10-29. The MIT license in `LICENSE` covers the original contributions
+in this repository only; it does not relicense upstream-derived portions and
+does not imply permission from the upstream authors. Reused work and
+modifications are disclosed here for evaluation and review. Consult the
+upstream authors and applicable terms before redistribution or use requiring a
+license.
