@@ -14,8 +14,8 @@ Blocked by: none
 
 在 tools/run.py 的合成 HOME、配置和 PATH 环境下，用固定的 Microsoft MXC 1.1.0 进行 Windows 验证。Windows 原生 shell-routing-red/green 捕获宿主开关错误，timeout-red/green 捕获时限参数缺失、确认 100ms 后进程树退出且下一次调用正常。scope-red、scope-green2 先复现 server 子目录写入同工作区兄弟路径被拒，修正后目录授权与既有 Monitor 相关 20 项通过。file-root-red/green 核对内置 Write 和受管 Shell 使用相同边界。lifetime-monitor 验证一个任务级 Monitor 和另一个独立后台授权的 Monitor 同时持续写入获批目录，任务结束后仅后者继续，TaskStop 后两份文件均停止增长。detached-scope 验证 Windows Bash 后台受管进程在任务结束后写入停止，终态为 canceled。
 
-指定的额外目录使用独立审批目标 SandboxWriteDirectory。请求记录实际命令、项目和启动目录、用途、任务、目标目录及持续范围。Default 询问用户，Auto 使用独立分类器，显式 ask 强制交给用户，全权免确认，显式 deny 和保护路径仍然有效，Plan 禁止扩写。扩大到独立后台运行时重新决定，未从原任务审批继承。only-once 人工入口仅接受当前展示的范围。持久背景运行仍依既有平台能力提供，Windows 支持 Bash 受管 runner 和 Monitor，Linux/macOS 支持 Monitor。
+指定的额外目录使用独立审批目标 SandboxWriteDirectory。请求记录实际命令、项目和启动目录、用途、任务、目标目录及持续范围。Default 询问用户，Auto 使用独立分类器，显式 ask 强制交给用户，全权免确认，显式 deny 和保护路径仍然有效，Plan 禁止扩写。扩大到独立后台运行时重新决定，未从原任务审批继承。人工入口仅接受当前展示的范围。持久背景运行仍依既有平台能力提供，Windows 支持 Bash 受管 runner 和 Monitor，Linux/macOS 支持 Monitor。
 
-mode-dir-red 记录了原逐次人工路径与四模式的差异，mode-dir-green1 的六种实际注册 Bash 调用通过。host-resume 通过真实 Windows runner 和持久化会话确认，用户关闭沙箱后显式启动的后台 Bash 可重连，旧宿主执行的退役语义保留。执行范围的严格类型检查通过。宽回归中 Git 专项需将固定 Git 工具路径加入合成环境白名单，补充后推送与动作规则专项均通过。
+mode-dir-red 记录了原逐次人工路径与四模式的差异，mode-dir-green1 的六种实际注册 Bash 调用通过。host-resume 通过真实 Windows runner 和持久化会话确认，用户关闭沙箱后显式启动的后台 Bash 可重连，旧宿主执行的退役语义保留。scope-final-verified 在固定 Git 与 MXC 的合成环境中完整运行 85 项，全部通过。scope-final-lint 通过，scope-final-types 对 313 个源码文件的严格 mypy 检查通过。宽回归中 Git 专项需将固定 Git 工具路径加入合成环境白名单，补充后推送与动作规则专项均通过。
 
 宿主重试由整合分支补充。三平台策略、WSL2 以及回环验收见平台任务。用户体验验收待进行。
