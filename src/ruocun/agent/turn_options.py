@@ -36,6 +36,7 @@ class TurnEvents:
     on_delta: Callable[[StreamDelta], None] | None = None
     accepts_delta: Callable[[], bool] | None = None
     prepare_assistant: Callable[[ChatMessage], None] | None = None
+    prepare_tool: Callable[[ChatMessage], None] | None = None
     on_assistant_saved: Callable[[ChatMessage], None] | None = None
     on_tool_message: Callable[[ChatMessage, ChatMessage], None] | None = None
     on_tool_result: Callable[[str, str], None] | None = None

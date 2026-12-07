@@ -2388,14 +2388,26 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
             wake_lock = acquireWakeLock(environ=env)
             response_refs: list[list[str]] = []
+            foreign_refs: list[list[str]] = []
 
             def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
-                response_refs[:] = project_history_refs(ctx.cwd or ctx.workspaceRoot, opts["messages"])
+                workspace = ctx.cwd or ctx.workspaceRoot
+                response_refs[:] = project_history_refs(workspace, opts["messages"])
+                foreign_refs.clear()
+                if response_refs:
+                    root = Path(workspace).resolve()
+                    local = project_memory if root == cwd else ProjectMemory(user_root, root)
+                    prefix = f"hr-{local.workspace_key}."
+                    foreign_refs.extend(ref for ref in response_refs if not ref[0].startswith(prefix))
                 return request(opts, context)
 
             def protect_assistant(message: dict[str, Any]) -> None:
                 if response_refs:
                     message["ruocun_history_refs"] = list(response_refs)
+
+            def protect_tool(message: dict[str, Any]) -> None:
+                if foreign_refs:
+                    message["ruocun_history_refs"] = list(foreign_refs)
 
             try:
                 with wait_scope(background) as control, observationScope(sessionId=selected, identity="main", depth=0), spanScope("turn"):
@@ -2411,6 +2423,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         events=TurnEvents(
                             on_delta=delta, on_tool_result=tool_result, notice=output,
                             prepare_assistant=protect_assistant,
+                            prepare_tool=protect_tool,
                             on_assistant_saved=assistant_saved if broker is not None or deck is not None else None,
                             on_tool_message=(
                                 tool_saved if broker is not None or deck is not None or controlled_learning or project_writable() else None

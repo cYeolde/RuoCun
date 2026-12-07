@@ -434,6 +434,9 @@ async def run_turn(
                 )
         except UnknownToolOutcome as exc:
             return TurnResult("outcome_unknown", str(exc))
+        if events.prepare_tool is not None:
+            for tool_message in batch.messages:
+                events.prepare_tool(tool_message)
         session.messages.extend(batch.messages)
         if wait_control is not None and wait_control.pending and journal is None:
             wait_control.rollback()

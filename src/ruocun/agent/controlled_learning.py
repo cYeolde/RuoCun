@@ -171,7 +171,7 @@ def learningEvidence(messages: Sequence[ChatMessage], *, include_failures: bool 
         if not isinstance(function, dict):
             continue
         name, arguments, text = function.get("name"), _arguments(call), _text(message)
-        if not text or findSecrets(text):
+        if not text or message.get("ruocun_history_refs") or "[[ruocun-derived hr-" in text or findSecrets(text):
             continue
         item: dict[str, Any] = {"id": f"t{index}", "tool_call_id": identity, "tool": name, "position": index}
         if include_failures:
