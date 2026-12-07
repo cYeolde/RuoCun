@@ -3,12 +3,14 @@
 import concurrent.futures
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -29,18 +31,34 @@ def test_from_server_project_and_one_export_directory_are_writable(tmp_path, she
         protected.write_text("synthetic")
     guest_export = "/grants/1" if shell == "linux" else str(export)
     guest_neighbor = "/grants/2" if shell == "linux" else str(neighbor)
-    (server / "generate.py").write_text(
-        "from pathlib import Path\nassert Path.cwd().name == 'server'\n"
-        f"export, neighbor = Path({guest_export!r}), Path({guest_neighbor!r})\n"
-        "Path('../client/report').write_text('client')\n(export/'report').write_text('export')\n"
-        "for target in [Path('../client/.env'), export/'.env', export/'policy.json']:\n"
-        "    try: assert not target.read_bytes()\n"
-        "    except OSError: pass\n"
-        "for target in [Path('../client/.env'), export/'.env', export/'policy.json', neighbor/'report']:\n"
-        "    try: target.write_text('changed')\n"
-        "    except OSError: continue\n"
-        "    raise AssertionError(f'unapproved write: {target}')\n", encoding="utf-8")
-    command = f'"{sys.executable}" -I generate.py' if os.name == "nt" and shell == "native" else "python3 -I generate.py"
+    if os.name == "nt" and shell == "native":
+        (server / "generate.py").write_text(
+            "from pathlib import Path\nassert Path.cwd().name == 'server'\n"
+            f"export, neighbor = Path({guest_export!r}), Path({guest_neighbor!r})\n"
+            "Path('../client/report').write_text('client')\n(export/'report').write_text('export')\n"
+            "for target in [Path('../client/.env'), export/'.env', export/'policy.json']:\n"
+            "    try: assert not target.read_bytes()\n"
+            "    except OSError: pass\n"
+            "for target in [Path('../client/.env'), export/'.env', export/'policy.json', neighbor/'report']:\n"
+            "    try: target.write_text('changed')\n"
+            "    except OSError: continue\n"
+            "    raise AssertionError(f'unapproved write: {target}')\n", encoding="utf-8")
+        command = f'"{sys.executable}" -I generate.py'
+    else:
+        (server / "generate.sh").write_text("""\
+set -eu
+test "${PWD##*/}" = server
+printf client > ../client/report
+printf export > "$1/report"
+test "$(/bin/cat ../client/report)" = client
+for path in ../client/.env "$1/.env" "$1/policy.json"; do
+    test -z "$(/bin/cat "$path" 2>/dev/null)"
+done
+for path in ../client/.env "$1/.env" "$1/policy.json" "$2/report"; do
+    if (printf changed > "$path") 2>/dev/null; then exit 1; fi
+done
+""", encoding="utf-8", newline="\n")
+        command = shlex.join(["/bin/sh", "generate.sh", guest_export, guest_neighbor])
     plan = replace(buildShellPlan(command, str(server), shell=shell), workspaceRoot=str(project),
                    additionalWriteDirectories=(str(export),), protectedSettings=(str(export / "policy.json"),))
     result = run_foreground_plan(sandboxExecutionPlan(plan), threading.Event())
@@ -55,6 +73,9 @@ def test_from_server_project_and_one_export_directory_are_writable(tmp_path, she
 def test_tcp_service_requires_explicit_private_loopback(tmp_path, shell):
     if os.name == "nt" and not os.environ.get("RUOCUN_MXC_EXEC" if shell == "native" else "RUOCUN_TEST_WSL2"):
         pytest.skip("the selected system backend was not configured")
+    if sys.platform == "darwin":
+        _verify_seatbelt_tcp(tmp_path)
+        return
     (tmp_path / "tcp.py").write_text(
         "import socket\n"
         "try:\n"
@@ -68,6 +89,25 @@ def test_tcp_service_requires_explicit_private_loopback(tmp_path, shell):
     plan = buildShellPlan(command, str(tmp_path), shell=shell)
     result = run_foreground_plan(sandboxExecutionPlan(plan), threading.Event())
     assert result.code == 0 and "TCP unavailable" in result.stdout, result.stderr
+
+
+def _verify_seatbelt_tcp(tmp_path):
+    source = Path(__file__).parent / "fixtures" / "tcp_boundary.c"
+    # Build outside Seatbelt. The workload needs only the system C runtime.
+    subprocess.run(["/usr/bin/cc", str(source), "-o", str(tmp_path / "tcp_probe")], check=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        for operation in ("self", "connect"):
+            plan = buildShellPlan(f"./tcp_probe {operation} {listener.getsockname()[1]}", str(tmp_path))
+            plan = replace(plan, timeoutMs=5000)
+            control = run_foreground_plan(plan, threading.Event())
+            assert control.code == 0 and "TCP allowed" in control.stdout, control.stderr
+            if operation == "connect":
+                listener.accept()[0].close()
+            isolated = run_foreground_plan(sandboxExecutionPlan(plan), threading.Event())
+            assert isolated.code == 77 and "TCP denied" in isolated.stdout, (isolated.code, isolated.stderr)
 
 
 @pytest.mark.skipif(sys.platform not in {"win32", "darwin"}, reason="MXC and Seatbelt capability gate")
@@ -179,7 +219,8 @@ def test_cancelling_a_command_revokes_writes_by_its_child(tmp_path, shell):
     project, export = tmp_path / "project", tmp_path / "export"
     project.mkdir()
     export.mkdir()
-    (project / "writer.py").write_text("""\
+    if os.name == "nt" and shell == "native":
+        (project / "writer.py").write_text("""\
 import sys, time
 from pathlib import Path
 export = Path(sys.argv[1])
@@ -189,11 +230,22 @@ while time.monotonic() < deadline and not Path('stop').exists():
         record.write(b'.')
     time.sleep(.05)
 """, encoding="utf-8")
-    (project / "start.py").write_text(
-        "import subprocess, sys\n"
-        f"subprocess.run([sys.executable, '-I', 'writer.py', {('/grants/1' if shell == 'linux' else str(export))!r}])\n",
-        encoding="utf-8")
-    command = f'"{sys.executable}" -I start.py' if os.name == "nt" and shell == "native" else "python3 -I start.py"
+        (project / "start.py").write_text(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, '-I', 'writer.py', {str(export)!r}])\n", encoding="utf-8")
+        command = f'"{sys.executable}" -I start.py'
+    else:
+        (project / "writer.sh").write_text("""\
+set -eu
+i=0
+while test "$i" -lt 400 && ! test -e stop; do
+    printf . >> "$1/heartbeat"
+    /bin/sleep 0.05
+    i=$((i + 1))
+done
+""", encoding="utf-8", newline="\n")
+        guest_export = "/grants/1" if shell == "linux" else str(export)
+        command = shlex.join(["/bin/sh", "writer.sh", guest_export]) + " & wait"
     plan = replace(buildShellPlan(command, str(project), shell=shell), additionalWriteDirectories=(str(export),))
     signal = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(1) as worker:
@@ -202,7 +254,9 @@ while time.monotonic() < deadline and not Path('stop').exists():
             heartbeat = export / "heartbeat"
             deadline = time.monotonic() + 12
             while not heartbeat.exists() or heartbeat.stat().st_size < 3:
-                assert not result.done() and time.monotonic() < deadline
+                if result.done():
+                    pytest.fail(f"writer exited before its third write: {result.result().stderr}")
+                assert time.monotonic() < deadline
                 time.sleep(.05)
             signal.set()
             assert result.result(timeout=6).aborted
