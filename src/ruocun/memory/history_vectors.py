@@ -138,7 +138,7 @@ def _fetch(
             return ({}, []), False
         # Finish the first local batch in the background when a model cold-start
         # exceeds the recall budget. A later search resumes the missing batches.
-        if index and not rebuild and time.monotonic() >= deadline:
+        if not rebuild and (index or generation is not None) and time.monotonic() >= deadline:
             complete = False
             break
         batch = missing[index : index + 12]

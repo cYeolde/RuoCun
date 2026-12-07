@@ -235,7 +235,7 @@ GOAL = re.compile(
     r"(?:understand (?:the )?(?:issue|problem|code|codebase|structure|current (?:state|implementation)|(?:existing|current|full) implementation|full (?:context|construction logic)|standard pattern|available tests)|(?:find|locate|identify) (?:the )?(?:relevant (?:files|code|method|source files)|(?:right|correct) (?:method|files|code)(?: to patch)?|code to (?:change|patch))|(?:verify|confirm|check|ensure|make sure)(?: that)? (?:(?:everything|it|they|the tests) (?:works|work|passes|pass)|(?:the )?(?:fix|changes|edit)(?: (?:is|are))? (?:correct|works|work|looks correct|look correct)|nothing (?:is )?broken|the (?:fix|changes)|they pass)|see (?:(?:the )?current state|what happens|if (?:they|it|the tests) pass))",
     re.I,
 )
-TARGET = re.compile(r"[\w\s`./\\:()'\"\-,]+", re.UNICODE)
+NARRATION_TARGET = re.compile(r"[\w\s`./\\:()'\"\-,]+", re.UNICODE)
 CODE = re.compile(
     r"(?<!\w)\d+(?!\w)|```|\[tool_(?:use|result)\b|(?:==|!=|<=|>=|:=|=>|->)|[{}]|\n\s*(?:[-*]|\d+[.)])\s|\b(?:def|class|assert|return|raise|import|from)\s+\w",
     re.I,
@@ -319,7 +319,7 @@ def _clause(text: str, inherited: bool = False) -> bool:
         if not target or len(target) > 300 or FACT.search(target):
             return False
         # Imperative navigation only; no asserted predicate, equation or list of changes.
-        return bool(TARGET.fullmatch(target))
+        return bool(NARRATION_TARGET.fullmatch(target))
     tm = TEST.fullmatch(body)
     if tm:
         target = _purpose(tm[1])

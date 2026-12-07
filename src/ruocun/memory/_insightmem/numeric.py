@@ -10,7 +10,7 @@ _FLOAT32 = Struct("<f")
 
 
 def f32(value: float) -> float:
-    return _FLOAT32.unpack(_FLOAT32.pack(value))[0]  # type: ignore[no-any-return]
+    return float(_FLOAT32.unpack(_FLOAT32.pack(value))[0])
 
 
 def unit_vector(values: Sequence[float]) -> list[float]:

@@ -9,6 +9,7 @@ import hashlib, json, os
 from ruocun.memory.history_search import search_history
 from ruocun.memory.history_store import HistoryStore
 from ruocun.memory.project_store import ProjectMemory
+from ruocun.memory.project_vectors import configureVectors
 from ruocun.platform.windows.durable_file import ensure_private_dir
 from ruocun.session.conversation import Conversation
 from ruocun.session.session import Session
@@ -49,6 +50,13 @@ async def run():
     assert sum(hit.text == calls[2]["content"] for hit in code) == 1, code
     process_only = await search_history(project, 'implementation', limit=2)
     assert all(hit.text != calls[3]['content'] for hit in process_only), process_only
+
+    vectors = root / "offline.vec"
+    configureVectors(project, 'local', model=str(vectors), allow_history=True)
+    assert not await search_history(project, '断层', limit=1)
+    vectors.write_text("2 2\nrecoverpagecursor 1 0\n断层 1 0\n", encoding='utf-8')
+    dense = await search_history(project, '断层', limit=1)
+    assert len(dense) == 1 and dense[0].text == calls[2]['content'], dense
 
 asyncio.run(run())
 ''')

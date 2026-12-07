@@ -126,7 +126,7 @@ def _search(
         _CONFIG,
         vectors=vectors,
         query_vector=query_vector,
-        dense_threshold=-1.0 if include_superseded else 0.84,
+        dense_threshold=float("-inf") if include_superseded else 0.84,
         text_behavior={
             identity: message_behavior(
                 rows[0].role, rows[0].kind, "\n".join(row.text for row in rows)

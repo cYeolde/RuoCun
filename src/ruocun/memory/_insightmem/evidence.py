@@ -59,7 +59,9 @@ def spans_overlap(spans: Sequence[Span], selected: Sequence[Span]) -> bool:
 
 def candidate_order(ranked: list[str], chunks_by_id: Mapping[str, Chunk]) -> list[str]:
     """Move exact duplicate bodies behind unique ones without dropping any."""
-    seen, unique, repeated = set(), [], []
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[str] = []
+    repeated: list[str] = []
     for chunk_id in ranked:
         chunk = chunks_by_id[chunk_id]
         key = (chunk["role"], chunk["kind"], chunk["raw_content"])
