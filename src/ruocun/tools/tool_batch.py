@@ -17,7 +17,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..approval.types import BatchDecisions
+from ..approval.types import BatchDecisions, approvalChanged, currentApproval
 from ..client.types import ChatMessage, ImageData
 from ..hooks.hooks import HookDecision, HookOutcome, HookRuntime, HookSpec, RunCtx
 from ..hooks.journal import HookOutcomeUnknown, hookJSON, runJournaledHooks
@@ -150,6 +150,7 @@ async def executeToolBatch(
 
     results: dict[str, ChatMessage] = {}
     ready: dict[str, BatchCall] = {}
+    approval_checks: dict[str, Callable[[], bool]] = {}
     arguments: dict[str, dict[str, Any]] = {}
     invalid_exec: set[str] = set()
     failed_exec: set[str] = set()
@@ -227,6 +228,8 @@ async def executeToolBatch(
     async def dispatch(call: BatchCall) -> ChatMessage:
         call_id, tool, raw = call.call_id, call.tool, call.raw_args
         async with AsyncExitStack() as execution:
+            token = currentApproval.set(approval_checks.get(call_id))
+            execution.callback(currentApproval.reset, token)
             execution.enter_context(call_scope() if call_scope is not None else nullcontext())
             if reason := stop_reason(tool):
                 return _message(call_id, reason)
@@ -302,7 +305,7 @@ async def executeToolBatch(
                     dispatch_ctx = replace(dispatch_ctx, persistFileRecoveryEvidence=persist_file_evidence)
             image = None
             finished_handler = False
-            if reason := stop_reason(tool):
+            if reason := stop_reason(tool) or ("Error: 审批期间权限已收紧，工具未执行。" if approvalChanged() else None):
                 # 执行意图已经落盘，此时仍可在进入处理器前停止。
                 result = reason
                 failed = True
@@ -378,6 +381,8 @@ async def executeToolBatch(
             approved = await authorize_batch(group)
         except Exception as exc:
             raise _ApprovalIncomplete from exc
+        if isinstance(approved, BatchDecisions):
+            approval_checks.update(approved.checks)
         for call in group:
             if ctx.signal.is_set():
                 results[call.call_id] = _message(call.call_id, _CANCELLED)

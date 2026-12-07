@@ -305,3 +305,54 @@ def test_extra_directory_approval_uses_mode_for_concrete_scope(tmp_path, mode, r
         assert target.exists() == execute
         assert sources == ([source] if source else [])
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["directory-ask", "command-deny", "unrelated"])
+def test_directory_approval_rechecks_parent_rules_before_returning_the_plan(tmp_path, change):
+    from ruocun.tools.sandbox import prepareSandboxPlan
+    from ruocun.tools.types import ToolRejected
+
+    async def scenario():
+        project, outside = tmp_path / "workspace", tmp_path / "reports"
+        project.mkdir()
+        outside.mkdir()
+        parent = PermissionRuntime(project, Session("", "fixture", env={}), [], input, True, False, (), set())
+        parent.acceptUserInput("one", "生成报告")
+        async def judge(name, raw, messages):
+            if name == "SandboxWriteDirectory":
+                await parent.command("/permissions add " + {"directory-ask": "ask SandboxWriteDirectory",
+                    "command-deny": "deny Bash", "unrelated": "deny Read(unrelated)"}[change])
+            return True
+        parent.bindClassifier(judge, lambda: [])
+        child = parent.forAgent(project, Session("", "fixture", env={}), "auto")
+        ctx = ToolContext(str(project), sandboxEnabled=True, authorizeSandboxShell=child.authorizeSandboxShell)
+        command = "echo fixture"
+        assert await child.authorize(execShellTool, json.dumps({"command": command}))
+        plan = child.getShellPlan(command, str(project))
+        async def request():
+            return await prepareSandboxPlan(plan, ctx, [str(outside)])
+        if change == "unrelated":
+            assert (await request()).additionalWriteDirectories
+        else:
+            with pytest.raises(ToolRejected):
+                await request()
+    asyncio.run(scenario())
+
+
+
+def test_late_confirmed_shell_exit_releases_a_previously_failed_revocation(tmp_path):
+    import threading
+
+    async def scenario():
+        runtime = PermissionRuntime(tmp_path, Session("", "fixture", env={}), [], input, False, False, (), set())
+        runtime.acceptUserInput("one", "导出文件")
+        lease = runtime.shellTask().acquire(threading.Event())
+        async def failed_stop():
+            raise RuntimeError("fixture stop unconfirmed")
+        lease.transfer(failed_stop)
+        runtime.endTask()
+        with pytest.raises(RuntimeError, match="fixture stop unconfirmed"):
+            await runtime.waitForShellRevocation()
+        lease.finish()
+        await runtime.waitForShellRevocation()
+    asyncio.run(scenario())

@@ -338,7 +338,10 @@ class TaskManager:
             self.background.fail(error)
         finally:
             if execution.lease is not None:
-                execution.lease.finish()
+                if status == "unknown":
+                    execution.lease.fail(RuntimeError(result))
+                else:
+                    execution.lease.finish()
             self._monitors.pop(task.runId, None)
             self._gc()
 

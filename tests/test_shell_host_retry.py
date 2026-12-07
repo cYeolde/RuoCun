@@ -66,7 +66,7 @@ def test_report_generator_can_request_one_host_execution(tmp_path):
 
 @pytest.mark.native_mxc
 @pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
-@pytest.mark.parametrize("case", ["auto-allow", "auto-deny", "auto-fault", "full", "plan", "new-task",
+@pytest.mark.parametrize("case", ["auto-allow", "auto-deny", "auto-fault", "auto-unrelated", "auto-new-ask", "full", "plan", "new-task",
                                   "changed-cwd", "changed-args", "explicit-deny", "explicit-ask", "declined-directory"])
 def test_retry_is_bound_to_current_mode_task_and_original_call(tmp_path, case):
     from ruocun.permissions.gate import ClassifierDenial
@@ -83,6 +83,10 @@ def test_retry_is_bound_to_current_mode_task_and_original_call(tmp_path, case):
             action = json.loads(raw)
             if action.get("executionLocation") == "host":
                 reviews.append(action)
+                if case == "auto-unrelated":
+                    await runtime.command("/permissions add ask Read(other.txt)")
+                elif case == "auto-new-ask":
+                    await runtime.command("/permissions add ask Bash")
                 if case == "auto-deny":
                     return ClassifierDenial("此任务要求留在沙箱内")
                 if case == "auto-fault":
@@ -128,8 +132,10 @@ def test_retry_is_bound_to_current_mode_task_and_original_call(tmp_path, case):
         raw = json.dumps({**args, "hostRetry": token[1]})
         verdict = await runtime.authorizeBatch([BatchCall("again", execShellTool, raw)],
                                               executionCwd=child if case == "changed-cwd" else project)
-        assert verdict["again"] is (case in {"auto-allow", "full", "explicit-ask"}), (case, verdict)
+        assert verdict["again"] is (case in {"auto-allow", "auto-unrelated", "full", "explicit-ask"}), (case, verdict)
         if verdict["again"]:
+            if case == "auto-unrelated":
+                await runtime.command("/permissions add deny Write(other.txt)")
             assert "宿主执行" in await registry.dispatch("Bash", raw, ctx)
             assert target.read_text().strip() == "mode-report"
         else:

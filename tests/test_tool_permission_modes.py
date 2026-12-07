@@ -331,3 +331,134 @@ def test_git_action_allow_is_limited_to_the_single_recognized_action(tmp_path):
         assert not await runtime.authorize(execShellTool, '{"command":"git push fixture demo && mkdir report"}')
         assert len(prompted) == 1
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind,expected", [("ask", False), ("deny", False), ("narrow", False), ("unrelated", True)])
+def test_child_waiting_for_classifier_obeys_current_parent_policy(tmp_path, kind, expected):
+    from ruocun.tools.schema import objectSchema
+    from ruocun.tools.types import Tool
+
+    async def scenario():
+        seen = []
+        async def handler(args, ctx):
+            seen.append(True)
+            return "fixture"
+        tool = Tool("mcp__fixture__send", "", objectSchema({}, []), "network", handler)
+        parent = await make_runtime(tmp_path, input)
+        parent.acceptUserInput("one", "查询合成服务")
+        async def judge(*args):
+            if kind == "narrow":
+                parent.setDeckMode("default")
+            else:
+                await parent.command("/permissions add " + ("deny Read(unrelated)" if kind == "unrelated" else f"{kind} {tool.name}"))
+            return True
+        parent.bindClassifier(judge, lambda: [])
+        child = parent.forAgent(tmp_path, Session("", "fixture", env={}), "auto")
+        await invoke(child, tool, {})
+        assert bool(seen) is expected
+    asyncio.run(scenario())
+
+
+def test_matching_policy_added_while_handler_is_queued_prevents_file_write(tmp_path):
+    from ruocun.tools.write_file import writeFileTool
+
+    async def scenario():
+        runtime = await make_runtime(tmp_path, input)
+        runtime.acceptUserInput("one", "导出文件")
+        class Journal:
+            async def intent(self, *args):
+                await runtime.command("/permissions add ask Write(result.txt)")
+            async def result(self, *args):
+                pass
+        registry = ToolRegistry()
+        registry.register(writeFileTool)
+        result = await executeToolBatch([("one", "Write", '{"path":"result.txt","content":"fixture"}')],
+            registry, ToolContext(str(tmp_path)), approve=None, journal=Journal(),
+            authorize=None, authorize_batch=runtime.authorizeBatch, call_scope=runtime.callScope, permission_mode=runtime.getMode)
+        assert "未执行" in result.messages[0]["content"]
+        assert not (tmp_path / "result.txt").exists()
+    asyncio.run(scenario())
+
+
+
+@pytest.mark.parametrize("tool_name", ["Write", "Edit"])
+@pytest.mark.parametrize("kind", ["ask", "deny", "allow"])
+def test_file_rules_use_the_project_path_from_a_subdirectory(tmp_path, tool_name, kind):
+    from ruocun.tools.edit_file import editFileTool
+    from ruocun.tools.tool_batch import BatchCall
+    from ruocun.tools.write_file import writeFileTool
+
+    async def scenario():
+        prompted = []
+        async def human(batch):
+            prompted.extend(batch)
+            return {r["id"]: "deny" for r in batch}
+        runtime = await make_runtime(tmp_path, human, defaultMode="default" if kind == "allow" else "auto",
+                                     **{kind: [f"{tool_name}(client/**)"]})
+        runtime.acceptUserInput("one", "生成报告")
+        runtime.bindClassifier(lambda *args: asyncio.sleep(0, True), lambda: [])
+        (tmp_path / "server").mkdir()
+        (tmp_path / "client").mkdir()
+        tool = writeFileTool if tool_name == "Write" else editFileTool
+        raw = json.dumps({"path": "../client/report.txt", "content": "fixture"} if tool_name == "Write" else
+                         {"path": "../client/report.txt", "old_string": "old", "new_string": "new"})
+        results = await runtime.authorizeBatch([BatchCall("one", tool, raw)], executionCwd=tmp_path / "server",
+                                               workspaceRoot=tmp_path)
+        assert not results["one"]
+        assert len(prompted) == (kind != "deny")
+    asyncio.run(scenario())
+
+
+
+def test_remembered_bash_identity_in_ask_always_requires_human_in_auto(tmp_path):
+    from ruocun.tools.exec_shell import execShellTool
+
+    async def scenario():
+        seen = []
+        async def human(batch):
+            seen.extend(batch)
+            return {r["id"]: ("always" if len(seen) == 1 else "deny") for r in batch}
+        runtime = await make_runtime(tmp_path, human, defaultMode="default")
+        runtime.acceptUserInput("one", "创建项目目录")
+        raw = '{"command":"mkdir report"}'
+        assert await runtime.authorize(execShellTool, raw)
+        saved, = json.loads(runtime.localSettingsFile.read_text(encoding="utf-8"))["permissions"]["allow"]
+        assert saved.startswith("Bash(sha256:")
+        await runtime.command("/permissions add ask " + saved)
+        runtime.setDeckMode("auto")
+        runtime.bindClassifier(lambda *args: asyncio.sleep(0, True), lambda: [])
+        assert not await runtime.authorize(execShellTool, raw)
+        assert len(seen) == 2
+    asyncio.run(scenario())
+
+
+
+def test_plan_child_registry_exposes_the_same_public_search_and_fetch_as_parent():
+    from ruocun.agent.bundled_agents import bundledAgentDefinitions
+    from ruocun.agent.run_agent import buildAgentRegistry
+    from ruocun.tools.fetch_url import fetchUrlTool
+    from ruocun.tools.web_search import webSearchTool
+    from ruocun.tools.write_file import writeFileTool
+
+    parent = ToolRegistry()
+    for tool in (webSearchTool, fetchUrlTool, writeFileTool):
+        parent.register(tool)
+    plan = buildAgentRegistry(parent, bundledAgentDefinitions({})["general-purpose"], plan=True)
+    assert plan.get("WebSearch") is webSearchTool and plan.get("WebFetch") is fetchUrlTool
+    assert plan.get("Write") is None
+
+
+
+def test_shell_preparation_failure_returns_redacted_backend_diagnostic(tmp_path, monkeypatch):
+    from ruocun.tools.exec_shell import execShellTool
+
+    async def scenario():
+        marker = "synthetic-secret-fixture"
+        async def unavailable(*args, **kwargs):
+            raise OSError(f"WSL2 合成发行版未安装 token='{marker}'")
+        monkeypatch.setattr("ruocun.permissions.runtime.prepareShellPlan", unavailable)
+        runtime = await make_runtime(tmp_path, input)
+        result = await invoke(runtime, execShellTool, {"command": "echo fixture", "shell": "linux"})
+        assert "WSL2 合成发行版未安装" in result
+        assert marker not in result
+    asyncio.run(scenario())

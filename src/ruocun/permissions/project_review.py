@@ -4,29 +4,44 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ..config.native_json import readNativeObjectForWrite
 from ..config.settings_store import updateUserSettings
 from ..tools.types import ToolRejected
-from .settings import AutoModeRules, PermissionsConfig, parseSettings
+from .settings import (
+    AutoModeRules,
+    PermissionMode,
+    PermissionsConfig,
+    narrowMode,
+    parseSettings,
+)
 
 Entry = tuple[str, str, str]
 _RESTRICT = {"deny", "ask", "autoMode.deny", "bashClassifier"}
 
 
 def _restricts(entry: Entry) -> bool:
-    return entry[1] in _RESTRICT or entry[1:] == ("defaultMode", "plan")
+    return entry[1] in _RESTRICT
 
 
-def _effective(approved: set[Entry], proposed: set[Entry]) -> set[Entry]:
+def _effective(approved: set[Entry], proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
     pending = {row[0] for row in proposed - approved if not _restricts(row)}
-    result = {row for row in approved if row in proposed or _restricts(row) or row[0] in pending}
-    for row in proposed:
-        if _restricts(row):
-            if row[1] == "defaultMode":
-                result = {old for old in result if old[:2] != row[:2]}
-            result.add(row)
+    result = {row for row in approved if row[1] != "defaultMode" and (
+        row in proposed or _restricts(row) or row[0] in pending)}
+    result.update(row for row in proposed if _restricts(row))
+    # Removing a mode falls back to the previous tier. Only a reviewed change may broaden it.
+    old_modes = {path: cast(PermissionMode, value) for path, key, value in approved if key == "defaultMode"}
+    new_modes = {path: cast(PermissionMode, value) for path, key, value in proposed if key == "defaultMode"}
+    for path in sources:
+        old, new = old_modes.get(path), new_modes.get(path)
+        before, after = old or base, new or base
+        # Auto / bypass are project grants even if they happen to equal today's fallback.
+        keep_new = (old == new or (new in (None, "default", "plan") and narrowMode(before, after) == after))
+        chosen = new if keep_new else old
+        if chosen:
+            result.add((path, "defaultMode", chosen))
+        base = chosen or base
     return result
 
 
@@ -72,15 +87,15 @@ class ProjectReview:
             raise ToolRejected("项目规则审批记录格式无效。")
         return {(row[0], row[1], row[2]) for row in rows}
 
-    def update(self, proposed: set[Entry]) -> set[Entry]:
+    def update(self, proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
         self.proposed = proposed
         self.approved = self._unpack(readNativeObjectForWrite(self.path))
         # Tightening applies immediately. A later commit cannot silently remove that restriction.
-        effective = _effective(self.approved, proposed)
+        effective = _effective(self.approved, proposed, sources, base)
         if effective != self.approved:
             def tighten(doc: dict[str, Any]) -> bool:
                 current = self._unpack(doc)
-                self.approved = _effective(current, proposed)
+                self.approved = _effective(current, proposed, sources, base)
                 doc["rules"] = sorted(self.approved)
                 return self.approved != current
 

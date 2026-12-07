@@ -30,8 +30,7 @@ class ShellLease(threading.Event):
         try:
             await stop()
         except Exception as error:
-            if not self.done.done():
-                self.done.set_exception(error)
+            self.fail(error)
 
     def transfer(self, stop: Callable[[], Awaitable[None]] | None = None) -> None:
         self.transferred = True
@@ -39,7 +38,16 @@ class ShellLease(threading.Event):
         if super().is_set():
             self.revoke()
 
+    def fail(self, error: Exception) -> None:
+        if not self.done.done():
+            self.done.set_exception(error)
+            # The owner retains this lease so even a later revoke observes the failed stop.
+            self.done.exception()
+
     def finish(self) -> None:
+        if self.done.done() and self.done.exception() is not None:
+            # A verified terminal receipt supersedes an earlier failed attempt to confirm exit.
+            self.done = asyncio.get_running_loop().create_future()
         if not self.done.done():
             self.done.set_result(None)
         self.owner.leases.discard(self)

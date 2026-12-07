@@ -18,13 +18,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
 
 from ..approval.stdin_prompt import makeApprovalPrompt
 from ..approval.store import appendAlwaysApproved, loadAlwaysApproved
-from ..approval.types import ApprovalPrompt, ApprovalRequest, BatchDecisions
+from ..approval.types import (
+    ApprovalPrompt,
+    ApprovalRequest,
+    BatchDecisions,
+    approvalChanged,
+)
 from ..config.compat import Compatibility, CompatibilitySource, auto_approve
 from ..config.trust import hasProjectConfig, shouldTrustProject
 from ..platform.sandbox_policy import (
@@ -32,7 +38,7 @@ from ..platform.sandbox_policy import (
     createSandboxPolicy,
     sandboxEnvironment,
 )
-from ..platform.shell_lifetime import ShellTaskLifetime
+from ..platform.shell_lifetime import ShellLease, ShellTaskLifetime
 from ..platform.shell_plan import ShellExecutionPlan, prepareShellPlan
 from ..session.contract import AcceptedInput
 from ..session.session import Session
@@ -57,6 +63,7 @@ from .project_review import settings as reviewedSettings
 from .rules import (
     CallIdentity,
     Decision,
+    ParsedRule,
     evaluate,
     parseRule,
     recognizesGitPush,
@@ -192,8 +199,8 @@ class PermissionRuntime:
         self._readOnlyRoots = tuple(readOnlyRoots)
         self._fileApprovals = {entry for entry in alwaysApproved if entry.startswith(("file-read:", "file-write:"))}
         self._task = TaskScope()
-        self.hostRetry = HostRetry(self.shellTask, self._allowHostTarget, self._hostPolicy)
-        self._retiringShells: set[asyncio.Future[None]] = set()
+        self.hostRetry = HostRetry(self.shellTask, self._allowHostTarget)
+        self._retiringShells: set[ShellLease] = set()
         self._requestedPush: tuple[str, dict[str, str] | None] = ("", None)
         self._taskFile: Path | None = None
         self._pendingTask: TaskScope | None = None
@@ -365,26 +372,14 @@ class PermissionRuntime:
         absolute = self.cwd / relative_path
         try:
             canonical = absolute.resolve()
-            canonical_relative = canonical.relative_to(self.cwd.resolve()).as_posix()
+            canonical.relative_to(self.cwd.resolve())
         except (OSError, RuntimeError, ValueError):
             return None
+        raw = json.dumps({"path": relative_path})
+        matching = self._restrictionMatcher(tool, raw, None)
         rules = self.getRules()
-        # Windows 文件路径不区分大小写。恢复核验对 ask/deny 同时比较规范路径拼法。
-        restrictions = [parseRule(rule) for decision in ("ask", "deny") for rule in rules[decision]]
-        paths = dict.fromkeys((relative_path, str(absolute), absolute.as_posix(), canonical_relative,
-                               str(canonical), canonical.as_posix()))
-        for path in paths:
-            raw = json.dumps({"path": path})
-            identity = toCcIdentity(tool, raw)
-            if (requiresCredentialApproval(tool, raw, self.cwd) or identity is None
-                    or evaluate(rules, identity) in {"ask", "deny"}):
-                return None
-            if os.name == "nt":
-                normalized: CallIdentity = {"ccTool": tool, "value": path.replace("\\", "/").casefold()}
-                if any(ruleMatches({"tool": tool, "specifier": rule["specifier"].replace("\\", "/").casefold()},
-                                   normalized) for rule in restrictions
-                       if rule["tool"] == tool and "specifier" in rule):
-                    return None
+        if requiresCredentialApproval(tool, raw, self.cwd) or matching(rules["deny"]) or matching(rules["ask"]):
+            return None
         return FileEffect.for_tool(tool, json.dumps({"path": str(canonical)}), self.cwd)
 
     def shellTask(self) -> ShellTaskLifetime:
@@ -393,11 +388,12 @@ class PermissionRuntime:
     async def waitForShellRevocation(self) -> None:
         pending = tuple(self._retiringShells)
         if pending:
-            await asyncio.gather(*(asyncio.shield(item) for item in pending))
+            await asyncio.gather(*(asyncio.shield(lease.done) for lease in pending))
             self._retiringShells.difference_update(pending)
 
     def revokeShellTask(self) -> None:
-        self._retiringShells.update(self._task.shell_lifetime.revoke())
+        self._retiringShells.update(self._task.shell_lifetime.leases)
+        self._task.shell_lifetime.revoke()
         self._task.shell_roots.clear()
 
     def endTask(self) -> None:
@@ -418,9 +414,6 @@ class PermissionRuntime:
         version = task.fingerprint(path)
         if version is not None:
             task.written[path] = version
-
-    def _hostPolicy(self) -> str:
-        return json.dumps([self.getMode(), self.getRules(), self.protectedSettings], sort_keys=True)
 
     def _protectedOutput(self, plan: ShellExecutionPlan, path: Path) -> bool:
         policy = plan.sandbox or createSandboxPolicy(plan.workspaceRoot or self.cwd, dict(plan.environment))
@@ -482,7 +475,13 @@ class PermissionRuntime:
                         tier.state = "已参与合并"
         project_tiers = [tier for tier in self._tiers if tier.active and tier.isProject() and tier.path is not None]
         proposed = {entry for tier in project_tiers if tier.path is not None for entry in projectEntries(tier.path, tier.config)}
-        effective = self.projectReview.update(proposed) if project_tiers else set()
+        base_mode: PermissionMode = "auto"
+        for tier in self._tiers:
+            if tier.isProject():
+                break
+            if tier.active and "defaultMode" in tier.config:
+                base_mode = tier.config["defaultMode"]
+        effective = self.projectReview.update(proposed, [str(t.path) for t in project_tiers], base_mode) if project_tiers else set()
         for tier in self._tiers:
             if tier.active:
                 if tier.isProject() and tier.path is not None:
@@ -582,6 +581,63 @@ class PermissionRuntime:
         await appendRule(self.localSettingsFile, rule)
         self.projectReview.remember(self.localSettingsFile, "allow", rule)
 
+    def _restrictionMatcher(self, name: str, raw: str, plan: ShellExecutionPlan | None,
+                            scope: str | None = None, *, cwd: Path | None = None,
+                            workspace: Path | None = None) -> Callable[[list[str]], set[str]]:
+        identity = toCcIdentity(name, raw) or {"ccTool": name, "value": ""}
+        identities: list[CallIdentity] = [identity]
+        file_call = identity["ccTool"] in {"Read", "Write", "Edit"} and bool(identity["value"])
+        if file_call:
+            absolute = (cwd or self.cwd) / identity["value"]
+            resolved = Path(os.path.realpath(absolute))
+            root = (workspace or self.cwd).resolve()
+            paths = {identity["value"], str(absolute), absolute.as_posix(), str(resolved), resolved.as_posix()}
+            if resolved.is_relative_to(root):
+                paths.add(resolved.relative_to(root).as_posix())
+            identities = [{"ccTool": identity["ccTool"], "value": path} for path in paths]
+        if plan is not None:
+            identities.extend({"ccTool": "Bash", "value": part} for part in (*plan.analysis.commands, plan.command))
+        if name == "PushBranch" or plan is not None and any(
+            recognizesGitPush(part, windows=plan.dialect == "cmd") for part in plan.analysis.commands
+        ):
+            identities.append(_GIT_PUSH)
+        exact = None
+        if plan is not None:
+            exact = rememberRule("Bash", raw, self._shellScope(plan))
+        elif name.startswith("mcp__"):
+            exact = rememberRule(name, raw, scope)
+
+        def matches(rule: str) -> bool:
+            parsed = parseRule(rule)
+            if rule == exact or any(ruleMatches(parsed, item) for item in identities):
+                return True
+            if "specifier" not in parsed:
+                return False
+            tool = parsed["tool"]
+            windows_file = file_call and os.name == "nt" and tool == identity["ccTool"]
+            windows_command = plan is not None and plan.dialect == "cmd" and tool == "Bash"
+            if not (windows_file or windows_command):
+                return False
+            def normalize(value: str) -> str:
+                return (value.replace("\\", "/") if windows_file else value).casefold()
+            folded: ParsedRule = {"tool": tool, "specifier": normalize(parsed["specifier"])}
+            return any(ruleMatches(folded, {"ccTool": item["ccTool"], "value": normalize(item["value"])})
+                       for item in identities if item["ccTool"] == tool)
+
+        def matching(entries: list[str]) -> set[str]:
+            return {rule for rule in entries if matches(rule)}
+        return matching
+
+    def _approvalCheck(self, matching: Callable[[list[str]], set[str]]) -> Callable[[], bool]:
+        mode = self.getMode()
+        previous_ask = matching(self.getRules()["ask"])
+        def current() -> bool:
+            now = self.getMode()
+            rules = self.getRules()
+            return (narrowMode(now, mode) == mode and not matching(rules["deny"])
+                    and (now == "bypassPermissions" or not matching(rules["ask"]) - previous_ask))
+        return current
+
     async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None,
                              workspaceRoot: Path | None = None) -> dict[str, bool]:
         task = self._task
@@ -593,7 +649,7 @@ class PermissionRuntime:
         plans: dict[tuple[str, str], ShellExecutionPlan] = {}
         unavailable: set[str] = set()
         host_requests: dict[str, tuple[str, HostRequest]] = {}
-        host_policy = ""
+        guards: dict[str, Callable[[], bool]] = {}
         for call in calls:
             if call.tool.name in {"Bash", "Monitor"}:
                 args = json.loads(call.raw_args)
@@ -609,7 +665,9 @@ class PermissionRuntime:
                     try:
                         prepared_plan = await prepareShellPlan(command, str(executionCwd or self.cwd),
                                                                environ=self._executionEnv, shell=shell)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError) as error:
+                        detail = redactSecrets(self._redact(str(error)))
+                        decisions.reasons[call.call_id] = f"Shell 执行环境准备失败：{detail or type(error).__name__}"
                         unavailable.add(call.call_id)
                         continue
                     policy = self.sandboxPolicy if prepared_plan.wslDistribution is None else None
@@ -650,7 +708,6 @@ class PermissionRuntime:
                     if host is None:
                         decisions[call.call_id] = False
                         continue
-                    host_policy = host_policy or self._hostPolicy()
                     host_requests[call.call_id] = (shell_args["hostRetry"], host)
             if file_effect is not None:
                 effects[call.call_id] = file_effect
@@ -701,24 +758,13 @@ class PermissionRuntime:
                     decision = "ask"
             hook = call.hook_decision
             rules = self.getRules()
-            identity = toCcIdentity(tool.name, raw) or {"ccTool": tool.name, "value": ""}
-            identities: list[CallIdentity] = [identity]
-            if plan is not None:
-                identities += [{"ccTool": "Bash", "value": part}
-                               for part in (*plan.analysis.commands, plan.command)]
-            if tool.name == "PushBranch" or plan is not None and any(
-                recognizesGitPush(part, windows=plan.dialect == "cmd") for part in plan.analysis.commands
-            ):
-                identities.append(_GIT_PUSH)
-            exact = rememberRule(tool.name, raw, tool.approvalScope) if tool.name.startswith("mcp__") else None
-
-            def matches(entries: list[str]) -> bool:
-                return (exact is not None and exact in entries
-                        or any(ruleMatches(parseRule(rule), item) for rule in entries for item in identities))
-
-            if hook == "deny" or matches(rules["deny"]):
+            matching = self._restrictionMatcher(tool.name, raw, plan, tool.approvalScope,
+                                                cwd=executionCwd, workspace=workspaceRoot)
+            guard = self._approvalCheck(matching)
+            guards[call.call_id] = guard
+            if hook == "deny" or matching(rules["deny"]):
                 decision = "deny"
-            elif decision != "deny" and self.getMode() != "bypassPermissions" and (hook == "ask" or matches(rules["ask"])):
+            elif decision != "deny" and self.getMode() != "bypassPermissions" and (hook == "ask" or matching(rules["ask"])):
                 decision = "ask"
                 force_human.add(call.call_id)
             credential = requiresCredentialApproval(tool.name, raw, executionCwd or self.cwd)
@@ -771,7 +817,7 @@ class PermissionRuntime:
         def current(call_id: str) -> bool:
             return (task is self._task and (not task.input_id or task.active)
                     and (call_id not in effects or not task.blocks(effects[call_id]))
-                    and network_effects.get(call_id) not in task.network_denials)
+                    and network_effects.get(call_id) not in task.network_denials and guards[call_id]())
 
         if requests:
             answers = await self.gate.requestBatch(requests, forceHuman=force_human, current=current)
@@ -791,10 +837,11 @@ class PermissionRuntime:
                 decisions[call_id] = False
         for call_id, (token, request) in host_requests.items():
             if decisions.get(call_id):
-                if host_policy != self._hostPolicy() or request.task.closed:
+                if request.task.closed:
                     decisions[call_id] = False
                 else:
-                    self.hostRetry.grant(token, request, host_policy)
+                    self.hostRetry.grant(token, request, partial(current, call_id))
+        decisions.checks = {key: partial(current, key) for key in guards if decisions.get(key)}
         approved = {(args.get("shell", "native"), args["command"]) for call in calls
                     if call.tool.name in {"Bash", "Monitor"} and decisions.get(call.call_id)
                     for args in (json.loads(call.raw_args),)}
@@ -859,7 +906,7 @@ class PermissionRuntime:
             "summary": ("写入工作区外路径:" if write else "访问工作区外路径:") + absolute,
         }
         decision = (await self._prompt([request])).get(id, "deny")
-        if (not task.active or task is not self._task or key != _canonical(absolute)
+        if (approvalChanged() or not task.active or task is not self._task or key != _canonical(absolute)
                 or task.decision(key, write) is False):
             return False
         effect = FileEffect(key, write)
@@ -916,6 +963,8 @@ class PermissionRuntime:
         if mode == "plan":
             raise ToolRejected("Plan 不能增加 Shell 的可写目录。")
         force_human: set[str] = set()
+        command_current = self._approvalCheck(self._restrictionMatcher(toolName, json.dumps({"command": plan.command}), plan))
+        directory_checks: list[Callable[[], bool]] = []
         identities: dict[str, tuple[int, int]] = {}
         labels = {"once": "仅本次命令", "task": "当前任务内复用", "background": "仅本次后台进程树，允许跨过任务结束"}
         for requested in requested_roots:
@@ -937,7 +986,11 @@ class PermissionRuntime:
                 raise ToolRejected("该额外目录与当前任务的授权冲突，命令未执行。")
             info = Path(root).stat()
             identities[root] = (info.st_dev, info.st_ino)
-            directory_rule = evaluate(self.getRules(), {"ccTool": "SandboxWriteDirectory", "value": root})
+            directory: CallIdentity = {"ccTool": "SandboxWriteDirectory", "value": root}
+            def directory_matches(entries: list[str], target: CallIdentity = directory) -> set[str]:
+                return {entry for entry in entries if ruleMatches(parseRule(entry), target)}
+            directory_checks.append(self._approvalCheck(directory_matches))
+            directory_rule = evaluate(self.getRules(), directory)
             if directory_rule == "deny":
                 raise ToolRejected("权限规则禁止向该目录授予 Shell 写入权限。")
             reusable = scope != "background" and (scoped is True or task.shell_roots.get(root) == identities[root])
@@ -958,7 +1011,8 @@ class PermissionRuntime:
             if not self._interactive and (mode != "auto" or force_human):
                 raise ToolRejected("本次额外目录要求人工确认，无人值守会话已停止执行。")
             answers = await self.gate.requestBatch([request for _, request in pending], forceHuman=force_human)
-            if not task.active or task is not self._task or mode != self.getMode():
+            if (not task.active or task is not self._task or approvalChanged()
+                    or not command_current() or not all(check() for check in directory_checks)):
                 raise ToolRejected("审批期间任务或权限模式已更换，命令未执行。")
             for root, request in pending:
                 key = request["id"]

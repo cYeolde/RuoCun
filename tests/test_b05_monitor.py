@@ -205,3 +205,40 @@ def test_monitor_owner_loss_keeps_history_without_restarting_the_command(tmp_pat
                                  str(tmp_path), str(archive.resolve()), str(source)],
                                 capture_output=True, text=True, encoding="utf-8", timeout=20)
         assert result.returncode == 0, result.stderr + result.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses controlled Windows SQLite")
+def test_unconfirmed_monitor_exit_blocks_task_directory_revocation(tmp_path):
+    from test_n15_managed_shell import _run_case
+
+    body = _MONITOR[:_MONITOR.index("async def scenario():")] + r'''
+import threading
+from unittest.mock import patch
+from ruocun.platform.shell_lifetime import ShellTaskLifetime
+
+async def scenario():
+    session = Session('synthetic', 'synthetic', env={})
+    store = await Conversation.open(root/'session', 'unknown', root, runtime, session, 'fixture', resume=False)
+    background = BackgroundRuntime(store=store, workspaceRoot=root)
+    await background.bind()
+    manager = TaskManager(store, background)
+    lifetime = ShellTaskLifetime()
+    signal = threading.Event()
+    try:
+        await store.intent('one', 'Monitor', json.dumps({'command': 'echo fixture', 'description': 'fixture', 'timeout_ms': 1000}), True)
+        plan = buildShellPlan('echo fixture', str(root), analyze=False)
+        with patch('ruocun.agent.tasks.runMonitor', side_effect=RuntimeError('fixture stop unconfirmed')):
+            task = await manager.launch_monitor(plan, 'fixture', timeout_ms=1000,
+                parent=store.current_agent_parent(), parent_signal=signal, sandbox_enabled=False, lease=lifetime.acquire(signal))
+            await store.result('one', 'registered')
+            async with asyncio.timeout(5):
+                while task.status != 'unknown':
+                    await asyncio.sleep(.01)
+        results = await asyncio.gather(*lifetime.revoke(), return_exceptions=True)
+        assert len(results) == 1 and isinstance(results[0], Exception), results
+    finally:
+        await manager.close()
+        await store.close()
+asyncio.run(scenario())
+'''
+    _run_case(body, tmp_path)

@@ -46,7 +46,7 @@ from ..tools.agent import AgentFailure, AgentRequest
 from ..tools.registry import ToolRegistry, ToolSnapshot
 from ..tools.tool_batch import UnknownToolOutcome
 from ..tools.tools_for_mode import apiToolsForMode
-from ..tools.types import ToolContext
+from ..tools.types import ToolContext, allowedInPlan
 from .agent_defs import AgentDefinition
 from .agent_handoff import Handoff
 from .agent_hooks import startAgentHooks, stopAgentHooks
@@ -94,8 +94,7 @@ def buildAgentRegistry(
                              and (not is_async or tool.name in _BACKGROUND_TOOLS)
                              and (tool.name in memory_tools or (tool.name not in definition.disallowed_tools
                                   and (allowed is None or allowed == ("*",) or tool.name in allowed)))
-                             and (not plan or (tool.capability not in {"write", "exec", "network"}
-                                              and not tool.name.startswith("mcp__"))))
+                             and (not plan or allowedInPlan(tool.name, tool.capability)))
 
 
 def _positive_integer(value: str | None, default: int) -> int:

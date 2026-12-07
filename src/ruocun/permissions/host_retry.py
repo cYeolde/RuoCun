@@ -55,11 +55,10 @@ def _arguments(args: dict[str, Any]) -> str:
 
 class HostRetry:
     def __init__(self, task: Callable[[], ShellTaskLifetime],
-                 allowed: Callable[[ShellExecutionPlan, Path], bool],
-                 policy: Callable[[], str]) -> None:
-        self._task, self._allowed, self._policy = task, allowed, policy
+                 allowed: Callable[[ShellExecutionPlan, Path], bool]) -> None:
+        self._task, self._allowed = task, allowed
         self._requests: dict[str, HostRequest] = {}
-        self._grants: dict[str, tuple[HostRequest, str]] = {}
+        self._grants: dict[str, tuple[HostRequest, Callable[[], bool]]] = {}
 
     def clear(self) -> None:
         self._requests.clear()
@@ -92,14 +91,14 @@ class HostRetry:
         request = self._requests.pop(token, None) if isinstance(token, str) else None
         return request if request and self._current(request, args, plan) else None
 
-    def grant(self, token: str, request: HostRequest, policy: str) -> None:
+    def grant(self, token: str, request: HostRequest, current: Callable[[], bool]) -> None:
         if len(self._grants) >= 32:
             self._grants.pop(next(iter(self._grants)))
-        self._grants[token] = (request, policy)
+        self._grants[token] = (request, current)
 
     def consume(self, args: dict[str, Any], plan: ShellExecutionPlan) -> HostRequest:
         approved = self._grants.pop(args["hostRetry"], None)
-        if (not approved or approved[1] != self._policy()
+        if (not approved or not approved[1]()
                 or not self._current(approved[0], args, plan)):
             raise ToolRejected("宿主重试凭据已使用、上下文已改变或尚未获得本次审批。")
         return approved[0]
