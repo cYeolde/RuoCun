@@ -238,8 +238,9 @@ class HistoryStore:
             return conn is not None and self._owner(conn) is not None
 
     def _owner(self, conn: sqlite3.Connection) -> sqlite3.Row | None:
-        return conn.execute("SELECT * FROM history_workspaces WHERE owner=?",
-                            (self.project.workspace_key,)).fetchone()
+        row: sqlite3.Row | None = conn.execute("SELECT * FROM history_workspaces WHERE owner=?",
+                                               (self.project.workspace_key,)).fetchone()
+        return row
 
     def enable(self) -> bool:
         with self._connection(create=True, write=True) as conn:
@@ -283,7 +284,7 @@ class HistoryStore:
 
     def _source(self, conn: sqlite3.Connection, owner: str) -> sqlite3.Row | None:
         reader = self.project.workspace_key
-        entry = conn.execute("""SELECT * FROM history_workspaces w WHERE w.owner=? AND (w.owner=? OR EXISTS(
+        entry: sqlite3.Row | None = conn.execute("""SELECT * FROM history_workspaces w WHERE w.owner=? AND (w.owner=? OR EXISTS(
             SELECT 1 FROM history_grants g WHERE g.owner=w.owner AND g.reader=?))""",
             (owner, reader, reader)).fetchone()
         if entry is not None and owner != reader:
