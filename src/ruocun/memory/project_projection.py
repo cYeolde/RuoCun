@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Callable, Iterable
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
+    from .history_store import HistoryStore
     from .project_store import ProjectMemory
     from .store import MemoryStore
 
 _BLOCK = re.compile(r"\[\[ruocun-memory ([^\s\]]+) ([^\s\]]+)\]\]\n(.*?)\n\[\[/ruocun-memory\]\]", re.S)
+_OPEN_BLOCK = re.compile(r"\[\[ruocun-memory ([^\s\]]+) ([^\s\]]+)\]\]")
 _DERIVED = re.compile(r"\[\[ruocun-derived ([^\s\]]+)\]\]\n(.*?)\n\[\[/ruocun-derived\]\]", re.S)
+_OPEN_DERIVED = re.compile(r"\[\[ruocun-derived ([^\s\]]+)\]\]")
+_HISTORY_REFS = "ruocun_history_refs"
 _WITHDRAWN = "（先前读取的记忆已失效）"
 _CHANGED_SOURCE = "（本次发送前复核：来源已变，需核对当前文件。）"
 _STALE_SOURCE = "（来源已过期或无法核实，旧证据已略去。）"
@@ -21,9 +27,18 @@ def _refs(encoded: str) -> tuple[tuple[str, str], ...]:
     return tuple((unquote(i), unquote(v)) for part in encoded.split(",") for i, _, v in [part.partition("@")])
 
 
+def _message_history_refs(message: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    values = message.get(_HISTORY_REFS)
+    if message.get("role") not in {"assistant", "tool"} or not isinstance(values, list):
+        return ()
+    return tuple((item[0], item[1]) for item in values if isinstance(item, list) and len(item) == 2
+                 and isinstance(item[0], str) and item[0].startswith("hr-") and isinstance(item[1], str))
+
+
 def memory_versions(messages: Iterable[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
     refs: dict[tuple[str, str], None] = {}
     for message in messages:
+        refs.update(dict.fromkeys(_message_history_refs(message)))
         value = message.get("content")
         if message.get("role") not in {"system", "tool"} or not isinstance(value, str) or "[[ruocun-" not in value:
             continue
@@ -31,7 +46,41 @@ def memory_versions(messages: Iterable[dict[str, Any]]) -> tuple[tuple[str, str]
             refs[unquote(match[1]), unquote(match[2])] = None
         for match in _DERIVED.finditer(value):
             refs.update(dict.fromkeys(_refs(match[1])))
+        # 工具结果可能裁掉结束标记。受保护的半段仍有来源，不能作为新原文入库。
+        for match in _OPEN_BLOCK.finditer(value):
+            identity = unquote(match[1])
+            if identity.startswith("hr-"):
+                refs[identity, unquote(match[2])] = None
+        for match in _OPEN_DERIVED.finditer(value):
+            refs.update(dict.fromkeys(ref for ref in _refs(match[1]) if ref[0].startswith("hr-")))
     return tuple(refs)
+
+
+def _history_version(superseded_by: str | None) -> str:
+    return "1" if superseded_by is None else sha256(superseded_by.encode("utf-8")).hexdigest()
+
+
+def mark_history(ref: str, text: str, *, superseded_by: str | None = None) -> str:
+    return mark_memory(ref, _history_version(superseded_by), text)
+
+
+def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
+    try:
+        row = history.read(ref, context=0)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    return row is not None and version == _history_version(row.superseded_by)
+
+
+def history_refs(messages: Iterable[dict[str, Any]], *, project: ProjectMemory | None = None) -> list[list[str]]:
+    """提取派生消息应沿用的历史引用，可按发送时的工作区权限筛选。"""
+    refs = [(identity, version) for identity, version in memory_versions(messages) if identity.startswith("hr-")]
+    if project is not None and refs:
+        from .history_store import HistoryStore
+
+        history = HistoryStore(project)
+        refs = [(identity, version) for identity, version in refs if _history_permitted(history, identity, version)]
+    return [list(ref) for ref in refs]
 
 
 def mark_derived(text: str, versions: Iterable[tuple[str, str]]) -> str:
@@ -63,6 +112,22 @@ def filter_projection(messages: list[dict[str, Any]], permitted: Callable[[str, 
             # A tool result cut at its output limit can end inside the protected block.
             value = re.sub(r"\[\[ruocun-(?:memory|derived) [\s\S]*$", _WITHDRAWN, value)
             message = {**message, "content": value}
+        if _HISTORY_REFS in message:
+            refs = _message_history_refs(message)
+            message = {key: content for key, content in message.items() if key != _HISTORY_REFS}
+            if any(permitted(identity, version) is False for identity, version in refs):
+                message["content"] = _WITHDRAWN
+                for key in ("reasoningContent", "reasoning_content"):
+                    if key in message:
+                        message[key] = _WITHDRAWN
+                for key in ("reasoning_details", "responseItems", "imageData"):
+                    message.pop(key, None)
+                if isinstance(message.get("tool_calls"), list):
+                    message["tool_calls"] = [
+                        {**call, "function": {**call["function"], "arguments": "{}"}}
+                        if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                        for call in message["tool_calls"]
+                    ]
         result.append(message)
     return result
 
@@ -85,7 +150,7 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
         return filter_projection(messages, lambda _id, _ver: False)
     versions = memory_versions(messages)
     permissions: dict[tuple[str, str], bool | str] = {}
-    markdown = {ref for ref in versions if not ref[0].startswith("pm-")}
+    markdown = {ref for ref in versions if not ref[0].startswith(("pm-", "hr-"))}
     for key, state in store.projectionStates(markdown).items():
         permissions[key] = _CHANGED_SOURCE if state == "changed" else _STALE_SOURCE if state == "stale" else True
     for identity in dict.fromkeys(i for i, _ in versions if i.startswith("pm-")):
@@ -96,4 +161,10 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
         key = row.id, str(row.version)
         permissions[key] = (_CHANGED_SOURCE if source_state == "来源已变" else _STALE_SOURCE
                             if source_state == "来源无法核实" else True)
+    historical = [(identity, version) for identity, version in versions if identity.startswith("hr-")]
+    if historical:
+        from .history_store import HistoryStore
+
+        history = HistoryStore(project)
+        permissions.update({ref: _history_permitted(history, *ref) for ref in historical})
     return filter_projection(messages, lambda identity, version: permissions.get((identity, version), False))

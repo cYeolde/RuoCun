@@ -19,24 +19,40 @@ async def projectCommand(text: str, project: ProjectMemory, store: MemoryStore, 
     try:
         words = shlex.split(text, posix=False)
         args = [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in (chr(34), "'") else w for w in words[2:]]
+        if args[:1] == ["history"]:
+            from .project_history_command import project_history_command
+
+            return await project_history_command(args[1:], project, runtime)
+        if not args or args[0] in {"status", "enable", "vectors"}:
+            from ..memory.history_store import HistoryStore
+
+            history_enabled = await asyncio.to_thread(lambda: HistoryStore(project).enabled)
+        else:
+            history_enabled = False
         if args in ([], ["status"], ["enable"]):
             status = await memoryCommand(text, store, project=project)
-            return (status or "") + "\n" + await asyncio.to_thread(vectorStatus, project)
+            return ((status or "") + "\n" + await asyncio.to_thread(vectorStatus, project, allow_history=history_enabled)
+                    + "\n/memory project history status 查看历史原文检索。")
         if not args or args[0] not in ("backfill", "vectors"):
             return None
-        if not project.enabled:
+        if not project.enabled and (args[0] != "vectors" or not history_enabled):
             return "当前工作区尚未开启工程记忆。"
         match args:
             case ["vectors"] | ["vectors", "status"]:
-                return await asyncio.to_thread(vectorStatus, project)
+                return await asyncio.to_thread(vectorStatus, project, allow_history=history_enabled)
             case ["vectors", "off"]:
-                return await asyncio.to_thread(configureVectors, project, "off")
+                return await asyncio.to_thread(configureVectors, project, "off", allow_history=history_enabled)
             case ["vectors", "local", *path] if len(path) <= 1:
-                return await asyncio.to_thread(configureVectors, project, "local", model=path[0] if path else "")
+                return await asyncio.to_thread(configureVectors, project, "local", model=path[0] if path else "",
+                                               allow_history=history_enabled)
             case ["vectors", "remote", endpoint, model, *key] if len(key) <= 1:
                 return await asyncio.to_thread(configureVectors, project, "remote", endpoint=endpoint, model=model,
-                                               key_env=key[0] if key else "")
+                                               key_env=key[0] if key else "", allow_history=history_enabled)
             case ["vectors", "rebuild"]:
+                if not project.enabled:
+                    from ..memory.history_vectors import rebuild_history_vectors
+
+                    return await rebuild_history_vectors(project)
                 return await rebuildProjectIndex(store, project)
             case ["backfill", "session", *ids] if ids:
                 counts = await asyncio.to_thread(backfill_project, project, runtime, session_ids=ids)

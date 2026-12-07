@@ -56,6 +56,7 @@
 /memory project correct <ID> <新正文> 或 forget <ID> 更正、撤回。下一次模型请求重新核对版本和授权。
 /memory project backfill session <会话ID…> 或 range <起始UTC毫秒> <结束UTC毫秒> 按需补录。
 /memory project vectors status|off|local [本机模型绝对路径]|remote <地址> <模型> [密钥环境变量名]|rebuild 配置检索。
+/memory project history enable [all] 开启历史原文检索。status 查看纳入及授权情况，help 查看补录、查询、读取、授权和撤回命令。
 单次调用要积累到已开启的当前工作区，请显式给 --project-memory-write "<当前工作区>"。
 /skills 在TTY选择技能，pipe列出；/skills on|off <名> 或 /skills bundled|installed|all on|off，重启生效。
 /account（别名/accounts）在TTY打开账户面板；带账户名切换，rm <名>删除，add <key> [provider] [name]添加。

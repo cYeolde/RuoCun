@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from ..config.compat import DEFAULT_COMPATIBILITY
+from ..memory.history_output import (
+    is_history_reference,
+    render_history,
+    render_history_hits,
+)
 from ..memory.project_projection import mark_memory
 from ..memory.project_store import ProjectMemory
 from ..memory.store import (
@@ -46,7 +51,7 @@ async def _source_notice(entry: MemoryEntry, store: MemoryStore) -> str:
     return ""
 
 
-def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None) -> Tool:
+def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None, *, allow_history: bool = True) -> Tool:
     async def read(args: dict[str, Any], ctx: ToolContext) -> str:
         cwd = Path(ctx.cwd or ctx.workspaceRoot).resolve()
         if cwd != store.cwd.resolve() and (project is not None or ctx.subagentDepth):
@@ -54,7 +59,32 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None)
                 return "当前执行工作区未绑定此记忆库。"
             local_store = MemoryStore(cwd, project.user_root, DEFAULT_COMPATIBILITY, today=store.today)
             local_project = ProjectMemory(project.user_root, cwd)
-            return await makeMemoryReadTool(local_store, local_project).handler(args, ctx)
+            return await makeMemoryReadTool(local_store, local_project, allow_history=allow_history).handler(args, ctx)
+        query: str = args["query"].strip()
+        mode = args.get("mode")
+        reference = is_history_reference(query)
+        if mode == "history" or (mode is None and reference and allow_history and project is not None):
+            if project is None or not allow_history:
+                return "当前工作区尚未开启历史原文检索。"
+            from ..memory.history_store import HistoryStore
+
+            history = HistoryStore(project)
+            if not await asyncio.to_thread(lambda: history.enabled):
+                return "当前工作区尚未开启历史原文检索。"
+            source = Path(args["workspace"]) if args.get("workspace") else None
+            if source is not None and not source.is_absolute():
+                return "请使用工作区的绝对路径。"
+            if reference:
+                excerpt = await asyncio.to_thread(history.read, query, context=args.get("context", 250))
+                body = render_history(excerpt, max_chars=12000, anchor=excerpt.match_start) if excerpt is not None and (
+                    source is None or source.resolve() == excerpt.workspace
+                ) else ""
+            else:
+                from ..memory.history_search import search_history
+
+                hits = await search_history(project, query, source=source, limit=args.get("limit", 6))
+                body = render_history_hits(hits, query=query)
+            return body or "（未找到当前可读的历史原文）"
         entries = await store.load()
         tracked = project is not None and project.enabled
         if tracked or ctx.subagentDepth:
@@ -69,7 +99,6 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None)
             if tracked:
                 return mark_memory(f"{entry.scope}/{memory.name}", entry.contentDigest, text)
             return text
-        query: str = args["query"].strip()
         exact = next((e.memory for e in entries if query in (e.memory.name, e.memory.title)
                       or (tracked and query == f"{e.scope}/{e.memory.name}")), None)
         if exact is not None and args.get("mode") != "project":
@@ -117,11 +146,27 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None)
     }
     description = str(_TEXT["description"])
     description_en = str(_TEXT["descriptionEn"])
+    modes = ["markdown"]
+    mode_descriptions = []
     if project is not None and project.enabled:
-        parameters["mode"] = {"type": "string", "enum": ["markdown", "project"],
-                              "description": "project 同时检索本项目 Markdown 与获准工程摘录。默认查 Markdown。"}
+        modes.append("project")
+        mode_descriptions.append("project 同时检索本项目 Markdown 与获准工程摘录。")
         description += " 工程摘录可以用 pm-ID 直接读取；mode=project 或 project: 查询做项目混合查找。"
         description_en += " Use a pm-ID or mode=project for authorized project engineering evidence."
+    if project is not None and allow_history:
+        from ..memory.history_store import HistoryStore
+
+        if HistoryStore(project).enabled:
+            modes.append("history")
+            mode_descriptions.append(_TEXT["history"]["mode"])
+            description += " " + _TEXT["history"]["description"]
+            description_en += " " + _TEXT["history"]["descriptionEn"]
+            parameters["workspace"] = {"type": "string", "minLength": 1, "description": _TEXT["history"]["workspace"]}
+            parameters["context"] = {"type": "integer", "minimum": 0, "maximum": 4096,
+                                     "description": _TEXT["history"]["context"]}
+    if len(modes) > 1:
+        parameters["mode"] = {"type": "string", "enum": modes,
+                              "description": "默认查 Markdown。" + "".join(mode_descriptions)}
     return Tool(
         name="MemoryRead", description=description, descriptionEn=description_en,
         capability="read", handler=read,
