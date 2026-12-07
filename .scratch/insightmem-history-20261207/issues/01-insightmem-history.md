@@ -1,9 +1,9 @@
 # 01 — 接入 InsightMem 并验收若存历史原文检索
 
 Type: task
-Status: ready-for-agent
-Labels: ready-for-agent
-Assignee: none
+Status: claimed
+Labels: claimed
+Assignee: Codex
 Blocked by: none
 用户体验验收：pending
 
@@ -25,3 +25,5 @@ Blocked by: none
 ## Comments
 
 2026-12-07　依据 Q1–Q10 和后续架构讨论发布规格，登记为可领取任务。
+
+2026-12-07　从 v2.4.3 建立 codex/insightmem-history 集成分支并领取任务。验收采用真实 CLI 与隔离的合成工作区。
