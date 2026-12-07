@@ -2,10 +2,10 @@
 
 Type: task
 
-Status: ready-for-agent
+Status: done
 
 Blocked by: none
 
 [规格及验收表](../spec.md)。项目免审批规则的批量认可以及配置与文档。
 
-自动证据：待实施。用户体验验收：pending。
+自动证据：合成工作区下从实际 REPL 检查默认值、显式开关、会话切换、诊断和发给模型的状态，并在 Write 工具与运行时上验证子目录起步、外部单文件和项目权限批量认可。未认可前保持既有授权，接受时核验显示过的变更指纹。四个测试文件共 32 项通过（configinteractive）。用户体验验收：pending。

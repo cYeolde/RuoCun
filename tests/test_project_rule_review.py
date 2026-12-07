@@ -1,0 +1,48 @@
+import asyncio
+import json
+
+from ruocun.config.compat import Compatibility
+from ruocun.permissions.runtime import createPermissionRuntime
+from ruocun.permissions.settings import emptyPermissions
+from ruocun.session.session import Session
+from ruocun.tools.write_file import writeFileTool
+
+
+def test_only_the_displayed_project_grants_can_approve_a_tool_call(tmp_path):
+    async def scenario():
+        root = tmp_path / "project"
+        settings = root / ".ruocun" / "settings.json"
+        settings.parent.mkdir(parents=True)
+
+        async def decline(_):
+            return "n"
+
+        async def start():
+            return await createPermissionRuntime(
+                root, tmp_path / "user", Compatibility(1, ()), Session("", "fixture", env={}),
+                {**emptyPermissions(), "defaultMode": "default"}, decline,
+                interactive=False, projectTrusted=True, env={"ProgramData": str(tmp_path / "program")},
+            )
+
+        def edit(rules):
+            settings.write_text(json.dumps({"permissions": {"allow": rules}}), encoding="utf-8")
+
+        edit(["Write(one.txt)"])
+        runtime = await start()
+        assert not await runtime.authorize(writeFileTool, '{"path":"one.txt","content":"synthetic"}')
+        review = await runtime.command("/permissions review")
+        assert "Write(one.txt)" in review
+        approve = review.splitlines()[-1]
+        edit(["Write(one.txt)", "Write(two.txt)"])
+        assert "变更" in await runtime.command(approve)
+        assert not await runtime.authorize(writeFileTool, '{"path":"two.txt","content":"synthetic"}')
+        review = await runtime.command("/permissions review")
+        await runtime.command(review.splitlines()[-1])
+        resumed = await start()
+        assert await resumed.authorize(writeFileTool, '{"path":"one.txt","content":"synthetic"}')
+        edit(["Write(*)"])
+        changed = await start()
+        assert await changed.authorize(writeFileTool, '{"path":"one.txt","content":"synthetic"}')
+        assert not await changed.authorize(writeFileTool, '{"path":"three.txt","content":"synthetic"}')
+
+    asyncio.run(scenario())

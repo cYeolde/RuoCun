@@ -561,6 +561,9 @@ def test_d09_tiers_trust_and_readonly_sources(tmp_path):
         assert "信任" in runtime.sourceStates["1"]
         await addTrusted(cwd, userRoot=user)
         runtime = await createPermissionRuntime(cwd, user, Compatibility(1, tuple(sources)), Session("", "fixture", env={}), cli, ask, interactive=False, env={"ProgramData": str(program)})
+        review = await runtime.command("/permissions review")
+        assert "Read(old1)" in review
+        await runtime.command(review.splitlines()[-1])
         assert runtime.getRules()["allow"] == ["Read(old0)", "Read(native0)", "Read(old1)", "Read(native1)", "Read(old2)", "Read(native2)", "Read(cli)", "Read(old3)", "Read(native3)"]
         assert "覆盖" in runtime.sourceStates["0"]
         assert "只读" in await runtime.command("/permissions remove allow Read(old0)")
