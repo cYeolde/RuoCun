@@ -248,16 +248,18 @@ class Conversation:
             if self.queued_inputs()[0].input_id != input_id:
                 raise ValueError("必须按已确认输入序号消费。")
             messages = session.messages
+            original = originalInput(item.payload)
             if not rejected:
                 self._require_paired(session)
                 projected = modelInput(item.payload) if model_content is None else model_content
                 if self._safe(projected) != projected:
                     raise ValueError("模型输入无法完整保存，保留排队原文，停止本次消费。")
-                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected)}]
+                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected),
+                                        **({"ruocun_input_id": item.input_id} if projected != original else {})}]
                 if hook_context:
                     messages.append({"role": "system", "content": self.redact(hook_context)})
             replacement = replace(item, state="discarded" if rejected else "consumed",
-                                  payload=item.payload if rejected else packQueuedInput(originalInput(item.payload),
+                                  payload=item.payload if rejected else packQueuedInput(original,
                                                                                         human=isHumanSubmission(item.payload)))
             updated = tuple(replacement if entry.input_id == input_id else entry for entry in self._accepted_inputs)
             await self._commit(session, messages, updated)
