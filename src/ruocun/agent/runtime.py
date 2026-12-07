@@ -14,7 +14,6 @@ import math
 import os
 import re
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -619,6 +618,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     with as_file(archive) as archive_path:
         dll = verify_official_archive(archive_path, user_root / "runtime" / "sqlite-3.54.1")
     runtime = verify_controlled_runtime(dll)
+    import sqlite3
+
     memory_store = MemoryStore(cwd, user_root, extension_sources)
     project_memory = ProjectMemory(user_root, cwd)
     project_history_store = HistoryStore(project_memory)
@@ -1447,9 +1448,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             history_text = ""
             if history_reads:
                 try:
-                    hits = await search_history(task_project, conversation.redact(query), limit=2, include_superseded=False)
+                    history_query = conversation.redact(query)
+                    hits = await search_history(task_project, history_query, limit=2, include_superseded=False)
                     for hit in hits:
-                        history_text = render_history(hit, max_chars=1180)
+                        history_text = render_history(hit, max_chars=1180, query=history_query)
                         if history_text:
                             history_text = "[项目历史证据，当前规则和代码须另行核对]\n" + history_text
                             break

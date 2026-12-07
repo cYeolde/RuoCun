@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import sqlite3
 from collections.abc import Callable, Iterable
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
@@ -65,6 +64,8 @@ def mark_history(ref: str, text: str, *, superseded_by: str | None = None) -> st
 
 
 def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
+    import sqlite3
+
     try:
         row = history.read(ref, context=0)
     except (OSError, ValueError, sqlite3.Error):
