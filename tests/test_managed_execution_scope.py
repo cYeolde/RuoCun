@@ -8,9 +8,9 @@ import pytest
 
 from ruocun.permissions.runtime import PermissionRuntime
 from ruocun.session.session import Session
-from ruocun.tools.tool_batch import BatchCall
 from ruocun.tools.exec_shell import execShellTool
 from ruocun.tools.registry import ToolRegistry
+from ruocun.tools.tool_batch import BatchCall
 from ruocun.tools.types import ToolContext
 
 
@@ -93,10 +93,14 @@ def test_directory_grant_scope_through_registered_bash(tmp_path):
 @pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
 def test_task_end_stops_scoped_monitor_but_independent_monitor_writes_until_stop(tmp_path):
     from pathlib import Path
+
     from ruocun.agent.background_runtime import BackgroundRuntime
     from ruocun.agent.tasks import TaskManager
     from ruocun.session.conversation import Conversation
-    from ruocun.session.runtime import verify_controlled_runtime, verify_official_archive
+    from ruocun.session.runtime import (
+        verify_controlled_runtime,
+        verify_official_archive,
+    )
     from ruocun.tools.monitor import monitorTool
     from ruocun.tools.task_stop import taskStopTool
 

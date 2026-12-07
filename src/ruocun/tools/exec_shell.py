@@ -15,9 +15,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from ..platform.shell_lifetime import ShellLease
 from ..platform.process_tree import ShellLaunchRejected, run_foreground_plan
 from ..platform.sandbox_policy import SandboxPolicy
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath

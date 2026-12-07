@@ -10,8 +10,8 @@ from dataclasses import astuple, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..platform.shell_lifetime import ShellTaskLifetime
 from ..config.native_json import nativeJsonWriter, readNativeObjectForWrite
+from ..platform.shell_lifetime import ShellTaskLifetime
 from ..session.contract import AcceptedInput
 from ..session.inputs import Content, isHumanSubmission, originalInput
 

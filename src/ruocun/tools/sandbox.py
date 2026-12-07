@@ -6,11 +6,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from ..platform.shell_lifetime import ShellLease
-
 from ..platform.file_contract import AtomicFileError
 from ..platform.sandbox import SandboxUnavailable, sandboxExecutionPlan
 from ..platform.sandbox_policy import createSandboxPolicy, sandboxEnvironment
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import ShellExecutionPlan
 from ..platform.windows.sandbox import WindowsSandboxError
 from .types import ToolContext, ToolRejected

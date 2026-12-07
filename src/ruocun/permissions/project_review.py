@@ -36,8 +36,9 @@ def entries(source: Path, config: PermissionsConfig) -> set[Entry]:
     if "defaultMode" in config:
         result.add((str(source), "defaultMode", config["defaultMode"]))
     auto = config.get("autoMode", AutoModeRules())
-    for key in ("allow", "deny", "environment"):
-        result.update((str(source), "autoMode." + key, item) for item in auto.get(key, []))
+    for key, values in (("allow", auto.get("allow", [])), ("deny", auto.get("deny", [])),
+                        ("environment", auto.get("environment", []))):
+        result.update((str(source), "autoMode." + key, item) for item in values)
     return result
 
 
