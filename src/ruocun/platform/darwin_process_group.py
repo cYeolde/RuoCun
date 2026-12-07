@@ -62,12 +62,14 @@ class DarwinProcessGroup:
         # 只需区分无人、仅组长和还有其他成员，两个 PID 的缓冲已足够。
         members = (ctypes.c_int * 2)()
         while True:
+            # 若另一等待者已回收组长，waitid 将失败，此时不能再向数字组号发信号。
+            exited = self.leader_exited(pid)
             try:
                 getattr(os, "killpg")(pid, getattr(signal, "SIGKILL"))
             except (ProcessLookupError, PermissionError):
                 # Darwin 在只剩僵尸时也可能返回 EPERM；只接受下面独立的内核查询。
                 pass
-            if self.leader_exited(pid):
+            if exited:
                 ctypes.set_errno(0)
                 count = self._listpids(2, pid, members, ctypes.sizeof(members))  # PROC_PGRP_ONLY，按字节返回
                 if count < 0 or (count == 0 and ctypes.get_errno()) or count % ctypes.sizeof(ctypes.c_int):
