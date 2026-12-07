@@ -33,3 +33,13 @@ Blocked by: none
 Linux Bubblewrap 与 macOS Seatbelt 内的固定启动程序使用冻结的父目录身份，独占创建用户指定的新文件，再将标准输出交给生成器。后端能确认区外目标受策略阻断时会报告用户程序尚未启动。POSIX 拒绝不签发宿主重试凭据。明确关闭会话沙箱时，前台命令可以将标准输出写入经校验的新文件。Windows 显式 WSL2 请求继续拒绝这项跨路径语义的参数。
 
 本地 Ubuntu 24.04 WSL2 的 Linux 内核以普通 UID 1000 运行原生 Bubblewrap，合成 HOME 和临时区中的 `tests/test_posix_shell_output.py` 六项通过。覆盖已注册 Bash 导出、拒绝前启动标记不存在、普通程序返回非零及其 stderr、已有目标、链接、父目录替换和受保护路径。macOS 实机结果以相同用例的公开 CI 为准。
+
+### macOS 临时目录授权的收回
+
+额外目录、显式时限、前台输出文件和 Monitor 使用 Seatbelt 系统调用限制，将整个授权进程树保留在本次独立进程组中。固定的启动检查只对同组子进程重申原有组号，检查通过后才执行用户程序。在这些调用中，依赖原生 `posix_spawn` 的工具会遇到权限拒绝；普通项目命令可继续使用它。系统不支持此约束时拒绝启动受影响的调用。[Chromium 的 Seatbelt 策略语法](https://chromium.googlesource.com/chromium/src/sandbox/+/4d9db17ade30297bd91c98dbd594eb007c68d342/mac/README.md) · [XNU 的进程启动属性实现](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exec.c)
+
+监管者保留组长的可等待身份直至本组结束。它只对本组发信号，通过内核进程组清单核验退出。查询失败时，受管工具报告回收未确认，任务保留目录租约的失败状态。[XNU 进程组清单](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c)
+
+集成提交 `81043b06` 的 macOS 实机使用 Python 3.11.9，目录和网络边界及标准输出测试 11 passed、2 skipped。系统 Shell 从项目子目录写入同级项目和一个获批目录成功；取消后同组写入停止。固定的无副作用子程序经原生 spawn 在普通沙箱内成功，在临时授权沙箱内收到权限拒绝。该轮 Ubuntu 原生任务亦通过。人工体验待验。[macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47802000475/job/146570156053) · [Ubuntu CI](https://github.com/hmmgotit/RuoCun/actions/runs/47802000475/job/146570156108)
+
+Windows 原生 MXC 已将所有预检纳入调用方的取消和时限。原生命令尚未启动就超时时，持久化 runner 和 Bash 工具都报告本次超时。两项回归先红后绿，合成环境测试组 20 passed、9 skipped（本次环境未配置 Git 和 WSL）。补充的回收失败及策略选择回归 4 passed。七个修改的产品模块通过严格 mypy，产品与测试改动通过项目固定版本 Ruff。

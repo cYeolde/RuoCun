@@ -52,15 +52,21 @@ class DarwinProcessGroup:
         info = _Siginfo()
         if self._waitid(1, pid, ctypes.byref(info), 0x01 | 0x04 | 0x20) != 0:  # P_PID, WNOHANG|WEXITED|WNOWAIT
             raise OSError(ctypes.get_errno(), "无法核实 Seatbelt 子进程的退出状态。")
-        if info.pid not in (0, pid):
+        observed = int(info.pid)
+        if observed not in (0, pid):
             raise RuntimeError("Seatbelt 子进程退出身份未确认。")
-        return info.pid == pid
+        return observed == pid
 
     def stop(self, pid: int) -> None:
         deadline = time.monotonic() + 5
         # 只需区分无人、仅组长和还有其他成员，两个 PID 的缓冲已足够。
         members = (ctypes.c_int * 2)()
         while True:
+            try:
+                getattr(os, "killpg")(pid, getattr(signal, "SIGKILL"))
+            except (ProcessLookupError, PermissionError):
+                # Darwin 在只剩僵尸时也可能返回 EPERM；只接受下面独立的内核查询。
+                pass
             if self.leader_exited(pid):
                 ctypes.set_errno(0)
                 count = self._listpids(2, pid, members, ctypes.sizeof(members))  # PROC_PGRP_ONLY，按字节返回
@@ -70,9 +76,4 @@ class DarwinProcessGroup:
                     return
             if time.monotonic() >= deadline:
                 raise RuntimeError("Seatbelt 进程组回收未确认。")
-            try:
-                getattr(os, "killpg")(pid, getattr(signal, "SIGKILL"))
-            except (ProcessLookupError, PermissionError):
-                # Darwin 在只剩僵尸时也可能返回 EPERM；只接受上方独立的内核查询。
-                pass
             time.sleep(.02)
