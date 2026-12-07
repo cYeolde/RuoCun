@@ -48,6 +48,7 @@ from .engine import (
     requiresCredentialApproval,
 )
 from .gate import Classifier, MessageSource, PermissionGate
+from .host_retry import HostRequest, HostRetry, outputTarget
 from .identity import rememberRule, toCcIdentity
 from .perm_audit import PermAuditSink, PermDecision, createPermAuditSink
 from .project_review import ProjectReview
@@ -191,6 +192,7 @@ class PermissionRuntime:
         self._readOnlyRoots = tuple(readOnlyRoots)
         self._fileApprovals = {entry for entry in alwaysApproved if entry.startswith(("file-read:", "file-write:"))}
         self._task = TaskScope()
+        self.hostRetry = HostRetry(self.shellTask, self._allowHostTarget, self._hostPolicy)
         self._retiringShells: set[asyncio.Future[None]] = set()
         self._requestedPush: tuple[str, dict[str, str] | None] = ("", None)
         self._taskFile: Path | None = None
@@ -399,6 +401,7 @@ class PermissionRuntime:
         self._task.shell_roots.clear()
 
     def endTask(self) -> None:
+        self.hostRetry.clear()
         self._task.active = False
         self.revokeShellTask()
         self._pendingTask = None
@@ -415,6 +418,28 @@ class PermissionRuntime:
         version = task.fingerprint(path)
         if version is not None:
             task.written[path] = version
+
+    def _hostPolicy(self) -> str:
+        return json.dumps([self.getMode(), self.getRules(), self.protectedSettings], sort_keys=True)
+
+    def _protectedOutput(self, plan: ShellExecutionPlan, path: Path) -> bool:
+        policy = plan.sandbox or createSandboxPolicy(plan.workspaceRoot or self.cwd, dict(plan.environment))
+        roots = [*self._readOnlyRoots, Path(sys.prefix), Path(sys.base_prefix)]
+        for name, value in plan.environment:
+            if os.name == "nt" and name.casefold() in {"systemroot", "windir"}:
+                roots.append(Path(value))
+        return self._controlFile(_canonical(path)) or _under(path, roots) or bool(policy and policy.isProtected(str(path)))
+
+    def _allowHostTarget(self, plan: ShellExecutionPlan, path: Path) -> bool:
+        target = _canonical(path)
+        policy = plan.sandbox or createSandboxPolicy(plan.workspaceRoot or self.cwd, dict(plan.environment))
+        outside = not policy.allowsWrite(target) if policy else not _under(target, [Path(plan.workspaceRoot or self.cwd)])
+        return bool(self._task.active and self._task.input_id and self.getMode() != "plan"
+                    and outside and not self._protectedOutput(plan, path)
+                    and not self._task.blocks(FileEffect(target, True))
+                    and not any(Path(target).is_relative_to(root) for root in self._task.declined_roots)
+                    and not self._task.denies_shell(replace(plan, sandbox=None))
+                    and self._shellDecision(plan) != "deny")
 
     def _controlFile(self, path: str) -> bool:
         if any(Path(path).is_relative_to(bound) or bound.is_relative_to(path)
@@ -567,6 +592,8 @@ class PermissionRuntime:
         force_human: set[str] = set()
         plans: dict[tuple[str, str], ShellExecutionPlan] = {}
         unavailable: set[str] = set()
+        host_requests: dict[str, tuple[str, HostRequest]] = {}
+        host_policy = ""
         for call in calls:
             if call.tool.name in {"Bash", "Monitor"}:
                 args = json.loads(call.raw_args)
@@ -608,6 +635,23 @@ class PermissionRuntime:
             command = shell_args.get("command")
             plan = plans.get((shell_args.get("shell", "native"), command)) if isinstance(command, str) else None
             file_effect = FileEffect.for_tool(tool.name, raw, executionCwd or self.cwd)
+            if tool.name == "Bash" and ("stdoutFile" in shell_args or "hostRetry" in shell_args):
+                try:
+                    target = outputTarget(shell_args)
+                except ToolRejected:
+                    decisions[call.call_id] = False
+                    continue
+                file_effect = FileEffect(_canonical(target), True)
+                if plan is None or self._protectedOutput(plan, target):
+                    decisions[call.call_id] = False
+                    continue
+                if "hostRetry" in shell_args:
+                    host = self.hostRetry.take(shell_args, plan) if plan else None
+                    if host is None:
+                        decisions[call.call_id] = False
+                        continue
+                    host_policy = host_policy or self._hostPolicy()
+                    host_requests[call.call_id] = (shell_args["hostRetry"], host)
             if file_effect is not None:
                 effects[call.call_id] = file_effect
                 if file_effect.write and self._controlFile(file_effect.path):
@@ -681,6 +725,11 @@ class PermissionRuntime:
             if credential and decision != "deny" and self.getMode() != "bypassPermissions":
                 decision = "ask"
                 force_human.add(call.call_id)
+            if ("stdoutFile" in shell_args and decision != "deny" and self.getMode() != "bypassPermissions"):
+                decision = "ask"
+                if call.call_id in host_requests and not self._interactive and (
+                        self.getMode() != "auto" or call.call_id in force_human):
+                    decision = "deny"
             if decision != "ask":
                 decisions[call.call_id] = decision == "allow"
                 continue
@@ -698,13 +747,24 @@ class PermissionRuntime:
                 summary += "（参数：" + "、".join(params) + "）"
             if credential:
                 summary = "访问凭据原文：" + str((executionCwd or self.cwd) / json.loads(raw)["path"])
+            if tool.name == "Bash" and "stdoutFile" in shell_args:
+                summary += "\n标准输出新文件：" + shell_args["stdoutFile"]
+            if call.call_id in host_requests:
+                summary = (f"仅本次在宿主执行，子进程将使用当前系统用户权限。任务 {task.input_id}，"
+                           f"工作目录 {plan.cwd if plan else self.cwd}。\n"
+                           "原生沙箱拒绝创建标准输出文件，用户程序尚未启动。\n" + summary)
+                host_args = {key: value for key, value in shell_args.items() if key != "hostRetry"}
+                raw = json.dumps({**host_args, "executionLocation": "host",
+                                  "denial": "sandbox denied creation of stdout before workload start",
+                                  "taskId": task.input_id, "cwd": str(plan.cwd if plan else self.cwd)},
+                                 ensure_ascii=False)
             scope = self._shellScope(plan) if plan is not None and tool.name == "Bash" else tool.approvalScope
             requests.append({
                 "id": call.call_id, "toolName": tool.name, "capability": tool.capability,
                 "summary": redactSecrets(self._redact(summary)), "argsJson": raw,
                 "sensitive": sensitive,
                 "approvalScope": scope,
-                "dangerous": dangerous, "noPersist": (credential or rememberRule(tool.name, raw, scope) is None
+                "dangerous": dangerous, "noPersist": ("stdoutFile" in shell_args or credential or rememberRule(tool.name, raw, scope) is None
                     or plan is not None and (not plan.analysis.known or bool(plan.analysis.wrappers))),
             })
         asked = {request["id"] for request in requests}
@@ -729,6 +789,12 @@ class PermissionRuntime:
         for call_id in decisions:
             if decisions[call_id] and not current(call_id):
                 decisions[call_id] = False
+        for call_id, (token, request) in host_requests.items():
+            if decisions.get(call_id):
+                if host_policy != self._hostPolicy() or request.task.closed:
+                    decisions[call_id] = False
+                else:
+                    self.hostRetry.grant(token, request, host_policy)
         approved = {(args.get("shell", "native"), args["command"]) for call in calls
                     if call.tool.name in {"Bash", "Monitor"} and decisions.get(call.call_id)
                     for args in (json.loads(call.raw_args),)}

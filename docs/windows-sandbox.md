@@ -37,6 +37,14 @@ Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sa
 
 普通受管命令限制外网访问。公开资料查询由 WebSearch、WebFetch 处理。FetchLockedWheels 从客户端受信的软件源恢复已有 Python 锁文件指定的 wheel，安装发生在项目环境内。PushBranch 核对公网 HTTPS 远端、目标分支和提交，普通推送遇到远端分歧会停下。连接仅使用已核验的公网地址，并拒绝重定向。
 
+## 将报告直接写入新文件
+
+Windows 原生前台 Bash 可通过 `stdoutFile` 把标准输出连到一个新的绝对路径。例如，命令 `python report.py` 负责生成报告，`stdoutFile` 指定已有目录中的 `D:\Reports\result.json`。程序的诊断仍通过标准错误返回。
+
+若原生沙箱拒绝创建目标文件，且若存确认生成器还没有启动，工具结果会给出本次拒绝原因和 `hostRetry` 凭据。保留原参数并附上该凭据即可申请单次宿主执行。审批会说明任务、工作目录、命令和输出文件。Default 交给用户，Auto 审查本次宿主调用，全权放行仍须通过硬性检查，Plan 阻止执行。凭据仅在当前任务内有效，下一条普通命令继续使用原沙箱设置。
+
+脚本已经启动后返回的失败应依据实际诊断处理。程序自报的权限错误、后端不可用和目标文件已存在均不会产生宿主重试凭据。运行中的后台任务和直接写在命令字符串里的重定向沿用原执行路径。
+
 ## 需要本地测试服务时
 
 Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。当前支持的 MXC 策略会阻止同一进程树的 TCP 连接。显式请求私有回环时，若存会在启动前返回能力限制。[微软问题记录](https://github.com/microsoft/mxc/issues/1261)

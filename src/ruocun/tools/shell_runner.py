@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from ..platform.process_tree import (
     ForegroundResult,
     ShellLaunchRejected,
+    ShellOutputDenied,
     run_foreground_plan,
 )
 from ..platform.shell_plan import ShellAnalysis, ShellExecutionPlan
@@ -101,7 +102,7 @@ def package_files() -> dict[str, str]:
     names = ("tools/shell_runner.py", "platform/process_tree.py", "platform/windows/process_tree.py",
              "platform/windows/ipc.py", "platform/shell_output.py", "platform/sandbox.py",
              "platform/sandbox_policy.py", "platform/windows/sandbox.py", "platform/windows/mxc_bridge.py",
-             "platform/shell_plan.py", "version.py")
+             "platform/windows/durable_file.py", "platform/shell_plan.py", "version.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
 
 
@@ -126,6 +127,14 @@ def parse_plan(value: dict[str, Any]) -> ShellExecutionPlan:
             or not all(isinstance(root, str) and Path(root).is_absolute() for root in roots)):
         raise ValueError("runner执行计划中的额外目录无效。")
     data["additionalWriteDirectories"] = tuple(roots)
+    stdout = data.get("stdoutFile")
+    parent = data.get("stdoutParentIdentity")
+    if stdout is not None and (not isinstance(stdout, str) or not Path(stdout).is_absolute()):
+        raise ValueError("runner 输出文件须为绝对路径。")
+    if parent is not None:
+        if not isinstance(parent, (list, tuple)) or len(parent) != 2 or any(type(v) is not int for v in parent):
+            raise ValueError("runner 输出目录身份无效。")
+        data["stdoutParentIdentity"] = tuple(parent)
     if data.get("sandbox") is not None:
         from ..platform.sandbox_policy import parseSandboxPolicy
         data["sandbox"] = parseSandboxPolicy(data["sandbox"])
@@ -177,6 +186,11 @@ def validate_terminal(receipt: dict[str, Any], manifest: dict[str, Any], directo
         raise ValueError("runner终态退出码无效。")
     if (receipt["status"] == "completed" and code != 0) or (receipt["status"] == "failed" and code == 0):
         raise ValueError("runner终态与退出码冲突。")
+    if receipt.get("output_denied") is True:
+        plan = parse_plan(manifest["plan"])
+        if (receipt.get("launch_rejected") is not True or not plan.stdoutFile
+                or not windowsSandboxWaitsForWorkload(plan) or plan.sandbox is None):
+            raise ValueError("输出拒绝必须来自绑定该文件的沙箱启动。")
     if receipt.get("launch_rejected") is True:
         if receipt["status"] != "failed" or receipt.get("started") is not False:
             raise ValueError("runner启动拒绝收据状态冲突。")
@@ -266,7 +280,7 @@ class Runner:
                 raise OSError("runner解码输出写入未完成。")
             view = view[count:]
 
-    def finish(self, result: ForegroundResult, *, launch_rejected: bool = False) -> None:
+    def finish(self, result: ForegroundResult, *, launch_rejected: bool = False, output_denied: bool = False) -> None:
         self.close_logs()
         if any(note.startswith("实时输出回调不可用") for note in result.decodingDiagnostics):
             raise RuntimeError("runner解码日志未能完整保存。")
@@ -276,6 +290,8 @@ class Runner:
                 self.state["timed_out"] = True
             if launch_rejected:
                 self.state["launch_rejected"] = True
+            if output_denied:
+                self.state["output_denied"] = True
             self.state.update(status=status, phase="terminal", closed=True, code=result.code,
                               elapsed_ms=result.elapsedMs, decoding_diagnostics=list(result.decodingDiagnostics),
                               logs=log_facts(self.directory))
@@ -293,7 +309,8 @@ class Runner:
                 diagnostic = f"{error}\n"
                 self.text_output("stderr", diagnostic)
                 self.raw_output(1, diagnostic.encode("utf-8"))
-                self.finish(ForegroundResult("", diagnostic, 1, False, 0), launch_rejected=True)
+                self.finish(ForegroundResult("", diagnostic, 1, False, 0), launch_rejected=True,
+                            output_denied=isinstance(error, ShellOutputDenied))
             else:
                 self.finish(result)
         except BaseException as error:
