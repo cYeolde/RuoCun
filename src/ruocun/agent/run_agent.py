@@ -399,7 +399,7 @@ async def runPreparedAgent(
             return request(opts, context)
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
 
-    def protect_assistant(message: ChatMessage) -> None:
+    def protect_response(message: ChatMessage) -> None:
         if response_refs:
             message["ruocun_history_refs"] = list(response_refs)
 
@@ -432,7 +432,7 @@ async def runPreparedAgent(
                 ),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
                 api_tools=api_tools, on_boundary=on_boundary,
-                events=TurnEvents(prepare_assistant=protect_assistant),
+                events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response),
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
                 ),

@@ -58,6 +58,17 @@ async def scenario():
     excerpt = reader.read(ref, context=12)
     assert excerpt.text == body
     assert (excerpt.match_start, excerpt.match_end) == (start, end)
+    review = {'role':'assistant','content':'分页诊断的本地结论', 'ruocun_history_refs': [[ref, '1']]}
+    await conversation.replace_context(session, [*session.messages,review])
+    assert source.capture(runtime, 'original').added == 1
+    derived = next(row for row in source.rows() if row.text == review['content'])
+    derived_ref = source.reference(derived)
+    followup = {'role':'assistant','content':'记录该诊断结论的进一步检查', 'ruocun_history_refs': [[derived_ref, '1']]}
+    await conversation.replace_context(session, [*session.messages,followup])
+    assert source.capture(runtime, 'original').added == 1
+    later = next(row for row in source.rows() if row.text == followup['content'])
+    later_ref = source.reference(later)
+    assert reader.read(later_ref).text == followup['content']
     reader.save_vectors(a, 'fixture', {ref: [1.0]}, cloud=False)
     assert reader.read_vectors(a, 'fixture', [ref]) == {ref: [1.0]}
     source.project.enable()
@@ -77,6 +88,8 @@ async def scenario():
     reader.save_vectors(a, 'fixture', {ref: [1.0]}, cloud=False)
     assert reader.read_vectors(a, 'fixture', [ref]) == {}
     assert reader.read(excerpt.ref) is None
+    assert reader.read(derived_ref) is None
+    assert reader.read(later_ref) is None
     await conversation.close()
     source = HistoryStore(ProjectMemory(account, a))
     assert source.backfill(runtime).added == 0

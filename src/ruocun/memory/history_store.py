@@ -21,7 +21,7 @@ from ..agent.runtime_context import isRuntimeContext
 from ..session.archive import digest
 from ..session.contract import RuntimeRecord, StoreError
 from ..session.project_history import project_history
-from .project_projection import memory_versions
+from .project_projection import history_version, memory_versions
 from .project_store import _RULE_CORRECTIONS, ProjectMemory, _workspace_key
 from .secrets import findSecrets
 
@@ -41,6 +41,11 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS history_spans (
        owner TEXT, session_id TEXT, message_id TEXT, start INTEGER, end INTEGER NOT NULL, text TEXT NOT NULL,
        PRIMARY KEY(owner, session_id, message_id, start),
+       FOREIGN KEY(owner, session_id, message_id) REFERENCES history_origins ON DELETE CASCADE)""",
+    """CREATE TABLE IF NOT EXISTS history_dependencies (
+       owner TEXT, session_id TEXT, message_id TEXT, parent_session TEXT, parent_message TEXT,
+       start INTEGER, end INTEGER, revision INTEGER NOT NULL,
+       PRIMARY KEY(owner, session_id, message_id, parent_session, parent_message, start, end),
        FOREIGN KEY(owner, session_id, message_id) REFERENCES history_origins ON DELETE CASCADE)""",
     """CREATE TABLE IF NOT EXISTS history_forgotten_sessions (
        owner TEXT, session_id TEXT, PRIMARY KEY(owner, session_id))""",
@@ -68,6 +73,17 @@ SELECT s.owner, s.session_id, s.message_id, s.start, s.end, s.text, o.role, o.ti
 FROM history_spans s JOIN history_origins o USING (owner, session_id, message_id)
 LEFT JOIN project_rule_corrections c ON c.owner=s.owner AND
     c.source_id=s.session_id || '/main/' || substr(s.message_id, 1, length(s.message_id)-2)
+"""
+_VISIBLE_DEPENDENCIES = """
+AND NOT EXISTS (
+  SELECT 1 FROM history_dependencies d
+  LEFT JOIN history_spans p ON p.owner=d.owner AND p.session_id=d.parent_session
+    AND p.message_id=d.parent_message AND p.start<=d.start AND p.end>=d.end
+  LEFT JOIN project_rule_corrections r ON r.owner=d.owner AND
+    r.source_id=d.parent_session || '/main/' || substr(d.parent_message, 1, length(d.parent_message)-2)
+  WHERE d.owner=s.owner AND d.session_id=s.session_id AND d.message_id=s.message_id
+    AND (p.owner IS NULL OR d.revision<>coalesce(r.version, 0))
+)
 """
 
 
@@ -130,10 +146,10 @@ def _safe_text(text: str) -> bool:
     return bool(text.strip() and "\0" not in text and "[REDACTED]" not in text and not findSecrets(text))
 
 
-def _message_text(message: dict[str, Any], ineligible_calls: set[str]) -> str:
+def _message_text(message: dict[str, Any], ineligible_calls: set[str], local_prefix: str) -> str:
     role = message.get("role")
     if role == "assistant":
-        protected = bool(message.get("ruocun_history_refs")) or bool(memory_versions([message]))
+        protected = any(not ref.startswith(local_prefix) for ref, _ in memory_versions([message]))
         pieces = [] if protected else [_visible_text(message.get("content"))]
         for call in message.get("tool_calls") or ():
             if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
@@ -150,12 +166,14 @@ def _message_text(message: dict[str, Any], ineligible_calls: set[str]) -> str:
         return "\n".join(piece for piece in pieces if piece)
     if role == "tool" and message.get("tool_call_id") not in ineligible_calls:
         text = _visible_text(message.get("content"))
-        if not message.get("ruocun_history_refs") and not memory_versions([message]) and "[[ruocun-" not in text:
+        if "[[ruocun-" not in text and all(ref.startswith(local_prefix) for ref, _ in memory_versions([message])):
             return text
     return ""
 
 
-def _candidates(records: list[dict[str, Any]], inputs: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str]]:
+def _candidates(
+    records: list[dict[str, Any]], inputs: dict[str, Any], owner: str,
+) -> Iterator[tuple[dict[str, Any], str]]:
     accepted_turn = False
     ineligible_calls: set[str] = set()
     for record in records:
@@ -168,7 +186,7 @@ def _candidates(records: list[dict[str, Any]], inputs: dict[str, Any]) -> Iterat
             accepted_turn = original is not None and not _PRIVATE.search(text) and (not text or _safe_text(text))
             ineligible_calls.clear()
         else:
-            text = _message_text(message, ineligible_calls)
+            text = _message_text(message, ineligible_calls, f"hr-{owner}.")
         if record["selected"] and message.get("role") in ("user", "assistant", "tool"):
             yield record, text if accepted_turn and _safe_text(text) else ""
 
@@ -329,7 +347,9 @@ class HistoryStore:
                 return ()
             path = Path(entry["path"])
             self._signers[path] = entry["owner"], entry["signing_key"]
-            records = conn.execute(_SELECT + """WHERE s.owner=? ORDER BY o.timestamp_ms, o.rowid, s.start""", (key,))
+            records = conn.execute(
+                _SELECT + "WHERE s.owner=? " + _VISIBLE_DEPENDENCIES + "ORDER BY o.timestamp_ms, o.rowid, s.start", (key,),
+            )
             return tuple(_to_row(path, row) for row in records)
 
     def reference(self, row: HistoryRow, start: int | None = None, end: int | None = None) -> str:
@@ -379,9 +399,38 @@ class HistoryStore:
             return None
         origin, source = parsed
         row = conn.execute(_SELECT + """WHERE s.owner=? AND s.session_id=? AND s.message_id=?
-                           AND s.start<=? AND s.end>=?""",
+                           AND s.start<=? AND s.end>=?""" + _VISIBLE_DEPENDENCIES,
                            (origin.owner, origin.session, origin.message, origin.start, origin.end)).fetchone()
         return (origin, source, row) if row is not None else None
+
+    def _dependencies(
+        self, conn: sqlite3.Connection, message: dict[str, Any], key: str, sources: dict[str, sqlite3.Row | None],
+    ) -> list[tuple[_Range, int]] | None:
+        parents = []
+        for ref, version in memory_versions([message]):
+            if not ref.startswith(f"hr-{key}."):
+                return None
+            resolved = self._resolve(conn, ref, sources)
+            if resolved is None:
+                return None
+            origin, source, row = resolved
+            if version != history_version(_to_row(Path(source["path"]), row).superseded_by):
+                return None
+            parents.append((origin, row["version"] or 0))
+        return parents
+
+    def _save_dependencies(
+        self, conn: sqlite3.Connection, identity: tuple[str, str, str], parents: list[tuple[_Range, int]],
+    ) -> None:
+        for origin, revision in parents:
+            conn.execute("INSERT OR IGNORE INTO history_dependencies VALUES (?,?,?,?,?,?,?,?)",
+                         (*identity, origin.session, origin.message, origin.start, origin.end, revision))
+            # Flatten dependencies within the same source workspace. Reads can then
+            # revalidate the full chain using a single snapshot, without recursion.
+            conn.execute("""INSERT OR IGNORE INTO history_dependencies
+                SELECT ?, ?, ?, parent_session, parent_message, start, end, revision FROM history_dependencies
+                WHERE owner=? AND session_id=? AND message_id=?""",
+                (*identity, origin.owner, origin.session, origin.message))
 
     def permitted_refs(self, refs: Iterable[str], *, historical: bool = False) -> set[str]:
         with self._connection() as conn:
@@ -467,7 +516,8 @@ class HistoryStore:
             if conn.execute("SELECT 1 FROM history_forgotten_sessions WHERE owner=? AND session_id=?",
                             (key, session)).fetchone():
                 return HistoryImport(skipped=1)
-            for record, text in _candidates(records, inputs):
+            sources: dict[str, sqlite3.Row | None] = {}
+            for record, text in _candidates(records, inputs, key):
                 message = record["message"]
                 message_id = record["id"]
                 if not text or not _MESSAGE_ID.fullmatch(message_id):
@@ -475,6 +525,10 @@ class HistoryStore:
                     continue
                 identity = key, session, message_id
                 role = message["role"]
+                parents = self._dependencies(conn, message, key, sources) if role in {"assistant", "tool"} else []
+                if parents is None:
+                    skipped += 1
+                    continue
                 kind = "tool_call" if role == "assistant" and not _visible_text(message.get("content")) else "text"
                 insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?,?)",
                                       (*identity, role, record["created_at"], kind))
@@ -486,6 +540,7 @@ class HistoryStore:
                 spans = list(_visible_ranges(len(text), (tuple(row) for row in forgotten)))
                 conn.executemany("INSERT INTO history_spans VALUES (?,?,?,?,?,?)",
                                  ((*identity, start, end, text[start:end]) for start, end in spans))
+                self._save_dependencies(conn, identity, parents)
                 added += bool(spans)
                 skipped += not spans
             if after_seq is not None:

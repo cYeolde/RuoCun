@@ -55,12 +55,12 @@ def memory_versions(messages: Iterable[dict[str, Any]]) -> tuple[tuple[str, str]
     return tuple(refs)
 
 
-def _history_version(superseded_by: str | None) -> str:
+def history_version(superseded_by: str | None) -> str:
     return "1" if superseded_by is None else sha256(superseded_by.encode("utf-8")).hexdigest()
 
 
 def mark_history(ref: str, text: str, *, superseded_by: str | None = None) -> str:
-    return mark_memory(ref, _history_version(superseded_by), text)
+    return mark_memory(ref, history_version(superseded_by), text)
 
 
 def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
@@ -70,7 +70,7 @@ def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
         row = history.read(ref, context=0)
     except (OSError, ValueError, sqlite3.Error):
         return False
-    return row is not None and version == _history_version(row.superseded_by)
+    return row is not None and version == history_version(row.superseded_by)
 
 
 def mark_derived(text: str, versions: Iterable[tuple[str, str]]) -> str:

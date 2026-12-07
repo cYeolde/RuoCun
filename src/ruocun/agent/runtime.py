@@ -669,8 +669,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             stopped_gc_scopes[memory_scope] = None
     # 每个进程在启动时固定一份快照。会话恢复沿用可信的工具消息配对。
     recall_counts: RecallCounts = {"injected": 0, "stale": 0, "changed": 0, "types": {}}
-    if args.project_memory_write is not None and not project_memory.enabled:
-        raise CliError("指定的批处理目标尚未开启工程记忆。")
+    if args.project_memory_write is not None and not (project_memory.enabled or project_history_store.enabled):
+        raise CliError("指定的批处理目标尚未开启工程记忆或历史原文检索。")
     startup_snapshot = (StartupMemorySnapshot() if args.no_memory else
                         await buildStartupMemorySnapshot(memory_store, onRecall=recall_counts.update,
                                                          tracked=project_memory.enabled, project=project_memory))
@@ -2384,32 +2384,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
             wake_lock = acquireWakeLock(environ=env)
             response_refs: list[list[str]] = []
-            foreign_refs: list[list[str]] = []
 
             def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
                 response_refs.clear()
-                foreign_refs.clear()
 
                 def observe(refs: list[list[str]]) -> None:
                     for ref in refs:
                         if ref not in response_refs:
                             response_refs.append(ref)
 
-                response = request(opts, context, observed_history=observe)
-                if response_refs:
-                    root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
-                    local = project_memory if root == cwd else ProjectMemory(user_root, root)
-                    prefix = f"hr-{local.workspace_key}."
-                    foreign_refs.extend(ref for ref in response_refs if not ref[0].startswith(prefix))
-                return response
+                return request(opts, context, observed_history=observe)
 
-            def protect_assistant(message: dict[str, Any]) -> None:
+            def protect_response(message: dict[str, Any]) -> None:
                 if response_refs:
                     message["ruocun_history_refs"] = list(response_refs)
-
-            def protect_tool(message: dict[str, Any]) -> None:
-                if foreign_refs:
-                    message["ruocun_history_refs"] = list(foreign_refs)
 
             try:
                 with wait_scope(background) as control, observationScope(sessionId=selected, identity="main", depth=0), spanScope("turn"):
@@ -2424,8 +2412,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         on_tool_boundary=None if args.no_skills else publish_skills,
                         events=TurnEvents(
                             on_delta=delta, on_tool_result=tool_result, notice=output,
-                            prepare_assistant=protect_assistant,
-                            prepare_tool=protect_tool,
+                            prepare_assistant=protect_response,
+                            prepare_tool=protect_response,
                             on_assistant_saved=assistant_saved if broker is not None or deck is not None else None,
                             on_tool_message=(
                                 tool_saved if broker is not None or deck is not None or controlled_learning or project_writable() else None

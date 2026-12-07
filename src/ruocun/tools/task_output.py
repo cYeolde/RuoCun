@@ -51,7 +51,7 @@ def _render(message: dict[str, Any]) -> str:
             parts.append(f"[调用 {function['name']}] {_trunc(function['arguments'])}")
         return protectHistoryText("\n".join(parts), message) if parts else ""
     if role in {"tool", "user"} and content:
-        return ("[结果] " if role == "tool" else "[追加消息] ") + _trunc(content)
+        return ("[结果] " if role == "tool" else "[追加消息] ") + protectHistoryText(_trunc(content), message)
     return ""
 
 

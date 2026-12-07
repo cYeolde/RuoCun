@@ -93,9 +93,9 @@ async def project_history_command(args: list[str], project: ProjectMemory, runti
             changed = await asyncio.to_thread(history.forget, ref)
             return "已忘记该原文区间。" if changed else "该原文区间已忘记或当前工作区未拥有它。"
         case ["cloud", ("on" | "off") as choice]:
-            allowed = choice == "on"
-            await asyncio.to_thread(set_history_cloud, project, allowed)
-            return "已允许本工作区原文使用所配置的云向量服务。" if allowed else "本工作区原文云向量已关闭。"
+            allow_cloud = choice == "on"
+            await asyncio.to_thread(set_history_cloud, project, allow_cloud)
+            return "已允许本工作区原文使用所配置的云向量服务。" if allow_cloud else "本工作区原文云向量已关闭。"
         case ["rebuild"]:
             return await rebuild_history_vectors(project)
         case _:

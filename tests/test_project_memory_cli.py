@@ -106,7 +106,7 @@ def test_history_finds_fourth_diagnostic_in_new_session_without_embedding(tmp_pa
         assert "failed case gamma" in recovered
     match = cli(tmp_path, "/memory project history search cursor\n/exit\n")
     assert marker in match
-    reference = re.search(r"(?m)^引用 (hr-\S+)", match)
+    reference = re.search(r"角色 tool\r?\n引用 (hr-\S+)", match)
     assert reference is not None
     restored = cli(tmp_path, f"/memory project history read {reference[1]}\n/exit\n")
     assert "failed case gamma" in restored
@@ -127,6 +127,9 @@ def test_history_cross_workspace_results_preserve_origin_after_revocation(tmp_pa
                 return tool_call("MemoryRead", {"mode": "history", "query": "archive cursor",
                                                "workspace": str(source)}, number)
             if calls == 1:
+                calls += 1
+                return tool_call("Bash", {"command": f"echo {marker}"}, number)
+            if calls == 2:
                 calls += 1
                 return {"content": f"找到 {marker}。"}
         return {"content": "已核对。"}
@@ -156,6 +159,46 @@ def test_history_enable_does_not_backfill_without_selection(tmp_path):
     assert marker not in before
     after = cli(tmp_path, "/memory project history backfill all\n/memory project history search HISTORICAL\n/exit\n")
     assert marker in after
+
+
+def test_history_only_workspace_accepts_explicit_batch_writes(tmp_path):
+    cli(tmp_path, "/memory project history enable\n/exit\n")
+    hidden = "BATCH-UNAPPROVED-214"
+    retained = "BATCH-APPROVED-503"
+    with model(lambda body, number: {"content": "已核对。"}) as (url, _):
+        cli(tmp_path, "", url=url, options=(hidden,))
+        cli(tmp_path, "", url=url, options=("--project-memory-write", str(tmp_path / "work"), retained))
+    output = cli(tmp_path, "/memory project history search BATCH\n/exit\n")
+    assert retained in output
+    assert hidden not in output
+
+
+def test_history_forget_excludes_same_workspace_tool_echo(tmp_path):
+    marker = "CURSOR-CHECK-897"
+    calls = 0
+
+    def respond(body, number):
+        nonlocal calls
+        if any(m.get("role") == "user" and "主动查历史" in m.get("content", "") for m in body["messages"]):
+            if calls == 0:
+                calls += 1
+                return tool_call("MemoryRead", {"mode": "history", "query": "cursor check"}, number)
+            if calls == 1:
+                calls += 1
+                return tool_call("Bash", {"command": f"echo {marker}"}, number)
+        return {"content": "测试结束。"}
+
+    with model(respond) as (url, requests):
+        cli(tmp_path, f"/memory project history enable\n{marker}\n/exit\n", url=url)
+        original = next((tmp_path / "account").rglob("session.db")).parent.name
+        cli(tmp_path, "主动查历史。\n/exit\n", url=url)
+        assert any(m.get("role") == "tool" and m.get("tool_call_id") == f"synthetic-{len(requests) - 1}"
+                   and marker in m.get("content", "") for m in requests[-1]["messages"])
+    before = cli(tmp_path, "/memory project history search CURSOR-CHECK\n/exit\n")
+    assert marker in before and "角色 tool" in before
+    after = cli(tmp_path, f"/memory project history forget session {original}\n"
+                "/memory project history backfill all\n/memory project history search CURSOR-CHECK\n/exit\n")
+    assert marker not in after
 
 
 def test_history_correct_retains_old_rule_until_its_session_is_forgotten(tmp_path):
