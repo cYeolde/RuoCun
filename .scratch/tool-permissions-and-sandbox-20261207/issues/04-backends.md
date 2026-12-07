@@ -43,3 +43,5 @@ Linux Bubblewrap 与 macOS Seatbelt 内的固定启动程序使用冻结的父�
 集成提交 `81043b06` 的 macOS 实机使用 Python 3.11.9，目录和网络边界及标准输出测试 11 passed、2 skipped。系统 Shell 从项目子目录写入同级项目和一个获批目录成功；取消后同组写入停止。固定的无副作用子程序经原生 spawn 在普通沙箱内成功，在临时授权沙箱内收到权限拒绝。该轮 Ubuntu 原生任务亦通过。人工体验待验。[macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47802000475/job/146570156053) · [Ubuntu CI](https://github.com/hmmgotit/RuoCun/actions/runs/47802000475/job/146570156108)
 
 Windows 原生 MXC 已将所有预检纳入调用方的取消和时限。原生命令尚未启动就超时时，持久化 runner 和 Bash 工具都报告本次超时。两项回归先红后绿，合成环境测试组 20 passed、9 skipped（本次环境未配置 Git 和 WSL）。补充的回收失败及策略选择回归 4 passed。七个修改的产品模块通过严格 mypy，产品与测试改动通过项目固定版本 Ruff。
+
+交付提交 `eb1446d0` 在 macOS Seatbelt 实机为 16 passed、2 skipped，Ubuntu Bubblewrap 实机为 15 passed、3 skipped，跳过项对应其他平台的能力检查。两端均经过注册 Bash 和权限运行时，检查单独审批并成功导出、拒绝后零次启动、重复使用凭据失败以及下一条命令受沙箱约束。[macOS 任务](https://github.com/hmmgotit/RuoCun/actions/runs/47804602109/job/146579156874) · [Ubuntu 任务](https://github.com/hmmgotit/RuoCun/actions/runs/47804602109/job/146579156915)

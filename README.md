@@ -108,6 +108,8 @@ py -3.11 -m venv .venv
 
 三个原生后端都支持前台报告导出。例如用 `stdoutFile` 指定报告的新文件路径后，若系统沙箱在生成器启动前拒绝创建该文件，可以为原命令单独申请一次宿主执行。Default 询问用户，Auto 按宿主权限重新审批，全权放行遵守硬性限制，Plan 阻止执行。下一条命令继续使用原沙箱设置。[报告导出与审批条件](docs/windows-sandbox.md#将报告直接写入新文件)
 
+需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。[原生能力与实测边界](.scratch/tool-permissions-and-sandbox-20261207/issues/04-backends.md)
+
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 
 [安装、更新与恢复](docs/install-and-recovery.md) · [从源码构建](docs/development.md)
