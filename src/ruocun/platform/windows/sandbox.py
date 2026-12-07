@@ -241,6 +241,8 @@ def windowsSandboxExecutionPlan(
     """将已获批准的环境和限制转为固定的微软执行器调用。"""
     if sys.platform != "win32":
         raise WindowsSandboxError("Windows MXC后端仅支持原生Windows。")
+    if plan.privateLoopback:
+        raise WindowsSandboxError("Windows 原生 MXC 尚未验证同次运行私有回环，命令未执行。")
     if not noNet:
         raise WindowsSandboxError("普通受管命令需要隔离宿主网络，命令未执行。")
     try:

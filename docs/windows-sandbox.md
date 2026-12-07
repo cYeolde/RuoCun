@@ -1,6 +1,6 @@
 # Windows 命令沙箱
 
-Windows 原生 Bash、Monitor 和子代理命令通过权限检查后在 MXC ProcessContainer 中运行。需要 Linux 工具的前台测试可以使用下文的 WSL2 模式。依赖缺失、摘要不匹配或宿主无法执行策略时，若存拒绝启动该命令。
+开启沙箱后，Windows 原生 Bash、Monitor 和子代理命令通过权限检查后在 MXC ProcessContainer 中运行。需要 Linux 工具的前台测试可以使用下文的 WSL2 模式。依赖缺失、摘要不匹配或宿主无法执行策略时，若存拒绝启动该命令。
 
 ## 独立固定依赖
 
@@ -25,11 +25,11 @@ python -m ruocun --sandbox
 
 ## 写范围与批准
 
-默认可写范围为命令启动时的工作目录和专用临时目录。命令内的 `cd` 不扩大范围。控制配置、执行器、Python 运行时及会话恢复材料受只读保护。
+默认可写范围为用户打开的项目根和专用临时目录。启动目录和命令内的 `cd` 决定相对路径。例如，从项目的 `server` 运行生成器，可以写入同级的 `client`。凭据、控制配置、执行器、Python 运行时及会话恢复材料继续受保护。
 
 命令可用 `additionalWriteDirectories` 请求额外可写目录。审批显示命令和实际目录。内置文件工具可以只批准任务点名的目标文件。`/tasks` 显示后台命令的状态。
 
-Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sandbox/work/<工作目录身份>/temp/`，沙箱控制配置位于 `~/.ruocun/sandbox/control/`。缓存冷启动可能重新下载依赖。
+Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sandbox/work/<项目根身份>/temp/`，沙箱控制配置位于 `~/.ruocun/sandbox/control/`。
 
 项目 Shell 可以使用工作区、受控缓存、系统运行库、若存使用的 Python 和已识别的 Git for Windows 安装。其他自定义工具链能否启动取决于它所需的文件是否处于这些范围内。
 
@@ -39,11 +39,11 @@ Windows Shell 的临时文件和 pip/npm/Maven/Gradle 缓存指向 `~/.ruocun/sa
 
 ## 需要本地测试服务时
 
-Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。部分 Windows 内核版本会阻止同一受限进程树内的 TCP 回环连接。[微软问题记录](https://github.com/microsoft/mxc/issues/1261)
+Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。当前支持的 MXC 策略会阻止同一进程树的 TCP 连接。显式请求私有回环时，若存会在启动前返回能力限制。[微软问题记录](https://github.com/microsoft/mxc/issues/1261)
 
-Linux 兼容的测试可以在 Windows 上通过 Bash 的 `shell="linux"` 运行。若存以已注册的默认 WSL2 发行版启动 Bubblewrap，为每次前台调用建立单独的网络命名空间。项目在其中挂载为 `/workspace`。把服务和测试客户端放进同一个测试脚本或同一条前台命令，它们可以使用 `127.0.0.1`。宿主和其他调用的监听端口保持隔离。
+Linux 兼容的测试可以在 Windows 上通过 Bash 的 `shell="linux"` 运行。开启沙箱后，若存以已注册的默认 WSL2 发行版启动 Bubblewrap，为每次调用建立单独的网络命名空间。项目挂载为 `/workspace`，该次批准的额外 Windows 目录按顺序挂载为 `/grants/1`、`/grants/2` 等。需要 TCP 的测试显式传入 `"privateLoopback": true`，并在同一条命令中启动服务和客户端。它们可通过 `127.0.0.1` 通信，宿主和其他调用的监听端口保持隔离。
 
-此模式需要默认以普通用户运行的 WSL2 发行版、`/usr/bin/python3` 和系统安装的 `/usr/bin/bwrap`。Ubuntu 24.04 x64 也可从 `~/.ruocun/dependencies/bubblewrap/ubuntu-24.04-x64/bwrap` 加载若存核对摘要的受管文件，或通过 `RUOCUN_BWRAP_EXEC` 指定该文件。每次调用会丢弃 Linux 内核能力。启动失败时工具会给出原因。
+此模式需要默认以普通用户运行的 WSL2 发行版、`/usr/bin/python3`、`libseccomp.so.2` 和系统安装的 `/usr/bin/bwrap`。Ubuntu 24.04 x64 也可从 `~/.ruocun/dependencies/bubblewrap/ubuntu-24.04-x64/bwrap` 加载若存核对摘要的受管文件，或通过 `RUOCUN_BWRAP_EXEC` 指定该文件。每次调用会丢弃 Linux 内核能力。启动失败时工具会给出原因。
 
 ## 能力边界
 

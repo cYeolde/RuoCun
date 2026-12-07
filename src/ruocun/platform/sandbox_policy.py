@@ -17,11 +17,36 @@ from typing import cast
 
 from ..config.compat import resolve_env
 
+_PRIVATE_NAMES = {".env", ".envrc", ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".ssh", ".aws",
+                  ".gnupg", ".azure", ".kube", ".docker", ".ruocun"}
+
+
+def _private_name(name: str) -> bool:
+    folded = name.casefold()
+    return folded in _PRIVATE_NAMES or folded.startswith(".env.")
+
+
+def sandboxDirectories(workspace: str, cwd: str, additional: tuple[str, ...],
+                       protected: tuple[str, ...] = ()) -> tuple[Path, ...]:
+    """在宿主校验实际目录，保留顺序以便 WSL 分配稳定的额外目录入口。"""
+    roots: list[Path] = []
+    for value in (workspace, *additional):
+        target = Path(canonical(value))
+        if (target == target.parent or not target.is_dir() or any(_private_name(part) for part in target.parts)
+                or any(target.is_relative_to(canonical(setting)) for setting in protected)):
+            raise ValueError("工作区或额外写目录必须是存在的普通项目目录，不能是控制目录或卷根。")
+        if roots and os.path.normcase(os.path.normpath(value)) != str(target):
+            raise ValueError("批准的额外目录已不再指向冻结的真实路径。")
+        if any(target.is_relative_to(root) or root.is_relative_to(target) for root in roots):
+            raise ValueError("工作区与额外目录不能重复或相互包含。")
+        roots.append(target)
+    if not any(Path(canonical(cwd)).is_relative_to(root) for root in roots):
+        raise ValueError("实际启动目录不在工作区或获批目录中。")
+    return tuple(roots)
+
 
 def privateWorkspaceInputs(root: Path) -> tuple[Path, ...]:
     """在项目与子项目识别常用凭据名称，不读取内容或跟随链接进入其他目录。"""
-    names = {".env", ".envrc", ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".ssh", ".aws",
-             ".gnupg", ".azure", ".kube", ".docker", ".ruocun"}
     generated = {".git", ".scratch", ".venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
                  "node_modules", "__pycache__", ".gradle", "target", "dist", "build"}
     # 始终保留项目控制目录，避免首次启动时由项目命令自行写入审批规则。
@@ -29,8 +54,7 @@ def privateWorkspaceInputs(root: Path) -> tuple[Path, ...]:
     for base, directories, files in os.walk(root, followlinks=False):
         parent = Path(base)
         for name in (*files, *directories):
-            folded = name.casefold()
-            if folded in names or folded.startswith(".env."):
+            if _private_name(name):
                 sensitive.add(parent / name)
         children = []
         for name in directories:
@@ -64,6 +88,8 @@ def linuxPrivateInputs(root: Path, settings: tuple[str, ...]) -> dict[Path, bool
         path = Path(value)
         if not path.is_absolute():
             raise ValueError("权限规则文件必须使用绝对路径。")
+        if path != path.resolve():
+            raise ValueError("权限规则路径包含无法冻结的链接或非规范组件。")
         if not path.is_relative_to(root) or any(path.is_relative_to(mask) for mask in masks):
             continue
         if path.exists():
