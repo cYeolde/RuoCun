@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from .config import CodingConfig, stable_id
 from .content import typed_factor
@@ -17,7 +18,10 @@ from .selection import select
 from .types import Chunk, MemoryHit, Span
 
 
-def message_behavior(role: str, text: str) -> tuple[bool, float]:
+def message_behavior(role: str, kind: str, text: str) -> tuple[bool, float]:
+    if kind == "tool_call":
+        name, _, arguments = text.partition(" ")
+        return False, typed_factor(f"[tool_use {name}] {arguments}")
     return role == "assistant" and low_information(text), typed_factor(text)
 
 
@@ -37,18 +41,25 @@ def rank_sources(
     best: defaultdict[str, int] = defaultdict(lambda: 10**9)
     chunk_by_id = {chunk["chunk_id"]: chunk for chunk in chunks}
 
-    def fuse(ranked: Sequence[str]) -> None:
+    def fuse(ranked: Iterable[Iterable[str]]) -> None:
+        seen: set[str] = set()
         unique: set[tuple[str, str, str]] = set()
-        for rank, chunk_id in enumerate(ranked[: min(config.leg_max, depth * 4)], 1):
-            scores[chunk_id] += 1 / (config.rrf_k + rank)
-            best[chunk_id] = min(best[chunk_id], rank)
-            chunk = chunk_by_id[chunk_id]
-            unique.add((chunk["role"], chunk["kind"], chunk["raw_content"]))
-            if len(unique) >= depth:
-                break
+        rank = 0
+        scan_limit = min(config.leg_max, depth * 4)
+        for ids in ranked:
+            fresh = [identity for identity in ids if identity not in seen]
+            if not fresh:
+                continue
+            rank += 1
+            for identity in fresh:
+                scores[identity] += 1 / (config.rrf_k + rank)
+                best[identity] = min(best[identity], rank)
+                seen.add(identity)
+                chunk = chunk_by_id[identity]
+                unique.add((chunk["role"], chunk["kind"], chunk["raw_content"]))
+                if len(seen) >= scan_limit or len(unique) >= depth:
+                    return
 
-    # Each retrieval view names its own source chunk. In the upstream service
-    # the generic view-to-overlapping-chunk map also includes adjacent chunks.
     by_message: defaultdict[str, list[Chunk]] = defaultdict(list)
     for chunk in chunks:
         by_message[chunk["message_id"]].append(chunk)
@@ -68,7 +79,7 @@ def rank_sources(
 
     fuse(
         [
-            chunks[i]["chunk_id"]
+            [chunks[i]["chunk_id"]]
             for i in sorted(range(len(chunks)), key=lambda i: (-raw[i], i))
             if raw[i] > 0
         ]
@@ -78,39 +89,20 @@ def rank_sources(
         [" ".join(code_tokens(view["raw_content"])) for view in views],
         " ".join(code_tokens(query)),
     )
-    view_chunks = {
-        view["chunk_id"]: [
-            chunk
-            for chunk in by_message[view["message_id"]]
-            if chunk["start_char"] < view["end_char"]
-            and view["start_char"] < chunk["end_char"]
-        ]
-        for view in views
-    }
-
-    def fuse_views(ranked: Sequence[Sequence[str]]) -> None:
-        seen: set[str] = set()
-        unique: set[tuple[str, str, str]] = set()
-        rank = 0
-        scan_limit = min(config.leg_max, depth * 4)
-        for ids in ranked:
-            fresh = [identity for identity in ids if identity not in seen]
-            if not fresh:
-                continue
-            rank += 1
-            for identity in fresh:
-                scores[identity] += 1 / (config.rrf_k + rank)
-                best[identity] = min(best[identity], rank)
-                seen.add(identity)
-                chunk = chunk_by_id[identity]
-                unique.add((chunk["role"], chunk["kind"], chunk["raw_content"]))
-                if len(seen) >= scan_limit or len(unique) >= depth:
-                    return
+    view_chunks: dict[str, list[Chunk]] = {}
+    for message_chunks in by_message.values():
+        ordered = sorted(message_chunks, key=lambda item: item["start_char"])
+        starts = [item["start_char"] for item in ordered]
+        ends = [item["end_char"] for item in ordered]
+        for view in ordered:
+            left = bisect_right(ends, view["start_char"])
+            right = bisect_left(starts, view["end_char"])
+            view_chunks[view["chunk_id"]] = ordered[left:right]
 
     def code_order(c: Chunk) -> tuple[float, int, int]:
         return -by_raw[c["chunk_id"]], c["message_index"], c["ordinal"]
 
-    fuse_views(
+    fuse(
         [
             [
                 c["chunk_id"]
@@ -129,7 +121,7 @@ def rank_sources(
             for identity, vector in vectors.items()
             if len(vector) == len(query_vector) and identity in view_chunks
         }
-        fuse_views(
+        fuse(
             [
                 sorted(chunk["chunk_id"] for chunk in view_chunks[identity])
                 for identity in sorted(dense, key=lambda i: (-dense[i], view_ids[i]))

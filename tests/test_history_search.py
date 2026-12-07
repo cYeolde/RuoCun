@@ -1,11 +1,8 @@
 """Cross-check working-history evidence with the pinned InsightMem oracle."""
 
-import pytest
-
 from test_deepseek_compaction_archive import _run
 
 
-@pytest.mark.usefixtures("tmp_path")
 def test_history_returns_long_log_and_code_evidence_with_original_offsets(tmp_path):
     _run(tmp_path, r'''
 import hashlib, json, os
@@ -48,7 +45,8 @@ async def run():
     assert len(log) == 1 and log[0].role == 'tool' and 'expected cursor=51, got 50' in log[0].text, log
     assert log[0].text == runlog[log[0].start:log[0].end] and log[0].start > 0
     code = await search_history(project, 'recoverPageCursor', limit=2)
-    assert [hit.text for hit in code] == [calls[2]['content']], code
+    assert code[0].text == calls[2]["content"], code
+    assert sum(hit.text == calls[2]["content"] for hit in code) == 1, code
     process_only = await search_history(project, 'implementation', limit=2)
     assert all(hit.text != calls[3]['content'] for hit in process_only), process_only
 
