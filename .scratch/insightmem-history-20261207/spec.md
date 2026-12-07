@@ -1,6 +1,6 @@
 # 若存历史原文检索 · InsightMem 迁移规格
 
-2026-12-07 · 状态 `ready-for-agent` · 产品基线为若存 v2.4.3 · [本地任务票](issues/01-insightmem-history.md)
+2026-12-07 · 产品基线为若存 v2.4.3 · [本地任务票](issues/01-insightmem-history.md) · [验证记录](verification.md)
 
 ## 问题陈述
 
