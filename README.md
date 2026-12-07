@@ -84,9 +84,11 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 重新打开原会话后，若存会核验留存的 Shell 回执和文件结果。证据和原授权齐备时，最多自动接续一次。有可信合并材料的单处 `Edit` 可以保留双方改动并续跑，同一处有不同改法时可以用 `/recovery` 查看差异和候选。[安装与恢复](docs/install-and-recovery.md)
 
-## v2.4.1 的工具权限与沙箱
+## 工具审批与 Shell 沙箱
 
-项目内常见的读写和测试可以自动执行。需要确认时，在当前终端批准具体动作，独立步骤可以继续。使用已有登录和读取凭据原文分别授权。Windows 前台 Bash 可选 `shell="linux"`，在 WSL2 内运行需要本地端口的 Linux 测试。[Windows 沙箱说明](docs/windows-sandbox.md)
+本分支首次启动使用 Auto，受管 Shell 在当前用户的宿主环境运行。已有的用户级 Default 设置继续生效。`/mode` 可切换 Default（人工审批）、Auto（AI 审批）、全权放行和 Plan（只读规划）。用 `/plan` 进入规划，批准方案时会显示恢复的执行模式。工具与动作的显式 deny 在四种模式都生效。例如可用 `/permissions add deny Action(git.push)` 禁止专用推送工具和能够识别的 Shell 推送。
+
+用 `--sandbox` 启动时启用系统沙箱，或在会话中用 `/sandbox on`、`/sandbox off` 切换。`/sandbox` 查看当前状态。权限模式和沙箱开关分别保存于当前会话的运行状态。项目规则扩大免审范围后，用 `/permissions review` 查看具体变更，再输入显示的批量认可命令。[权限与沙箱规格](.scratch/tool-permissions-and-sandbox-20261207/spec.md)
 
 ## v2.4.0 的桌面终端
 
@@ -102,7 +104,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 
-Bash、Monitor 和子代理的受管命令通过权限检查后在系统沙箱内执行。Windows 原生命令使用 Microsoft MXC v1.1.0，Linux 使用 Bubblewrap，macOS 使用 Seatbelt。在 Windows 上测试需要本地端口的 Linux 项目时，前台 Bash 可选 `shell="linux"`，在 WSL2 中使用同一套 Bubblewrap 策略。同次调用的服务和客户端可以互访，宿主和其他调用保持隔离。沙箱不可用时命令会停止启动。[Windows 沙箱与本地服务测试](docs/windows-sandbox.md)
+启用沙箱后，Windows 原生命令使用 Microsoft MXC，Linux 使用 Bubblewrap，macOS 使用 Seatbelt。Windows 上显式选用 Linux 测试环境时，前台 Bash 可在 WSL2 内使用 Bubblewrap。所选后端不可用时，本条命令停止并报告原因。[Windows 沙箱与本地服务测试](docs/windows-sandbox.md)
 
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 

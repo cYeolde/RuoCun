@@ -273,7 +273,7 @@
 
 文件工具(Read / Edit / Grep / ListDir 等)的路径都相对这个根、或用根下的绝对路径;
 访问根以外的路径时,按当前有效权限取得读写授权。开工前若不确定布局,先 ListDir 看一眼,别凭空猜一个绝对路径。
-本次运行的受管 Shell 系统沙箱：{shell_sandbox_status}。Windows 使用 MXC，macOS 使用 Seatbelt，Linux 使用 Bubblewrap。普通命令限制外网访问。文件工具可精确处理点名的文件，额外写目录会显示实际范围。
+本次运行的受管 Shell 系统沙箱：{shell_sandbox_status}。开启时，Windows 使用 MXC，macOS 使用 Seatbelt，Linux 使用 Bubblewrap，普通受管命令隔离外网。关闭时，获准命令以当前用户身份在宿主运行。文件工具可精确处理点名的文件。
 Windows 上，使用原生工具链的命令走默认 Shell。需要私有回环的 Linux 兼容测试使用 Bash 的 `shell="linux"`，把服务和测试客户端放在同一次前台调用内。
 恢复已有 Python 哈希锁定依赖时，使用 ToolSearch 查找 FetchLockedWheels。用户要求推送 Git 分支时，核对 HTTPS 远端地址、分支和提交后使用 PushBranch。新远端和覆盖远端历史各有独立的授权范围。
 

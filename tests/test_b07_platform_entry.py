@@ -56,7 +56,7 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
     for variable, value in _environment(tmp_path).items():
         patch.setenv(variable, value)
     patch.setenv("RUOCUN_THEME", "dark")
-    sandbox_enabled = True
+    sandbox_enabled = bool(sandbox_option)
     sandbox_status = "开启" if sandbox_enabled else "关闭"
     legacy_value = "0" if sandbox_option else "1"
     if sandbox_option:
@@ -89,7 +89,7 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
     async def run_turn(session, _options, _registry, ctx, **_):
         index = len(entered)
         entered.append((ctx.sandboxEnabled, ctx.notificationEnv.get("RUOCUN_SANDBOX"),
-                        f"受管 Shell 系统沙箱：{sandbox_status}。" in session.messages[0]["content"]))
+                        f"受管 Shell 系统沙箱：{'开启' if ctx.sandboxEnabled else '关闭'}。" in session.messages[0]["content"]))
         assert len(locks) == index + 1 and locks[index].releases == 0
         assert all(lock.releases == 1 for lock in locks[:index])
         if index == 1:
@@ -141,9 +141,14 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
                 await until(lambda: f"受管 Shell 系统沙箱：{sandbox_status}" in "".join(output.parts))
                 assert not locks  # Idle REPL must not acquire a session-long lock.
                 for index in range(3):
+                    if index == 1:
+                        offset = len(output.parts)
+                        pipe.send_text("/sandbox off\r" if sandbox_enabled else "/sandbox on\r")
+                        switched = "关闭" if sandbox_enabled else "开启"
+                        await until(lambda: f"受管 Shell 系统沙箱：{switched}" in "".join(output.parts[offset:]))
                     pipe.send_text(f"synthetic-turn-{index}\r")
                     await until(lambda: len(entered) == index + 1)
-                    assert entered[index] == (sandbox_enabled, legacy_value, True)
+                    assert entered[index] == (sandbox_enabled if index == 0 else not sandbox_enabled, legacy_value, True)
                     if index == 1:
                         if sandbox_option:
                             await owners[0]._pause()

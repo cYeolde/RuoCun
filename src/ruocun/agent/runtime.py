@@ -308,7 +308,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", type=Path, default=Path.cwd())
     parser.add_argument("--model")
     parser.add_argument("--yolo", action="store_true")
-    parser.add_argument("--sandbox", action="store_true", default=True)
+    parser.add_argument("--sandbox", action="store_true")
     parser.add_argument("--goal", "--task", "--coordinator", action="store_true")
     parser.add_argument("--continue", "-c", dest="resume", nargs="?", const="latest")
     parser.add_argument("--upgrade-session", help="停止旧进程后显式备份并离线升级会话")
@@ -405,7 +405,7 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
             extension_positions.add(position)
             if resume_flag is None:
                 args.resume = token.removeprefix("--continue=") or "latest"
-    for name in ("yolo", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
+    for name in ("yolo", "sandbox", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
                  "no-memory", "no-skills", "no-hooks", "no-mcp", "no-project-instructions", "no-web"):
         setattr(args, name.replace("-", "_"), "--" + name in raw)
     args.goal = any(flag in raw for flag in ("--goal", "--task", "--coordinator"))
@@ -1499,6 +1499,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             projectTrusted=onboarding_trust,
             readOnlyRoots=[user_root / "skills", user_root / "plugins"],
         )
+        if permissions.projectReview.proposed != permissions.projectReview.approved:
+            output("项目权限规则有待认可变更。使用 /permissions review 查看并整批认可。")
         task_directory = sessions_root / selected
         saved_inputs: tuple[AcceptedInput, ...] = ()
         if args.resume and (task_directory / "task-permissions.json").is_file():
@@ -2612,6 +2614,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             nonlocal active, cancelled, theme_background, long_task, preserve_pause, startup_snapshot, memory_text
             args_text = arguments.split()
             text = f"/{name}" + (f" {arguments}" if arguments else "")
+            if name == "sandbox":
+                if args_text and args_text not in (["on"], ["off"]):
+                    output("用法：/sandbox [on|off]")
+                    return True, 1
+                if args_text:
+                    async with permission_commands:
+                        await pause_settled()
+                        args.sandbox = ctx.sandboxEnabled = args_text == ["on"]
+                        await refresh_system_prompt(sanitize=True)
+                output(f"受管 Shell 系统沙箱：{'开启' if ctx.sandboxEnabled else '关闭'}。")
+                return True, 0
             if name == "help":
                 output(files("ruocun").joinpath("resources/help.zh-CN.txt").read_text("utf-8"))
                 return True, 0

@@ -50,6 +50,9 @@ from .engine import (
 from .gate import Classifier, MessageSource, PermissionGate
 from .identity import rememberRule, toCcIdentity
 from .perm_audit import PermAuditSink, PermDecision, createPermAuditSink
+from .project_review import ProjectReview
+from .project_review import entries as projectEntries
+from .project_review import settings as reviewedSettings
 from .rules import (
     CallIdentity,
     Decision,
@@ -88,6 +91,9 @@ class _Tier:
     config: PermissionsConfig = field(default_factory=emptyPermissions)
     state: str = ""
 
+    def isProject(self) -> bool:
+        return self.kind in {"project", "local"} or self.source is not None and self.source.scope == "project"
+
 
 @dataclass
 class _CallGrants:
@@ -121,6 +127,8 @@ def isMutatingCommand(text: str) -> bool:
         return True
     if parts[0] == "/mode":
         return len(parts) > 1 and parts[1] in ("auto", "default", "plan", "yolo", "bypass", "bypassPermissions", "全权放行")
+    if parts[0] == "/permissions" and len(parts) == 3 and parts[1] == "approve":
+        return True
     return (parts[0] == "/permissions" and len(parts) > 3
             and parts[1] in ("add", "remove") and parts[2] in ("allow", "ask", "deny"))
 
@@ -168,6 +176,7 @@ class PermissionRuntime:
         self._ruleFiles = {self.localSettingsFile, cwd / ".ruocun/settings.json", self._userRoot / "settings.json",
                            *(tier.path for tier in tiers if tier.path is not None)}
         self.approvalsFile = _approval_file(cwd, self._userRoot)
+        self.projectReview = ProjectReview(self.approvalsFile.with_suffix(".rules.json"))
         self.sourceStates: dict[str, str] = {}
         self._rules = emptyPermissions()
         self._sessionAllow: list[str] = []
@@ -431,7 +440,7 @@ class PermissionRuntime:
             if not tier.active:
                 tier.state = "项目未信任，未加载"
             elif tier.path is None:
-                configs.append(tier.config)
+                continue
             else:
                 try:
                     raw = tier.path.read_text(encoding="utf-8")
@@ -446,8 +455,14 @@ class PermissionRuntime:
                         tier.state = "坏 JSON，按来源使用空权限配置"
                     else:
                         tier.state = "已参与合并"
-                    configs.append(tier.config)
-            if tier.active and tier.state not in ("缺失或不可读，未加载",):
+        project_tiers = [tier for tier in self._tiers if tier.active and tier.isProject() and tier.path is not None]
+        proposed = {entry for tier in project_tiers if tier.path is not None for entry in projectEntries(tier.path, tier.config)}
+        effective = self.projectReview.update(proposed) if project_tiers else set()
+        for tier in self._tiers:
+            if tier.active:
+                if tier.isProject() and tier.path is not None:
+                    tier.config = reviewedSettings(tier.path, effective)
+                configs.append(tier.config)
                 for kind in _KINDS:
                     for rule in tier.config[kind]:
                         owners[f"{kind}:{rule}"] = tier
@@ -540,6 +555,7 @@ class PermissionRuntime:
 
     async def _remember(self, rule: str) -> None:
         await appendRule(self.localSettingsFile, rule)
+        self.projectReview.remember(self.localSettingsFile, "allow", rule)
 
     async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None,
                              workspaceRoot: Path | None = None) -> dict[str, bool]:
@@ -925,6 +941,14 @@ class PermissionRuntime:
         if name != "/permissions":
             return None
         sub = parts[1] if len(parts) > 1 else "list"
+        if sub in {"review", "approve"}:
+            await self._reload()
+            if sub == "review":
+                return self.projectReview.describe()
+            if len(parts) != 3 or not self.projectReview.accept(parts[2]):
+                return "变更已过期或没有待认可规则。请用 /permissions review 重新查看。"
+            await self._reload()
+            return "已认可本批项目权限规则。"
         if sub == "list":
             sections = []
             rules = self.getRules()
@@ -935,6 +959,8 @@ class PermissionRuntime:
                     source = str(owner.path) if owner is not None and owner.path is not None else "session/cli"
                     rows.append(f"  {rule}  ({source})")
                 sections.append(f"[{kind}]\n" + ("\n".join(rows) or "  (无)"))
+            if self.projectReview.proposed != self.projectReview.approved:
+                sections.append("项目有待认可变更，可用 /permissions review 查看。")
             return "权限规则:\n" + "\n".join(sections)
         if sub in ("add", "remove"):
             kindText = parts[2] if len(parts) > 2 else ""
@@ -946,6 +972,7 @@ class PermissionRuntime:
                 return "缺少规则。用法:/permissions add deny Bash(rm:*)"
             if sub == "add":
                 await appendRule(self.localSettingsFile, rule, kind)
+                self.projectReview.remember(self.localSettingsFile, kind, rule)
                 if rule not in self._interactiveRules[kind]:
                     self._interactiveRules[kind].append(rule)
                 await self._reload()
@@ -966,6 +993,8 @@ class PermissionRuntime:
                 return f"✗ 未在 {owner.path} 中找到规则:{rule}"
             if rule in self._interactiveRules[kind]:
                 self._interactiveRules[kind].remove(rule)
+            if owner.isProject():
+                self.projectReview.remember(owner.path, kind, rule, remove=True)
             await self._reload()
             return f"✓ 已移除 {kind} 规则:{rule}(从 {owner.path})"
         return "用法:\n  /permissions list\n  /permissions add <allow|ask|deny> <规则>\n  /permissions remove <allow|ask|deny> <规则>"
