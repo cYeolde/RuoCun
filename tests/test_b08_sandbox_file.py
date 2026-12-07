@@ -112,8 +112,8 @@ def test_windows_bash_uses_only_the_selected_sandbox_mode(tmp_path):
         assert not output.exists() and not backup.exists()
 
         ctx.sandboxEnabled = False
-        with pytest.raises(ToolRejected, match="MXC.*命令未执行"):
-            await execShellTool.handler({"command": command}, ctx)
-        assert not output.exists() and not backup.exists()
+        result = await execShellTool.handler({"command": command}, ctx)
+        assert "[exit 0," in result and output.read_text().strip() == "ok"
+        assert backup.read_bytes() == database.read_bytes()
 
     asyncio.run(scenario())

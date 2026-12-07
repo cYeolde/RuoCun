@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import TypedDict
 
+from ..tools.types import allowedInPlan
 from .bash.types import BashParser
 from .bash_safety import isDangerousCommand, isReadOnlyShellCommand
 from .dangerous_patterns import isDangerousBashPermission
@@ -104,7 +105,7 @@ def _autoEditAllow(p: DecideParams) -> bool:
 def _base(p: DecideParams, ruleDec: Decision | None, *, ast: bool = False) -> Decision:
     if ruleDec == "deny":
         return "deny"
-    if p["mode"] == "plan" and (p["capability"] in {"write", "exec", "network"} or p["toolName"].startswith("mcp__")):
+    if p["mode"] == "plan" and not allowedInPlan(p["toolName"], p["capability"]):
         return "deny"
     if p["mode"] == "bypassPermissions":
         return "allow"

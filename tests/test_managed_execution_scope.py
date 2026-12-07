@@ -93,6 +93,17 @@ def test_directory_grant_scope_through_registered_bash(tmp_path):
 @pytest.mark.native_mxc
 @pytest.mark.skipif(sys.platform != "win32" or not os.getenv("RUOCUN_MXC_EXEC"), reason="需要真实 Windows MXC")
 def test_task_end_stops_scoped_monitor_but_independent_monitor_writes_until_stop(tmp_path):
+    from test_n15_managed_shell import _run_case
+
+    # 在新进程中绑定并验证受控 SQLite DLL，避免与其它用例已加载的 DLL 混用。
+    _run_case(
+        "import runpy,sys; from pathlib import Path; sys.path.insert(0,sys.argv[3]); "
+        + f"runpy.run_path({__file__!r})['_monitor_task_lifetimes'](Path(sys.argv[1]))",
+        tmp_path,
+    )
+
+
+def _monitor_task_lifetimes(tmp_path):
     from pathlib import Path
 
     from ruocun.agent.background_runtime import BackgroundRuntime

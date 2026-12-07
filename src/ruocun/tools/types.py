@@ -31,6 +31,13 @@ if TYPE_CHECKING:
     from .web_network import FetchImpl
 
 
+def allowedInPlan(name: str, capability: str) -> bool:
+    if name.startswith("mcp__") or capability in {"write", "exec"}:
+        return False
+    # 规划可使用既有规则批准的公开资料检索。其余联网入口可能在远端产生写入。
+    return capability != "network" or name in {"WebFetch", "WebSearch"}
+
+
 class ReadMeta(TypedDict):
     mtime: float
     size: int

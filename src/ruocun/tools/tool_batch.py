@@ -30,7 +30,7 @@ from .execute import Approval, Registry, ShellToolOutput, looksFailed, permitted
 from .fetch_url import fetchUrlTool
 from .paths import approvedPath, fileIOSlots
 from .read_file import readFileTool
-from .types import Tool, ToolContext, ToolRejected
+from .types import Tool, ToolContext, ToolRejected, allowedInPlan
 from .web_search import webSearchTool
 from .write_file import writeFileTool
 
@@ -144,7 +144,7 @@ async def executeToolBatch(
         if ctx.signal.is_set():
             return _CANCELLED
         if (permission_mode is not None and permission_mode() == "plan"
-                and (tool.capability in {"write", "exec", "network"} or tool.name.startswith("mcp__"))):
+                and not allowedInPlan(tool.name, tool.capability)):
             return _PLAN_DENIED
         return None
 
