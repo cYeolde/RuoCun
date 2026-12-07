@@ -79,12 +79,7 @@ from ..memory.memory_audit import (
     RecallCounts,
     createMemoryAuditSink,
 )
-from ..memory.project_projection import (
-    history_refs,
-    mark_derived,
-    memory_versions,
-    workspace_view,
-)
+from ..memory.project_projection import mark_derived, memory_versions, workspace_view
 from ..memory.project_store import ProjectMemory
 from ..memory.retrieval import buildMemoryChecks, buildTaskMemory
 from ..memory.store import MemoryStore
@@ -1097,25 +1092,26 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     ctx.cacheAudit, ctx.auditRedact = cache_sink, conversation.redact
     request_number = 0
 
-    def project_memory_view(workspace: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def project_memory_view(
+        workspace: str, messages: list[dict[str, Any]],
+        observed_history: Callable[[list[list[str]]], None] | None = None,
+    ) -> list[dict[str, Any]]:
         root = Path(workspace).resolve()
         local_project = project_memory if root == cwd else ProjectMemory(user_root, root)
         local_store = memory_store if root == cwd else MemoryStore(root, user_root, compat.DEFAULT_COMPATIBILITY)
-        return workspace_view(local_store, local_project, messages, enabled=not args.no_memory)
+        return workspace_view(local_store, local_project, messages, enabled=not args.no_memory,
+                              allow_history=not args.eval, observed_history=observed_history)
 
     ctx.projectMemoryView = project_memory_view
+    ctx.projectHistoryView = project_memory_view
 
-    def project_history_refs(workspace: str, messages: list[dict[str, Any]]) -> list[list[str]]:
-        if args.no_memory or args.eval:
-            return []
-        root = Path(workspace).resolve()
-        local_project = project_memory if root == cwd else ProjectMemory(user_root, root)
-        return history_refs(messages, project=local_project)
-
-    ctx.projectHistoryRefs = project_history_refs
-
-    def request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
-        opts, context = bind_request_view(opts, context, lambda msgs: project_memory_view(ctx.cwd or ctx.workspaceRoot, msgs))
+    def request(
+        opts: StreamChatOptions, context: ResilientContext, *,
+        observed_history: Callable[[list[list[str]]], None] | None = None,
+    ) -> ResilientResult:
+        opts, context = bind_request_view(
+            opts, context, lambda msgs: project_memory_view(ctx.cwd or ctx.workspaceRoot, msgs, observed_history),
+        )
         if opts.get("tools"):
             opts = opts.copy()
             opts["extra"] = {"reasoning_effort": compat.reasoning_effort(env), **opts.get("extra", {})}
@@ -2391,15 +2387,21 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             foreign_refs: list[list[str]] = []
 
             def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
-                workspace = ctx.cwd or ctx.workspaceRoot
-                response_refs[:] = project_history_refs(workspace, opts["messages"])
+                response_refs.clear()
                 foreign_refs.clear()
+
+                def observe(refs: list[list[str]]) -> None:
+                    for ref in refs:
+                        if ref not in response_refs:
+                            response_refs.append(ref)
+
+                response = request(opts, context, observed_history=observe)
                 if response_refs:
-                    root = Path(workspace).resolve()
+                    root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
                     local = project_memory if root == cwd else ProjectMemory(user_root, root)
                     prefix = f"hr-{local.workspace_key}."
                     foreign_refs.extend(ref for ref in response_refs if not ref[0].startswith(prefix))
-                return request(opts, context)
+                return response
 
             def protect_assistant(message: dict[str, Any]) -> None:
                 if response_refs:

@@ -73,17 +73,6 @@ def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
     return row is not None and version == _history_version(row.superseded_by)
 
 
-def history_refs(messages: Iterable[dict[str, Any]], *, project: ProjectMemory | None = None) -> list[list[str]]:
-    """提取派生消息应沿用的历史引用，可按发送时的工作区权限筛选。"""
-    refs = [(identity, version) for identity, version in memory_versions(messages) if identity.startswith("hr-")]
-    if project is not None and refs:
-        from .history_store import HistoryStore
-
-        history = HistoryStore(project)
-        refs = [(identity, version) for identity, version in refs if _history_permitted(history, identity, version)]
-    return [list(ref) for ref in refs]
-
-
 def mark_derived(text: str, versions: Iterable[tuple[str, str]]) -> str:
     refs = ",".join(f"{quote(i, safe='')}@{quote(v, safe='')}" for i, v in dict.fromkeys(versions))
     if not refs:
@@ -162,7 +151,8 @@ def visible_body(body: str, states: list[bool | str]) -> str:
 
 
 def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[dict[str, Any]], *,
-                   enabled: bool = True, allow_history: bool = True) -> list[dict[str, Any]]:
+                   enabled: bool = True, allow_history: bool = True,
+                   observed_history: Callable[[list[list[str]]], None] | None = None) -> list[dict[str, Any]]:
     """在请求边界核对引用。权限不明则移除，来源变更不改变原归档。"""
     if not enabled:
         return filter_projection(messages, lambda _id, _ver: False)
@@ -185,4 +175,6 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
 
         history = HistoryStore(project)
         permissions.update({ref: _history_permitted(history, *ref) for ref in historical})
+        if observed_history is not None:
+            observed_history([list(ref) for ref in historical if permissions[ref] is True])
     return filter_projection(messages, lambda identity, version: permissions.get((identity, version), False))

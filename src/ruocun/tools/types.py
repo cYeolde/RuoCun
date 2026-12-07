@@ -118,7 +118,9 @@ class ToolContext:
     sandboxEnabled: bool = True
     sessionSandboxEnabled: Callable[[], bool] | None = None
     projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
-    projectHistoryRefs: Callable[[str, list[dict[str, Any]]], list[list[str]]] | None = None
+    projectHistoryView: Callable[
+        [str, list[dict[str, Any]], Callable[[list[list[str]]], None]], list[dict[str, Any]]
+    ] | None = None
     webAccess: WebAccess = field(default_factory=WebAccess)
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 

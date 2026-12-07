@@ -378,11 +378,17 @@ async def runPreparedAgent(
 
     def request_model(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
         workspace = prepared.ctx.cwd or prepared.ctx.workspaceRoot
-        resolve_refs = prepared.ctx.projectHistoryRefs
-        if resolve_refs is not None:
-            response_refs[:] = resolve_refs(workspace, opts["messages"])
+        response_refs.clear()
+
+        def observe(refs: list[list[str]]) -> None:
+            for ref in refs:
+                if ref not in response_refs:
+                    response_refs.append(ref)
 
         def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
+            history_view = prepared.ctx.projectHistoryView
+            if history_view is not None:
+                return history_view(workspace, messages, observe)
             view = prepared.ctx.projectMemoryView
             if view is None:
                 return filter_projection(messages, lambda _identity, _version: False)
