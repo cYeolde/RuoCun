@@ -39,7 +39,7 @@ class ShellLaunchRejected(RuntimeError):
 
 
 class ShellOutputDenied(ShellLaunchRejected):
-    """MXC 在首次启动命令前拒绝独占创建已指定的标准输出文件。"""
+    """原生沙箱在命令启动前拒绝独占创建指定输出，且宿主目录已复核。"""
 
 
 @dataclass(frozen=True)
@@ -360,10 +360,10 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
             if sys.platform in {"linux", "darwin"} and blocked and posix_parent is not None and result.code == 1:
                 try:
                     if policyBlocked(plan, posix_parent):
-                        raise ShellLaunchRejected("原生沙箱拒绝在写入范围外创建标准输出文件，用户程序尚未启动。")
+                        raise ShellOutputDenied("原生沙箱拒绝在写入范围外创建标准输出文件，用户程序尚未启动。")
                 except (OSError, ValueError):
                     pass  # 无法复核目标时只保留普通拒绝。
-            if blocked and plan.stdoutFile is not None and plan.sandbox is not None and result.code == 1:
+            if os.name == "nt" and blocked and plan.stdoutFile is not None and plan.sandbox is not None and result.code == 1:
                 if (not plan.sandbox.allowsWrite(plan.stdoutFile) and not plan.sandbox.isProtected(plan.stdoutFile)
                         and stdoutTargetMissing(Path(plan.stdoutFile))):
                     raise ShellOutputDenied("MXC 在启动命令前拒绝创建沙箱写入范围外的标准输出文件。")

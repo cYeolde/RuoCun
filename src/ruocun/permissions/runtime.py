@@ -810,6 +810,7 @@ class PermissionRuntime:
             requests.append({
                 "id": call.call_id, "toolName": tool.name, "capability": tool.capability,
                 "summary": redactSecrets(self._redact(summary)), "argsJson": raw,
+                "onceOnly": call.call_id in host_requests,
                 "sensitive": sensitive,
                 "approvalScope": scope,
                 "dangerous": dangerous, "noPersist": ("stdoutFile" in shell_args or credential or rememberRule(tool.name, raw, scope) is None
@@ -861,7 +862,8 @@ class PermissionRuntime:
                     auditDecision(self.cwd, datetime.now(timezone.utc).isoformat(), {
                         "tool": call.tool.name, "capability": call.tool.capability,
                         "decision": "allow" if allowed else "deny",
-                        "summary": self._redact(audited_plan.summary() if audited_plan else _describe(call.tool.name, call.raw_args)),
+                        "summary": self._redact(("单次宿主执行 " if call.call_id in host_requests else "")
+                                                + (audited_plan.summary() if audited_plan else _describe(call.tool.name, call.raw_args))),
                     }, self._auditEnv)
         return decisions
 

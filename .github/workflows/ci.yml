@@ -79,8 +79,8 @@ jobs:
       - name: Install Linux isolation dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get install -y bubblewrap libseccomp2
-      - name: Install the test runner
-        run: python -I -m pip install pytest==8.4.2
+      - name: Install the test runner and registered tool runtime dependency
+        run: python -I -m pip install pytest==8.4.2 httpx==0.28.1
       - name: Compile and exercise the source adapter
         shell: bash
         run: |
