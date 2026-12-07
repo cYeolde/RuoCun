@@ -20,3 +20,9 @@ Blocked by: none
 - macOS Seatbelt 已接入额外目录、规则遮蔽和私有回环拒绝，并将真实子进程用例接入原生 macOS/Ubuntu CI。当前宿主没有 macOS 系统，本地没有原生 Seatbelt 执行结果。原生边界 CI 遇后端缺失会报错。
 
 用户体验验收：pending。
+
+## macOS 原生复验
+
+- 首轮 [macOS CI](https://github.com/hmmgotit/RuoCun/actions/runs/47795739440/job/146548921699) 的系统 Shell 冒烟通过，边界组为 1 passed、3 failed、2 skipped。文件与网络用例在工作负载内执行前即遇到 `/usr/bin/python3` 的 Xcode 选择器读取被拒。持续写入用例未观察到第三次写入。
+- 分支 `codex/tool-permissions-macos` 改用系统 Shell 验证工作区、导出和子进程取消。TCP 程序由宿主编译，在宿主及 Seatbelt 下使用相同二进制。宿主先证明同次运行可以收发连接且可以连接外部的测试监听；沙箱必须由相应套接字系统调用返回 EPERM 或 EACCES。编译、启动、计时或一般连接失败均导致该用例失败。
+- 本地合成环境实测 Windows 发起 WSL2 的两个共用 Shell 工作负载，2 passed，项目固定版本 Ruff 通过。原生 macOS 结果以接续 CI 为准。
