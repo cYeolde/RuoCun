@@ -241,4 +241,3 @@ def test_missing_backend_and_program_errors_never_issue_a_host_request(tmp_path,
         assert not outside.exists()
 
     asyncio.run(scenario())
-
