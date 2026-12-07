@@ -26,22 +26,24 @@ def _restricts(entry: Entry) -> bool:
 
 
 def _effective(approved: set[Entry], proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
-    pending = {row[0] for row in proposed - approved if not _restricts(row)}
-    result = {row for row in approved if row[1] != "defaultMode" and (
-        row in proposed or _restricts(row) or row[0] in pending)}
-    result.update(row for row in proposed if _restricts(row))
+    pending = {row[0] for row in proposed - approved if row[1] != "defaultMode" and not _restricts(row)}
+    result = {row for row in proposed if _restricts(row)}
     # Removing a mode falls back to the previous tier. Only a reviewed change may broaden it.
     old_modes = {path: cast(PermissionMode, value) for path, key, value in approved if key == "defaultMode"}
     new_modes = {path: cast(PermissionMode, value) for path, key, value in proposed if key == "defaultMode"}
     for path in sources:
         old, new = old_modes.get(path), new_modes.get(path)
         before, after = old or base, new or base
-        # Auto / bypass are project grants even if they happen to equal today's fallback.
-        keep_new = (old == new or (new in (None, "default", "plan") and narrowMode(before, after) == after))
-        chosen = new if keep_new else old
+        # Pinning a permissive mode at today's fallback can override later user-level restrictions.
+        tightens = narrowMode(before, after) == after and (after != before or new in (None, "default", "plan"))
+        chosen = new if old == new or tightens else old
+        if chosen != new:
+            pending.add(path)
         if chosen:
             result.add((path, "defaultMode", chosen))
         base = chosen or base
+    result.update(row for row in approved if row[1] != "defaultMode" and (
+        row in proposed or _restricts(row) or row[0] in pending))
     return result
 
 

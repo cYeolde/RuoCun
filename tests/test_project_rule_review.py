@@ -85,3 +85,26 @@ def test_trusted_projects_restore_manual_mode_but_cannot_relax_plan_without_revi
         mode(project, "default")
         assert (await start()).getMode() == "default"
     asyncio.run(scenario())
+
+
+def test_project_tightening_revokes_removed_allow_in_the_same_change(tmp_path):
+    async def scenario():
+        root = tmp_path / "project"
+        config = root / ".ruocun/settings.json"
+        config.parent.mkdir(parents=True)
+        async def start():
+            return await createPermissionRuntime(root, tmp_path / "user", Compatibility(1, ()),
+                Session("", "fixture", env={}), emptyPermissions(), input, interactive=False,
+                projectTrusted=True, env={"ProgramData": str(tmp_path / "program")})
+        def set_config(mode, allow):
+            config.write_text(json.dumps({"permissions": {"defaultMode": mode, "allow": allow}}), encoding="utf-8")
+        set_config("bypassPermissions", ["Write(report.txt)"])
+        runtime = await start()
+        await runtime.command((await runtime.command("/permissions review")).splitlines()[-1])
+        set_config("auto", ["Write(report.txt)"])
+        assert (await start()).getMode() == "auto"
+        set_config("default", [])
+        runtime = await start()
+        assert runtime.getMode() == "default"
+        assert not await runtime.authorize(writeFileTool, '{"path":"report.txt","content":"fixture"}')
+    asyncio.run(scenario())
