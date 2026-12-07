@@ -31,6 +31,25 @@
 
 更正和撤回以存储提交为界。下一次外发请求重新核对原条目、共享授权、启动片段、工具回执及压缩摘要。旧会话原文继续由会话归档管理。工作区关联只授权短摘录，原会话与工具日志仍按执行范围访问。[项目存储](../src/ruocun/memory/project_store.py) · [发送前投影](../src/ruocun/memory/project_projection.py)
 
+## 搜索主会话历史原文
+
+在要建立历史索引的工作区输入 `/memory project history enable`。若存从开启时刻起纳入获准、已脱敏的主会话文本，包括用户消息、可见答复、工具调用和输出、交回主会话的子代理报告。需要过去的日志时，可在开启时加 `all`，也可日后选择会话或时间段。同一段原文补录多次只纳入一次。
+
+例如，上一次分页测试的第四条诊断是 `expected cursor=51, got 50`，可以用 `/memory project history search "expected cursor=51"` 查到日志。结果标注工作区、会话、消息、角色和字符区间，复制其中的 `hr-` 引用可继续读取附近的原文。命中只显示一部分时，也会标出实际展示区间。模型通过 `MemoryRead` 的 `mode=history` 搜索或读取引用。日常自动提示只取当前工作区的历史证据，和工程摘录共用两条、2400 字符的预算。
+
+| 要做的事 | 在交互 CLI 中输入 |
+| --- | --- |
+| 查看开启状态、授权与帮助 | `/memory project history status` 或 `/memory project history help` |
+| 补录历史 | `/memory project history backfill all`、`backfill session <会话ID…>` 或 `backfill range <起始UTC毫秒> <结束UTC毫秒>`。时间范围左闭右开 |
+| 搜索本工作区或指定来源 | `/memory project history search <查询>` 或 `/memory project history search --source "D:/work/A" <查询>` |
+| 读取命中附近的文字 | `/memory project history read <hr-引用> [上下文字符数]`。两侧默认各读取 250 字符 |
+| 允许 B 主动查 A 的原文 | 在 A 输入 `/memory project history grant "D:/work/B"`。取消用 `revoke` |
+| 忘记原文区间或会话 | `/memory project history forget <hr-引用>` 或 `/memory project history forget session <会话ID>` |
+| 单独允许当前服务生成原文向量 | 在来源工作区先设置 `/memory project vectors remote …`，再执行 `/memory project history cloud on`。关闭用 `cloud off`，服务变更后需重新允许 |
+| 补齐历史向量 | `/memory project history rebuild`。本地模型也可沿用 `/memory project vectors local` 配置 |
+
+工程摘录的 `link` 和 `publish` 只适用于摘录。历史原文授权从来源指向读方，查找和打开已有引用都按当时的权限重新确认。更正工程规则后，主动查询可回顾带替代记录的旧讨论。忘记的区间从检索、附近原文和后续模型请求移除，原会话依然可在会话列表打开。历史文本由来源工作区的授权约束，读方的云向量开关无法扩大外发范围。无网络或模型不可用时仍可按原文及代码标识符检索。
+
 ## 工程与论文参考
 
 | 来源 | 对照阅读 |

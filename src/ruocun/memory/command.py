@@ -11,6 +11,7 @@ from .store import MemoryStore, isMemoryName
 
 _DELETE = {"delete", "rm", "forget"}
 _USAGE = "用法:/memory delete <名> [名…](名见 /memory 审核报告)"
+_HISTORY_MUTATIONS = {"enable", "backfill", "grant", "revoke", "forget", "cloud", "rebuild"}
 
 
 def _targets(text: str) -> list[str] | None:
@@ -23,6 +24,8 @@ def _targets(text: str) -> list[str] | None:
 def isMutatingMemoryCommand(text: str) -> bool:
     parts = text.split()
     if parts[:2] == ["/memory", "project"] and len(parts) >= 3:
+        if parts[2] == "history":
+            return len(parts) >= 4 and parts[3].strip("\"'") in _HISTORY_MUTATIONS
         return parts[2] not in {"status", "list", "show"}
     targets = _targets(text)
     return bool(targets and all(isMemoryName(target) for target in targets))
@@ -77,7 +80,7 @@ def _project_command(raw: str, project: ProjectMemory) -> str:
                     return "已更正工程记忆。"
                 return "未更正：条目受保护、版本已变、内容或配额不符合要求。"
         return ("用法：/memory project enable|status|list|quota <字节>|link <目录>|unlink <目录>|"
-                "publish <ID> <目录>|correct <ID> <新正文>|forget <ID>")
+                "publish <ID> <目录>|correct <ID> <新正文>|forget <ID>|history help")
     except ValueError as error:
         return f"工程记忆操作未完成：{error}"
     except OSError:
