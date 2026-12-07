@@ -1,33 +1,33 @@
 # 安装与恢复
 
-在 Windows x64 安装 CPython 3.11，打开 PowerShell 或 Windows Terminal。下载 wheel，把下面的路径换成实际下载位置。[v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2)
+在 Windows x64 安装 CPython 3.11，打开 PowerShell 或 Windows Terminal。下载 wheel，把下面的路径换成实际下载位置。[v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3)
 
 ```powershell
-$venvPath = Join-Path $env:LOCALAPPDATA 'RuoCun/venv-2.4.2'
+$venvPath = Join-Path $env:LOCALAPPDATA 'RuoCun/venv-2.4.3'
 py -3.11 -m venv $venvPath
 $ruocunPython = Join-Path $venvPath 'Scripts/python.exe'
-$wheel = '.\ruocun-2.4.2-py311-none-win_amd64.whl'
+$wheel = '.\ruocun-2.4.3-py311-none-win_amd64.whl'
 & $ruocunPython -I -X utf8 -m pip install $wheel
 & $ruocunPython -I -X utf8 -m pip check
 & $ruocunPython -I -X utf8 -m ruocun --version
 & $ruocunPython -I -X utf8 -m ruocun --help
 ```
 
-首次运行时，在向导中选择服务商、配置模型账户并确认是否信任当前项目。用 `/doctor` 查看配置、平台能力和当前沙箱模式，用 `/lang zh` 切换中文。将 `--cwd` 指向目标项目目录。Windows 原生命令通过系统沙箱运行，需要安装下述 MXC 执行器。
+首次运行时，在向导中选择服务商、配置模型账户并确认是否信任当前项目。用 `/doctor` 查看配置、平台能力和当前沙箱模式，用 `/lang zh` 切换中文。将 `--cwd` 指向目标项目目录。新安装默认采用 Auto，获准的 Shell 命令在当前用户的宿主环境运行。
 
 ```powershell
 & $ruocunPython -I -X utf8 -m ruocun --cwd 'C:\path\to\project'
 ```
 
-Windows 上的受管 Shell 使用 Microsoft MXC v1.1.0 的 `wxc-exec.exe`。缺少执行器时，受管命令会报告具体原因。[MXC 下载与配置](windows-sandbox.md)
+开启沙箱后，Windows 原生受管 Shell 使用 Microsoft MXC v1.1.0 的 `wxc-exec.exe`。缺少执行器时，受管命令会报告具体原因。[MXC 下载与配置](windows-sandbox.md)
 
 ```powershell
 & $ruocunPython -I -X utf8 -m ruocun --cwd 'C:\path\to\project' --sandbox
 ```
 
-普通命令行启动和桌面入口均开启系统沙箱，现有启动器可继续传入 `--sandbox`。
+在终端或桌面启动的会话中，可用 `/sandbox on`、`/sandbox off` 切换执行位置，用 `/sandbox` 查看状态。权限模式由 `/mode` 单独选择。
 
-离线安装需要若存 wheel 和 Python 依赖。目标机器要运行 Windows 原生 Shell 时，一起带上独立的 MXC 执行器。先在 Windows x64 的 Python 3.11 环境里下载 `requirements-runtime-win311.lock` 对应的依赖，再从本地安装。
+离线安装需要若存 wheel 和 Python 依赖。目标机器要在沙箱中运行 Windows 原生 Shell 时，一起带上独立的 MXC 执行器。先在 Windows x64 的 Python 3.11 环境里下载 `requirements-runtime-win311.lock` 对应的依赖，再从本地安装。
 
 ```powershell
 py -3.11 -m pip download --only-binary=:all: --require-hashes -r requirements-runtime-win311.lock --dest wheelhouse
@@ -40,7 +40,7 @@ py -3.11 -m pip download --only-binary=:all: --require-hashes -r requirements-ru
 
 若存把会话与配置存在用户目录下的 `.ruocun`。回到同一个项目，用 `--continue` 继续最近的未完成会话，或加上会话 ID 打开指定历史记录。也可以在交互界面用 `/resume` 选择会话。运行 `/recovery` 可查看需要核对的未决操作。
 
-恢复会话时可以继续查看历史对话和留存的工具结果。新启动的受管命令均使用系统沙箱。
+恢复会话时可以继续查看历史对话和留存的工具结果。新启动的受管命令遵循当前会话的沙箱开关。恢复后可以用 `/sandbox` 核对执行位置。
 
 若存会优先核验 Windows 原生受管 Shell 的原始回执，也会核对有恢复记录的内置 `Write` 和 `Edit`。如果文件已达到预期内容，若存会保存这次核验的结论。如果文件发生冲突，提示会列出已有证据，并给出接受现状或保留未决记录的选项。
 
