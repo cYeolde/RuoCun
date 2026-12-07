@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 
 from ..platform.process_tree import ForegroundResult, OutputCallback, scrubbed_env
 from ..platform.sandbox import SandboxUnavailable, sandboxExecutionPlan
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import ShellExecutionPlan
 from ..platform.windows.durable_file import (
     PrivateDirectory,
@@ -108,6 +109,7 @@ class ManagedShellManager:
             sys.executable, "-I", "-X", "utf8", "-m", "ruocun", "--ruocun-shell-runner")
         self.helper_command = tuple(helper_command) if helper_command is not None else None
         self._runs: dict[str, _Run] = {}
+        self._leases: dict[str, ShellLease] = {}
         self._launchers: dict[str, subprocess.Popen[bytes]] = {}
         self._ports: set[asyncio.Task[Any]] = set()
         self._foreground: str | None = None
@@ -206,6 +208,8 @@ class ManagedShellManager:
         return receipt
 
     async def _accept_terminal(self, entry: _Run, receipt: dict[str, Any], *, recover: bool = False) -> None:
+        if lease := self._leases.pop(entry.record.run_ref.run_id, None):
+            lease.finish()
         entry.terminal = receipt
         metadata: dict[str, Any] = {
             "phase": "terminal", "receipt_digest": hashlib.sha256((entry.directory / "terminal.json").read_bytes()).hexdigest(),
@@ -355,7 +359,24 @@ class ManagedShellManager:
         task.add_done_callback(bind)
         await asyncio.shield(task)
 
-    async def _start(self, plan: ShellExecutionPlan, signal: threading.Event) -> _Run:
+    def _track_lease(self, entry: _Run, lease: ShellLease) -> None:
+        run_id = entry.record.run_ref.run_id
+        self._leases[run_id] = lease
+
+        async def stop_tree() -> None:
+            await self.cancel(run_id)
+            async with asyncio.timeout(20):
+                while entry.terminal is None:
+                    receipt = await self._port(self._terminal, entry)
+                    if receipt is not None:
+                        await self._accept_terminal(entry, receipt)
+                    else:
+                        await asyncio.sleep(.05)
+
+        lease.transfer(stop_tree)
+
+    async def _start(self, plan: ShellExecutionPlan, signal: threading.Event, *, sandbox_enabled: bool,
+                     lease: ShellLease | None) -> _Run:
         if self._closed or os.name != "nt":
             raise ToolRejected("当前环境未提供可恢复Shell执行后端，命令未执行。")
         run_id = str(uuid.uuid4())
@@ -369,6 +390,8 @@ class ManagedShellManager:
             "version": PROTOCOL_VERSION, "package_version": __version__, "package_files": package_files(),
             "session_id": self.session_id, "task_id": reference.task_id, "run_id": run_id,
             "launch_id": uuid.uuid4().hex, "plan_digest": digest(plan_data), "plan": plan_data,
+            "task_bound": lease is not None,
+            "execution_location": "sandbox" if sandbox_enabled else "host",
             "endpoint": r"\\.\pipe\ruocun-shell-" + uuid.uuid4().hex, "owner_identity": asdict(owner),
         }
         if self.helper_command is not None:
@@ -400,6 +423,8 @@ class ManagedShellManager:
             if signal.is_set():
                 raise ToolRejected("授予执行许可前已取消，命令未执行。")
             await self._commit(entry, phase="grant-possible")
+            if lease is not None:
+                self._track_lease(entry, lease)
             grant = {
                 **{name: manifest[name] for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest")},
                 "owner_identity": entry.record.snapshot["owner_identity"],
@@ -543,6 +568,7 @@ class ManagedShellManager:
                 entry.stderr_cursor = next_stderr
         return {"id": run_id, "status": entry.record.status, "stdout": stdout, "stderr": stderr,
                 "exitCode": entry.record.snapshot.get("code"), "runnerDir": str(entry.directory),
+                "timedOut": bool(entry.terminal and entry.terminal.get("timed_out")),
                 "sandboxEnabled": self._sandbox_enabled(entry),
                 "stdout_cursor": entry.stdout_cursor, "stderr_cursor": entry.stderr_cursor}
 
@@ -755,12 +781,18 @@ class ManagedShellManager:
     async def execute(
         self, plan: ShellExecutionPlan, signal: threading.Event, *, background: bool = False,
         onOutput: OutputCallback | None = None, disableSandbox: bool = False, sandbox_enabled: bool = True,
+        lease: ShellLease | None = None, prepared: bool = False,
     ) -> ForegroundResult | str:
         try:
-            plan = sandboxExecutionPlan(plan, disableSandbox)
+            if prepared and sandbox_enabled and (plan.sandbox is None or not windowsSandboxWaitsForWorkload(plan)):
+                raise ToolRejected("已选系统沙箱，计划中缺少已冻结的原生沙箱启动请求。")
+            if disableSandbox or sandbox_enabled and not prepared:
+                plan = sandboxExecutionPlan(plan, disableSandbox)
+            elif not sandbox_enabled and plan.sandbox is not None:
+                raise ToolRejected("宿主执行计划与已选择的沙箱位置冲突。")
         except SandboxUnavailable as error:
             raise ToolRejected(str(error)) from error
-        entry = await self._start(plan, signal)
+        entry = await self._start(plan, signal, sandbox_enabled=sandbox_enabled, lease=lease)
         if entry.terminal is not None and entry.terminal.get("started") is False:
             if entry.terminal.get("launch_rejected") is True and self._sandbox_enabled(entry) is True:
                 raise ToolRejected("Windows MXC 拒绝启动原始 Shell 进程，命令未执行。")
@@ -823,7 +855,8 @@ class ManagedShellManager:
                         collected[1].append(f"\n[实时输出不可用（{observer_error}）；完整工具结果已保留。]")
                     return ForegroundResult("".join(collected[0]), "".join(collected[1]),
                                             int(view.get("exitCode") or 0), view["status"] == "canceled",
-                                            round((time.monotonic() - started) * 1000))
+                                            round((time.monotonic() - started) * 1000),
+                                            timedOut=bool(entry.terminal and entry.terminal.get("timed_out")))
                 if view["status"] == "unknown":
                     raise RuntimeError("Shell执行结果未确认，保留原run，不自动重放。")
                 await asyncio.sleep(.1)
@@ -947,7 +980,7 @@ class ManagedShellManager:
                     continue
                 if not state.get("started"):
                     raise RuntimeError("runner未完成启动认领，恢复不重发start。")
-                if self._sandbox_enabled(entry) is False:
+                if self._sandbox_enabled(entry) is False and entry.manifest.get("execution_location") != "host":
                     await self._commit(entry, retire_unsandboxed=True)
                     await self.cancel(record.run_ref.run_id)
                     continue

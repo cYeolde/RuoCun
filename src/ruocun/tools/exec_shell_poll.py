@@ -42,6 +42,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         parts.append(stdout.rstrip())
     if stderr.strip():
         parts.append("[stderr]\n" + stderr.rstrip())
+    if result.get("timedOut"):
+        parts.append("Command timed out." if ctx.lang == "en" else "命令已超时。")
     if displayed == "exited":
         parts.append(f"[exit {result.get('exitCode', '')}]")
     if status == "unknown":

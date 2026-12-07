@@ -10,6 +10,7 @@ from dataclasses import astuple, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..platform.shell_lifetime import ShellTaskLifetime
 from ..config.native_json import nativeJsonWriter, readNativeObjectForWrite
 from ..session.contract import AcceptedInput
 from ..session.inputs import Content, isHumanSubmission, originalInput
@@ -87,6 +88,8 @@ class TaskScope:
     output_limit: int = 0
     output_claims: set[str] = field(default_factory=set)
     checkpoint: Path | None = None
+    shell_roots: dict[str, tuple[int, int]] = field(default_factory=dict)
+    shell_lifetime: ShellTaskLifetime = field(default_factory=ShellTaskLifetime)
 
     def save(self) -> None:
         if self.checkpoint is None or not self.active or not self.input_id:

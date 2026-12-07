@@ -121,6 +121,11 @@ def parse_plan(value: dict[str, Any]) -> ShellExecutionPlan:
     if not isinstance(settings, (tuple, list)) or not all(isinstance(item, str) and Path(item).is_absolute() for item in settings):
         raise ValueError("runner执行计划中的规则文件无效。")
     data["protectedSettings"] = tuple(settings)
+    roots = data.get("additionalWriteDirectories", ())
+    if (not isinstance(roots, (tuple, list)) or len(roots) > 8
+            or not all(isinstance(root, str) and Path(root).is_absolute() for root in roots)):
+        raise ValueError("runner执行计划中的额外目录无效。")
+    data["additionalWriteDirectories"] = tuple(roots)
     if data.get("sandbox") is not None:
         from ..platform.sandbox_policy import parseSandboxPolicy
         data["sandbox"] = parseSandboxPolicy(data["sandbox"])
@@ -267,6 +272,8 @@ class Runner:
             raise RuntimeError("runner解码日志未能完整保存。")
         with self.lock:
             status = "canceled" if result.aborted else "completed" if result.code == 0 else "failed"
+            if result.timedOut:
+                self.state["timed_out"] = True
             if launch_rejected:
                 self.state["launch_rejected"] = True
             self.state.update(status=status, phase="terminal", closed=True, code=result.code,
@@ -413,6 +420,8 @@ class Runner:
                 self.serve()
                 deadline = time.monotonic() + 30
                 while not self.done.wait(.05):
+                    if self.manifest.get("task_bound") and not identity_alive(identity(self.manifest["owner_identity"])):
+                        self.stop.set()
                     cancel = self.directory / "cancel.json"
                     if cancel.exists():
                         try:

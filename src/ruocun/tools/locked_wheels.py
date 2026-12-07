@@ -265,15 +265,16 @@ def makeFetchLockedWheelsTool(workspace: Path, client_env: Mapping[str, str] | N
                         command = _venv_setup(root, python) + command
                         plan = await prepareShellExecutionPlan(buildShellPlan(command, str(root), analyze=False), ctx)
                         result = await _run(partial(run_foreground_plan, plan, ctx.signal, captureOutput=False), ctx.signal)
+            location = "系统沙箱" if ctx.sandboxEnabled else "宿主"
             if result.aborted or result.code:
-                raise ToolRejected("断网沙箱中的项目 .venv 安装未完成，请核对已装版本后按原锁文件重试。")
-            return f"已校验 SHA256 并在断网沙箱内向项目 .venv 离线安装 {len(wheels)} 个锁定 wheel。"
+                raise ToolRejected(f"{location}中的项目 .venv 安装未完成，请核对已装版本后按原锁文件重试。")
+            return f"已校验 SHA256 并在{location}中向项目 .venv 离线安装 {len(wheels)} 个锁定 wheel。"
         except ToolRejected:
             raise
         except (OSError, ValueError, RuntimeError, configparser.Error, netrc.NetrcParseError):
             raise ToolRejected("受控恢复未完成，请检查锁文件、客户端配置和本机沙箱。") from None
 
     return Tool("FetchLockedWheels", "从客户端受信的 Python 源恢复项目已有的带 SHA256 的精确版本锁；"
-                "在断网沙箱内向项目根目录 .venv 安装 wheel，缺少时创建 .venv。输入根目录 requirements*.lock 或 requirements.txt。",
+                "按会话的 Shell 位置向项目根目录 .venv 离线安装 wheel，缺少时创建 .venv。输入根目录 requirements*.lock 或 requirements.txt。",
                 objectSchema({"lock": {"type": "string", "description": "项目根目录已有的 Python 锁文件名"}}, ["lock"]),
                 "write", restore, shouldDefer=True, persistentEffect=True)

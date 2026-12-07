@@ -871,6 +871,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             return False
         if claimed_recovery_input is not None and scheduler.status().state == "idle":
             permissions.endTask()
+            await permissions.waitForShellRevocation()
             cancelled.set()
             return True
         if await scheduler.clear_pending():
@@ -878,6 +879,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             return False
         if scheduler.status().state == "running":
             permissions.endTask()
+            await permissions.waitForShellRevocation()
             await pause()
             return True
         if active:
@@ -1438,8 +1440,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             current_original = conversation.redact(original) if isinstance(original, str) else None
             if submitted_by_user:
                 permissions.acceptUserInput(input_id, conversation.redact(acceptedText(original)))
+                await permissions.waitForShellRevocation()
             else:
                 permissions.endTask()
+                await permissions.waitForShellRevocation()
         if outcome.block:
             output(f"[提交被 Hook 阻止] {outcome.reason}")
         if accepted and interactive:
@@ -1820,7 +1824,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         permissions.bindAudit(sessions_root / selected, env, redact=conversation.redact)
 
         async def authorize_batch(calls: Sequence[BatchCall]) -> dict[str, bool]:
-            decisions = await permissions.authorizeBatch(calls, executionCwd=Path(ctx.cwd or cwd))
+            decisions = await permissions.authorizeBatch(calls, executionCwd=Path(ctx.cwd or cwd),
+                                                        workspaceRoot=Path(ctx.executionRoot))
             if permissions.gate.consumeTripNotice() is not None:
                 output("[智能判定已暂停] 分类器多次拒绝，后续操作转人工确认。")
             return decisions
@@ -1832,6 +1837,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         ctx.getLinuxShellPlan = permissions.getLinuxShellPlan
         ctx.protectedSettings = permissions.protectedSettings
         ctx.authorizeSandboxShell = permissions.authorizeSandboxShell
+        ctx.shellTask = permissions.shellTask
         handoff = createAgentHandoff(classifier_context, call_classifier, output)
         ctx.runAgent = createAgentRunner(
             session, ctx, registry, permissions, conversation, options, env=env, project_instructions=project_text,
@@ -2361,6 +2367,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 # The scheduler starts its next run only after this one returns; cancellation has already retired this generation.
                 if result.status == "cancelled" or result.status == "complete" and scheduler.is_current(generation):
                     permissions.endTask()
+                    await permissions.waitForShellRevocation()
                 if result.status == "complete" and scheduler.is_current(generation):
                     project_plan: dict[str, Any] = {}
                     if project_writable():
@@ -2736,6 +2743,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 else:
                     await conversation.clear(session)
                     permissions.endTask()
+                    await permissions.waitForShellRevocation()
                     ctx.todos.clear()
                     if broker is not None:
                         await broker.replace_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
@@ -3148,6 +3156,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     if not conversation.blocked:
                         raise
                     # 持久状态已进入明确停止状态，退出时仍须遵守这次停止结果。
+            if revoke_recovery is not None:
+                permissions.revokeShellTask()
+                await permissions.waitForShellRevocation()
             await drain_output()
         finally:
             try:

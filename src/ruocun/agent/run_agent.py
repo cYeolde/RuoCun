@@ -297,7 +297,7 @@ def prepareAgentRun(
         child_registry = (exact_tools.copy_registry() if exact_tools is not None else
                           buildAgentRegistry(registry, definition, plan=mode == "plan", is_async=is_async))
         project_root = Path(parent_ctx.workspaceRoot).resolve()
-        workspace = project_root if cwd is None else cwd.resolve()
+        workspace = Path(parent_ctx.executionRoot).resolve() if cwd is None else cwd.resolve()
         working = Path(cwd or parent_ctx.cwd or workspace).resolve()
         if initial_messages is None:
             initial_tools = apiToolsForMode(child_registry, "plan" if mode == "plan" else "normal", parent_ctx.lang)
@@ -323,7 +323,7 @@ def prepareAgentRun(
                 child.messages.append({"role": "system", "content": f"[预加载技能: {skill.get('name', skill_name)}]\n{skill['body']}"})
     else:
         child.messages = copy.deepcopy(initial_messages)
-    permit = permissions.forAgent(working, child, mode)
+    permit = permissions.forAgent(workspace, child, mode)
     child_ctx = replace(parent_ctx,
                         workspaceRoot=str(workspace), cwd=str(working), signal=child_signal,
                         createWorktree=None, activeWorktree=None,
@@ -342,7 +342,7 @@ def prepareAgentRun(
                         getShellPlan=permit.getShellPlan,
                         getLinuxShellPlan=permit.getLinuxShellPlan,
                         protectedSettings=permit.protectedSettings,
-                        authorizeSandboxShell=permit.authorizeSandboxShell,
+                        authorizeSandboxShell=permit.authorizeSandboxShell, shellTask=permit.shellTask,
                         searchTools=lambda query: child_registry.searchAndActivateDeferred(query, parent_ctx.lang)
                         + "\n" + child_registry.searchAndActivateMcp(query))
     child_options: StreamChatOptions = {**options, "model": model, "background": True}
@@ -406,7 +406,9 @@ async def runPreparedAgent(
             return await run_turn(
                 prepared.session, prepared.options, prepared.registry, prepared.ctx,
                 authorization=ToolAuthorization(
-                    authorize_batch=permit.authorizeBatch,
+                    authorize_batch=lambda calls: permit.authorizeBatch(
+                        calls, executionCwd=Path(prepared.ctx.cwd or prepared.ctx.executionRoot),
+                        workspaceRoot=Path(prepared.ctx.executionRoot)),
                     call_scope=prepared.parent_permissions.callScope,
                     permission_mode=permit.getMode,
                 ),

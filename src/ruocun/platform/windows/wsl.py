@@ -73,6 +73,20 @@ def _launcher() -> Path:
     return (Path(buffer.value) / "wsl.exe").resolve(strict=True)
 
 
+def hostWslPlan(plan: ShellExecutionPlan) -> ShellExecutionPlan:
+    from ..sandbox import SandboxUnavailable
+
+    try:
+        registration, name = distribution()
+        if registration != plan.wslDistribution:
+            raise ValueError("审批后默认 WSL2 发行版已经改变。")
+        launcher = _launcher()
+        argv = (str(launcher), "--distribution", name, "--cd", plan.cwd, "--exec", "/bin/sh", "-c", plan.command)
+        return replace(plan, argv=argv, commandLine=None, sandbox=None)
+    except (OSError, ValueError) as error:
+        raise SandboxUnavailable(f"WSL2 宿主无法启动：{error}") from error
+
+
 def sandboxWslPlan(plan: ShellExecutionPlan) -> ShellExecutionPlan:
     from ..sandbox import SandboxUnavailable, linuxSandboxArgs
 

@@ -225,7 +225,7 @@ def test_explicit_directory_allows_shell_retry_but_a_single_file_never_grants_it
     asyncio.run(scenario())
 
 
-def test_shell_write_scope_follows_the_approved_command_start_directory(tmp_path):
+def test_shell_write_scope_follows_the_open_workspace_from_a_subdirectory(tmp_path):
     async def scenario():
         policy = _policy(tmp_path)
         cwd = tmp_path / "project" / "worktree"
@@ -245,7 +245,8 @@ def test_shell_write_scope_follows_the_approved_command_start_directory(tmp_path
         assert plan.sandbox is not None
         assert plan.sandbox.allowsWrite(str(cwd / "result.txt"))
         assert plan.sandbox.allowsWrite(str(tmp_path / "outside" / "result.txt"))
-        assert not plan.sandbox.allowsWrite(str(cwd.parent / "sibling.txt"))
+        assert plan.sandbox.allowsWrite(str(cwd.parent / "sibling.txt"))
+        assert not plan.sandbox.allowsWrite(str(tmp_path / "other" / "sibling.txt"))
     asyncio.run(scenario())
 
 
