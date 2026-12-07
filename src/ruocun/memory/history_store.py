@@ -31,11 +31,12 @@ if TYPE_CHECKING:
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS history_workspaces (
        owner TEXT PRIMARY KEY, path TEXT NOT NULL, enabled_since INTEGER NOT NULL,
-       signing_key BLOB NOT NULL, cloud_allowed INTEGER NOT NULL DEFAULT 0)""",
+       signing_key BLOB NOT NULL, cloud_generation TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS history_grants (
        owner TEXT, reader TEXT, path TEXT NOT NULL, PRIMARY KEY(owner, reader))""",
     """CREATE TABLE IF NOT EXISTS history_origins (
        owner TEXT, session_id TEXT, message_id TEXT, role TEXT NOT NULL, timestamp_ms INTEGER NOT NULL,
+       kind TEXT NOT NULL,
        PRIMARY KEY(owner, session_id, message_id))""",
     """CREATE TABLE IF NOT EXISTS history_spans (
        owner TEXT, session_id TEXT, message_id TEXT, start INTEGER, end INTEGER NOT NULL, text TEXT NOT NULL,
@@ -43,6 +44,8 @@ _SCHEMA = (
        FOREIGN KEY(owner, session_id, message_id) REFERENCES history_origins ON DELETE CASCADE)""",
     """CREATE TABLE IF NOT EXISTS history_forgotten_sessions (
        owner TEXT, session_id TEXT, PRIMARY KEY(owner, session_id))""",
+    """CREATE TABLE IF NOT EXISTS history_live_cursors (
+       owner TEXT, session_id TEXT, last_seq INTEGER NOT NULL, PRIMARY KEY(owner, session_id))""",
     """CREATE TABLE IF NOT EXISTS history_forgotten_ranges (
        owner TEXT, session_id TEXT, message_id TEXT, start INTEGER, end INTEGER,
        PRIMARY KEY(owner, session_id, message_id, start, end))""",
@@ -60,7 +63,7 @@ _PRIVATE = re.compile(r"勿保存|不要(?:记住|记录|保存)|\boff the recor
 _MEMORY_TOOLS = {"memoryread", "memorywrite", "archiveread"}
 _MAX_CONTEXT = 4096
 _SELECT = """
-SELECT s.owner, s.session_id, s.message_id, s.start, s.end, s.text, o.role, o.timestamp_ms,
+SELECT s.owner, s.session_id, s.message_id, s.start, s.end, s.text, o.role, o.timestamp_ms, o.kind,
        c.record, c.version, c.corrected_at
 FROM history_spans s JOIN history_origins o USING (owner, session_id, message_id)
 LEFT JOIN project_rule_corrections c ON c.owner=s.owner AND
@@ -79,6 +82,7 @@ class HistoryRow:
     text: str
     timestamp_ms: int
     superseded_by: str | None = None
+    kind: str = "text"
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,14 +140,17 @@ def _message_text(message: dict[str, Any], ineligible_calls: set[str]) -> str:
                 continue
             name = call["function"].get("name")
             arguments = call["function"].get("arguments")
-            if isinstance(name, str) and name.casefold() in _MEMORY_TOOLS:
-                ineligible_calls.add(call.get("id", ""))
-            elif not protected and isinstance(name, str) and isinstance(arguments, str):
+            if not isinstance(name, str):
+                continue
+            if name.casefold() in _MEMORY_TOOLS:
+                if isinstance(call.get("id"), str):
+                    ineligible_calls.add(call["id"])
+            elif not protected and isinstance(arguments, str):
                 pieces.append(f"{name} {arguments}")
         return "\n".join(piece for piece in pieces if piece)
     if role == "tool" and message.get("tool_call_id") not in ineligible_calls:
         text = _visible_text(message.get("content"))
-        if not memory_versions([message]) and "[[ruocun-" not in text:
+        if not message.get("ruocun_history_refs") and not memory_versions([message]) and "[[ruocun-" not in text:
             return text
     return ""
 
@@ -172,7 +179,30 @@ def _to_row(source: Path, row: sqlite3.Row) -> HistoryRow:
         when = datetime.fromtimestamp(row["corrected_at"], timezone.utc).isoformat()
         superseded = f"{row['record']} v{row['version']} ({when})"
     return HistoryRow(source, row["session_id"], row["message_id"], row["role"], row["start"], row["end"],
-                      row["text"], row["timestamp_ms"], superseded)
+                      row["text"], row["timestamp_ms"], superseded, row["kind"])
+
+
+def _visible_ranges(length: int, forgotten: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    position = 0
+    for start, end in forgotten:
+        if position < start:
+            yield position, start
+        position = max(position, end)
+    if position < length:
+        yield position, length
+
+
+def _configured_cloud_generation(conn: sqlite3.Connection, owner: str) -> str:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pm_vector_config' AND type='table'").fetchone():
+        return ""
+    row = conn.execute("SELECT generation FROM pm_vector_config WHERE owner=? AND mode='remote'", (owner,)).fetchone()
+    return str(row[0]) if row else ""
+
+
+def _cloud_allowed(conn: sqlite3.Connection, source: sqlite3.Row, generation: str | None = None) -> bool:
+    approved = source["cloud_generation"]
+    return bool(approved and (generation is None or generation == approved)
+                and _configured_cloud_generation(conn, source["owner"]) == approved)
 
 
 def _signature(key: bytes, owner: str, payload: str) -> str:
@@ -214,7 +244,7 @@ class HistoryStore:
     def enable(self) -> bool:
         with self._connection(create=True, write=True) as conn:
             assert conn is not None
-            return bool(conn.execute("INSERT OR IGNORE INTO history_workspaces VALUES (?,?,?,?,0)",
+            return bool(conn.execute("INSERT OR IGNORE INTO history_workspaces VALUES (?,?,?,?,'')",
                          (self.project.workspace_key, str(self.project.cwd), time.time_ns() // 1_000_000,
                           secrets.token_bytes(32))).rowcount)
 
@@ -228,7 +258,7 @@ class HistoryStore:
                 AND s.message_id=o.message_id)""", (key,)).fetchone()[0]
             grants = conn.execute("SELECT path FROM history_grants WHERE owner=? ORDER BY path", (key,))
             return HistoryStatus(True, owner["enabled_since"], count, tuple(Path(g[0]) for g in grants),
-                                 bool(owner["cloud_allowed"]))
+                                 _cloud_allowed(conn, owner))
 
     def _path(self, given: Path) -> Path:
         return (self.project.cwd / given).resolve()
@@ -270,20 +300,23 @@ class HistoryStore:
         except (OSError, ValueError):
             return None
 
-    def cloud_allowed(self, source: Path | None = None) -> bool:
+    def cloud_allowed(self, source: Path | None = None, *, generation: str | None = None) -> bool:
         key = self._source_key(source)
         with self._connection() as conn:
             entry = self._source(conn, key) if conn is not None and key else None
-            return entry is not None and bool(entry["cloud_allowed"])
+            return conn is not None and entry is not None and _cloud_allowed(conn, entry, generation)
 
-    def set_cloud_allowed(self, allowed: bool) -> bool:
+    def set_cloud_allowed(self, allowed: bool, *, generation: str | None = None) -> bool:
         with self._connection(write=True) as conn:
             if conn is None or self._owner(conn) is None:
                 raise ValueError("请先开启当前工作区的历史搜索。")
             key = self.project.workspace_key
-            changed = conn.execute("UPDATE history_workspaces SET cloud_allowed=? WHERE owner=? AND cloud_allowed<>?",
-                                   (int(allowed), key, int(allowed))).rowcount
-            if not allowed:
+            current = _configured_cloud_generation(conn, key) if allowed else ""
+            if allowed and (not current or generation is not None and generation != current):
+                raise ValueError("请先为当前工作区配置要授权的远端向量服务。")
+            changed = conn.execute("UPDATE history_workspaces SET cloud_generation=? WHERE owner=? AND cloud_generation<>?",
+                                   (current, key, current)).rowcount
+            if changed or not allowed:
                 conn.execute("DELETE FROM history_vectors WHERE owner=? AND cloud=1", (key,))
             return bool(changed)
 
@@ -314,9 +347,9 @@ class HistoryStore:
                 owner, signer = entry["owner"], entry["signing_key"]
         return _encode(_Range(owner, row.session_id, row.message_id, first, last), signer)
 
-    def _resolve(
+    def _parse_ref(
         self, conn: sqlite3.Connection, ref: str, sources: dict[str, sqlite3.Row | None],
-    ) -> tuple[_Range, sqlite3.Row, sqlite3.Row] | None:
+    ) -> tuple[_Range, sqlite3.Row] | None:
         syntax = _REFERENCE.fullmatch(ref)
         if syntax is None:
             return None
@@ -335,9 +368,19 @@ class HistoryStore:
                 not isinstance(message, str) or not _MESSAGE_ID.fullmatch(message) or
                 type(start) is not int or type(end) is not int or not 0 <= start < end <= 2**63-1):
             return None
+        return _Range(owner, session, message, start, end), source
+
+    def _resolve(
+        self, conn: sqlite3.Connection, ref: str, sources: dict[str, sqlite3.Row | None],
+    ) -> tuple[_Range, sqlite3.Row, sqlite3.Row] | None:
+        parsed = self._parse_ref(conn, ref, sources)
+        if parsed is None:
+            return None
+        origin, source = parsed
         row = conn.execute(_SELECT + """WHERE s.owner=? AND s.session_id=? AND s.message_id=?
-                           AND s.start<=? AND s.end>=?""", (owner, session, message, start, end)).fetchone()
-        return (_Range(owner, session, message, start, end), source, row) if row is not None else None
+                           AND s.start<=? AND s.end>=?""",
+                           (origin.owner, origin.session, origin.message, origin.start, origin.end)).fetchone()
+        return (origin, source, row) if row is not None else None
 
     def permitted_refs(self, refs: Iterable[str], *, historical: bool = False) -> set[str]:
         with self._connection() as conn:
@@ -362,15 +405,24 @@ class HistoryStore:
             start, end = max(row.start, origin.start - context), min(row.end, origin.end + context)
             context_ref = _encode(replace(origin, start=start, end=end), source["signing_key"])
             return HistoryExcerpt(row.workspace, row.session_id, row.message_id, row.role, start, end,
-                                  row.text[start-row.start:end-row.start], row.timestamp_ms, row.superseded_by,
+                                  row.text[start-row.start:end-row.start], row.timestamp_ms, row.superseded_by, row.kind,
                                   context_ref, origin.start, origin.end)
 
     def capture(self, runtime: RuntimeRecord, session_id: str) -> HistoryImport:
+        if not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("会话 ID 无效。")
         with self._connection() as conn:
             owner = self._owner(conn) if conn is not None else None
-        if owner is None:
-            return HistoryImport()
-        return self.backfill(runtime, (session_id,), since_ms=owner["enabled_since"])
+            if conn is None or owner is None:
+                return HistoryImport()
+            cursor = conn.execute("SELECT last_seq FROM history_live_cursors WHERE owner=? AND session_id=?",
+                                  (owner["owner"], session_id)).fetchone()
+        return self._import_session(self._session_directory(), runtime, session_id, owner["enabled_since"], None,
+                                    after_seq=int(cursor[0]) if cursor else 0)
+
+    def _session_directory(self) -> Path:
+        workspace = os.path.normcase(str(self.project.cwd))
+        return self.project.user_root / "sessions" / hashlib.sha256(workspace.encode()).hexdigest()[:20]
 
     def backfill(self, runtime: RuntimeRecord, session_ids: Sequence[str] = (), since_ms: int | None = None,
                  until_ms: int | None = None) -> HistoryImport:
@@ -383,60 +435,84 @@ class HistoryStore:
             raise ValueError("补录时间范围无效。")
         if not self.enabled:
             raise ValueError("请先开启当前工作区的历史搜索。")
-        project = self.project
-        workspace = os.path.normcase(str(project.cwd))
-        base = project.user_root / "sessions" / hashlib.sha256(workspace.encode()).hexdigest()[:20]
+        base = self._session_directory()
         sessions = dict.fromkeys(session_ids) if session_ids else (
             sorted(child.name for child in base.iterdir() if child.is_dir()) if base.is_dir() else ())
         added = existing = skipped = 0
         for session in sessions:
-            try:
-                history = project_history(base, project.cwd, session, runtime, since_ms=since_ms,
-                                          until_ms=until_ms, text_inputs=True)
-            except (StoreError, OSError):
-                history = None
-            if history is None:
-                skipped += 1
-                continue
-            records, inputs = history
-            with self._connection(write=True) as conn:
-                assert conn is not None
-                key = project.workspace_key
-                if conn.execute("SELECT 1 FROM history_forgotten_sessions WHERE owner=? AND session_id=?",
-                                (key, session)).fetchone():
+            count = self._import_session(base, runtime, session, since_ms, until_ms)
+            added += count.added
+            existing += count.existing
+            skipped += count.skipped
+        return HistoryImport(added, existing, skipped)
+
+    def _import_session(self, base: Path, runtime: RuntimeRecord, session: str, since_ms: int | None,
+                        until_ms: int | None, *, after_seq: int | None = None) -> HistoryImport:
+        project = self.project
+        try:
+            history = project_history(base, project.cwd, session, runtime, since_ms=since_ms,
+                                      until_ms=until_ms, text_inputs=True, after_seq=after_seq or 0)
+        except (StoreError, OSError):
+            history = None
+        if history is None:
+            return HistoryImport(skipped=1)
+        records, inputs = history
+        if not records:
+            return HistoryImport()
+        added = existing = skipped = 0
+        key = project.workspace_key
+        with self._connection(write=True) as conn:
+            assert conn is not None
+            if conn.execute("SELECT 1 FROM history_forgotten_sessions WHERE owner=? AND session_id=?",
+                            (key, session)).fetchone():
+                return HistoryImport(skipped=1)
+            for record, text in _candidates(records, inputs):
+                message = record["message"]
+                message_id = record["id"]
+                if not text or not _MESSAGE_ID.fullmatch(message_id):
                     skipped += 1
                     continue
-                for record, text in _candidates(records, inputs):
-                    message_id = record["id"]
-                    if not text or not _MESSAGE_ID.fullmatch(message_id):
-                        skipped += 1
-                        continue
-                    insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?)",
-                                          (key, session, message_id, record["message"]["role"], record["created_at"]))
-                    if insert.rowcount:
-                        conn.execute("INSERT INTO history_spans VALUES (?,?,?,?,?,?)",
-                                     (key, session, message_id, 0, len(text), text))
-                        added += 1
-                    else:
-                        existing += 1
+                identity = key, session, message_id
+                role = message["role"]
+                kind = "tool_call" if role == "assistant" and not _visible_text(message.get("content")) else "text"
+                insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?,?)",
+                                      (*identity, role, record["created_at"], kind))
+                if not insert.rowcount:
+                    existing += 1
+                    continue
+                forgotten = conn.execute("""SELECT start,end FROM history_forgotten_ranges
+                    WHERE owner=? AND session_id=? AND message_id=? ORDER BY start""", identity)
+                spans = list(_visible_ranges(len(text), (tuple(row) for row in forgotten)))
+                conn.executemany("INSERT INTO history_spans VALUES (?,?,?,?,?,?)",
+                                 ((*identity, start, end, text[start:end]) for start, end in spans))
+                added += bool(spans)
+                skipped += not spans
+            if after_seq is not None:
+                conn.execute("""INSERT INTO history_live_cursors VALUES (?,?,?) ON CONFLICT(owner,session_id)
+                    DO UPDATE SET last_seq=max(last_seq,excluded.last_seq)""", (key, session, records[-1]["raw_seq"]))
         return HistoryImport(added, existing, skipped)
 
     def forget(self, ref: str) -> bool:
         with self._connection(write=True) as conn:
-            if conn is None or (result := self._resolve(conn, ref, {})) is None:
+            if conn is None or (result := self._parse_ref(conn, ref, {})) is None:
                 return False
-            origin, source, span = result
+            origin, _ = result
             if origin.owner != self.project.workspace_key:
                 return False
             key = origin.owner, origin.session, origin.message
             start, end = origin.start, origin.end
+            spans = conn.execute("""SELECT * FROM history_spans WHERE owner=? AND session_id=? AND message_id=?
+                                 AND start<? AND end>?""", (*key, end, start)).fetchall()
+            if not spans:
+                return False
             conn.execute("INSERT OR IGNORE INTO history_forgotten_ranges VALUES(?,?,?,?,?)", (*key, start, end))
-            conn.execute("DELETE FROM history_spans WHERE owner=? AND session_id=? AND message_id=? AND start=?",
-                         (*key, span["start"]))
-            for first, last in ((span["start"], start), (end, span["end"])):
-                if first < last:
-                    remaining = span["text"][first-span["start"]:last-span["start"]]
-                    conn.execute("INSERT INTO history_spans VALUES (?,?,?,?,?,?)", (*key, first, last, remaining))
+            conn.execute("""DELETE FROM history_spans WHERE owner=? AND session_id=? AND message_id=?
+                         AND start<? AND end>?""", (*key, end, start))
+            for span in spans:
+                for first, last in ((span["start"], start), (end, span["end"])):
+                    if first < last:
+                        remaining = span["text"][first-span["start"]:last-span["start"]]
+                        conn.execute("INSERT INTO history_spans VALUES (?,?,?,?,?,?)", (*key, first, last, remaining))
             conn.execute("""DELETE FROM history_vectors WHERE owner=? AND session_id=? AND message_id=?
                          AND start<? AND end>?""", (*key, end, start))
             return True
@@ -451,6 +527,7 @@ class HistoryStore:
             changed = conn.execute("INSERT OR IGNORE INTO history_forgotten_sessions VALUES (?,?)", key).rowcount
             conn.execute("DELETE FROM history_origins WHERE owner=? AND session_id=?", key)
             conn.execute("DELETE FROM history_vectors WHERE owner=? AND session_id=?", key)
+            conn.execute("DELETE FROM history_live_cursors WHERE owner=? AND session_id=?", key)
             return bool(changed)
 
     def read_vectors(self, source: Path | None, signature: str, refs: Iterable[str]) -> dict[str, list[float]]:
@@ -461,18 +538,19 @@ class HistoryStore:
                 return result
             pending = set(refs)
             records = conn.execute("SELECT ref,embedding FROM history_vectors WHERE owner=? AND signature=? "
-                                   "AND (cloud=0 OR ?=1)", (key, signature, entry["cloud_allowed"]))
+                                   "AND (cloud=0 OR ?=1)", (key, signature, int(_cloud_allowed(conn, entry))))
             for row in records:
                 if row["ref"] in pending:
                     result[row["ref"]] = json.loads(row["embedding"])
         return result
 
-    def save_vectors(self, source: Path | None, signature: str, values: dict[str, list[float]], *, cloud: bool) -> None:
+    def save_vectors(self, source: Path | None, signature: str, values: dict[str, list[float]], *,
+                     cloud: bool, cloud_generation: str | None = None) -> None:
         key = self._source_key(source)
         with self._connection(write=True) as conn:
             if conn is None or key is None or (entry := self._source(conn, key)) is None:
                 return
-            if cloud and not entry["cloud_allowed"]:
+            if cloud and not _cloud_allowed(conn, entry, cloud_generation):
                 return
             sources: dict[str, sqlite3.Row | None] = {key: entry}
             for ref, vector in values.items():
@@ -483,3 +561,8 @@ class HistoryStore:
                 conn.execute("INSERT OR REPLACE INTO history_vectors VALUES (?,?,?,?,?,?,?,?,?)",
                              (key, signature, ref, origin.session, origin.message, origin.start, origin.end,
                               int(cloud), json.dumps(vector, allow_nan=False, separators=(",", ":"))))
+
+    def clear_vectors(self) -> None:
+        with self._connection(write=True) as conn:
+            if conn is not None:
+                conn.execute("DELETE FROM history_vectors WHERE owner=?", (self.project.workspace_key,))

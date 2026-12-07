@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from contextlib import closing
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, Literal, overload
 
 from ..platform.windows.durable_file import PrivateDirectory
 from . import archive
@@ -31,13 +31,13 @@ def project_history(
 @overload
 def project_history(
     base: Path, cwd: Path, session_id: str, runtime: RuntimeRecord, *,
-    since_ms: int | None, until_ms: int | None, text_inputs: bool,
+    since_ms: int | None, until_ms: int | None, text_inputs: Literal[True], after_seq: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Content]] | None: ...
 
 
 def project_history(
     base: Path, cwd: Path, session_id: str, runtime: RuntimeRecord, *,
-    since_ms: int | None, until_ms: int | None, text_inputs: bool = False,
+    since_ms: int | None, until_ms: int | None, text_inputs: bool = False, after_seq: int = 0,
 ) -> tuple[list[dict[str, Any]], set[str] | dict[str, Content]] | None:
     """返回此事务中指定的原始事件和真实已消费输入。忽略从父会话继承的记录。"""
     directory = _session_path(base, session_id)
@@ -66,7 +66,7 @@ def project_history(
                      and item.get("origin_scope") == "main" and item.get("origin_session") == session_id
                      and item.get("version") == 1]
             selected = {i for i, item in enumerate(index)
-                        if (since_ms is None or item["created_at"] >= since_ms)
+                        if item["raw_seq"] > after_seq and (since_ms is None or item["created_at"] >= since_ms)
                         and (until_ms is None or item["created_at"] < until_ms)}
             if not selected:
                 return [], inputs

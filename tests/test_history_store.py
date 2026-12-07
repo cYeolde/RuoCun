@@ -1,4 +1,9 @@
+import sys
+
+import pytest
 from test_deepseek_compaction_archive import _run
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="controlled Windows SQLite")
 
 
 def test_history_range_and_workspace_withdrawal_survive_reimport(tmp_path):
@@ -6,6 +11,7 @@ def test_history_range_and_workspace_withdrawal_survive_reimport(tmp_path):
 import hashlib, os
 from ruocun.memory.history_store import HistoryStore
 from ruocun.memory.project_store import ProjectMemory
+from ruocun.memory.project_vectors import configureVectors
 from ruocun.platform.windows.durable_file import ensure_private_dir
 from ruocun.session.conversation import Conversation
 from ruocun.session.session import Session
@@ -38,7 +44,9 @@ async def scenario():
     ]
     await conversation.replace_context(session, [*session.messages,*pair])
     assert source.capture(runtime, 'original').added == 3
+    assert source.capture(runtime, 'original').existing == 0
     assert [row.text for row in source.rows() if row.role == 'user'] == ['/diagnose']
+    assert [row.kind for row in source.rows() if row.role == 'assistant'] == ['tool_call']
     assert all('仅内部推理' not in row.text and '内部展开文本' not in row.text for row in source.rows())
     assert source.backfill(runtime, ['original']).added == 1
     assert source.backfill(runtime, ['original']).existing == 4
@@ -52,6 +60,15 @@ async def scenario():
     assert (excerpt.match_start, excerpt.match_end) == (start, end)
     reader.save_vectors(a, 'fixture', {ref: [1.0]}, cloud=False)
     assert reader.read_vectors(a, 'fixture', [ref]) == {ref: [1.0]}
+    source.project.enable()
+    configureVectors(source.project, 'remote', model='synthetic-a', endpoint='http://localhost:8020/embeddings')
+    assert not reader.cloud_allowed(a)
+    assert source.set_cloud_allowed(True)
+    assert reader.cloud_allowed(a)
+    configureVectors(source.project, 'remote', model='synthetic-b', endpoint='http://localhost:8021/embeddings')
+    assert not reader.cloud_allowed(a)
+    reader.save_vectors(a, 'cloud-fixture', {ref: [1.0]}, cloud=True)
+    assert reader.read_vectors(a, 'cloud-fixture', [ref]) == {}
     assert source.revoke(b)
     assert reader.read(ref) is None
     assert reader.read_vectors(a, 'fixture', [ref]) == {}
@@ -64,6 +81,15 @@ async def scenario():
     source = HistoryStore(ProjectMemory(account, a))
     assert source.backfill(runtime).added == 0
     assert [row.text for row in source.rows() if row.role == 'tool'] == ['first\n', '\nlast']
+    old = next(row for row in source.rows() if row.text == '会话里已保存的旧记录')
+    old_ref = source.reference(old)
+    version = source.project.capture(old.text, source_id=f'original/main/{old.message_id[:-2]}', kind='rule')
+    assert version and source.project.correct(version, '更正后的项目规则')
+    assert not source.permits(old_ref)
+    assert source.permits(old_ref, historical=True)
+    assert source.read(old_ref).superseded_by.startswith(f'{version} v2')
+    assert source.forget(excerpt.ref)
+    assert all(row.role != 'tool' for row in source.rows())
     assert source.forget_session('original')
     assert source.backfill(runtime).added == 0
     assert source.rows() == ()
