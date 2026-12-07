@@ -39,6 +39,20 @@ def clean_text(value: str) -> str:
                    if char in "\n\t" or ord(char) >= 32 and ord(char) != 127)
 
 
+def wrap_panel_text(text: str, columns: int) -> list[str]:
+    rows: list[str] = []
+    for line in clean_text(text).expandtabs(4).splitlines():
+        start = used = 0
+        for index, char in enumerate(line):
+            width = get_cwidth(char)
+            if used and used + width > columns:
+                rows.append(line[start:index])
+                start, used = index, 0
+            used += width
+        rows.append(line[start:])
+    return rows
+
+
 def panel_line(text: str, columns: int) -> str:
     width = 0
     line = clean_text(text).replace("\n", " ").replace("\t", " ")

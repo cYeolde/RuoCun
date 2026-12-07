@@ -322,8 +322,11 @@ class InputBroker:
 
         @keys.add("up", filter=Condition(lambda: self._modal is not None))
         @keys.add("down", filter=Condition(lambda: self._modal is not None))
+        @keys.add("pageup", filter=Condition(lambda: self._modal is not None and self._modal.kind == "approval"))
+        @keys.add("pagedown", filter=Condition(lambda: self._modal is not None and self._modal.kind == "approval"))
         def move_modal(event: KeyPressEvent) -> None:
-            self._handle_modal("up" if event.key_sequence[-1].key == Keys.Up else "down")
+            key = event.key_sequence[-1].key
+            self._handle_modal(key.value if isinstance(key, Keys) else key)
 
         @keys.add(Keys.Any, filter=Condition(lambda: self._modal is not None))
         def modal_text(event: KeyPressEvent) -> None:
@@ -931,7 +934,8 @@ class InputBroker:
                 future.set_result(text)
 
     def _dialog_text(self) -> str:
-        return self._modal.render(self._answer.text, self._output.get_size().rows) if self._modal else clean_text(self._approval_prompt)
+        size = self._output.get_size()
+        return self._modal.render(self._answer.text, size.rows, size.columns) if self._modal else clean_text(self._approval_prompt)
 
     def _handle_modal(self, key: str, text: str = "") -> bool:
         modal = self._modal
@@ -970,7 +974,7 @@ class InputBroker:
             raise RuntimeError("请先启动输入owner。")
         future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
         self._approval, self._modal = future, modal
-        self._approval_prompt = modal.render("", self._output.get_size().rows) if modal is not None else prompt
+        self._approval_prompt = prompt
         self._secret_answer = secret
         self._answer.reset()
         self.app.layout.focus(self._answer_control)

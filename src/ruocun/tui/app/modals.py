@@ -11,7 +11,7 @@ from ...approval.types import ApprovalRequest
 from ...i18n.i18n import t
 from ...skills.control import SkillControls
 from ..onboarding.select import Select, SelectItem
-from .app import clean_text
+from .app import clean_text, wrap_panel_text
 
 
 def _normalized(value: str) -> str:
@@ -28,7 +28,6 @@ class Modal:
         self.checked: set[int] = set()
         self.option_count = len(items)
         self.fill_index = self.done_index = self.discuss_index = -1
-        self.request: ApprovalRequest | None = None
         self.controls: SkillControls | None = None
         self._skill_rows: list[dict[str, object]] = []
         self.show_bundled = self.changed = False
@@ -49,9 +48,7 @@ class Modal:
 
     @classmethod
     def approval(cls, request: ApprovalRequest, index: int, total: int) -> Modal:
-        modal = cls(t("ui.approval.title", f" ({index + 1}/{total})" if total > 1 else ""))
-        modal.kind, modal.request = "approval", request
-        return modal
+        return ApprovalModal(request, index, total)
 
     @classmethod
     def skills(cls, controls: SkillControls) -> Modal:
@@ -80,15 +77,6 @@ class Modal:
         if key == "escape":
             self.cancelled = True
             self._finish(None)
-            return True
-        if self.kind == "approval":
-            assert self.request is not None
-            if text == "y":
-                self._finish("once")
-            elif text == "n":
-                self._finish("deny")
-            elif text == "a" and not self.request.get("dangerous") and not self.request.get("noPersist"):
-                self._finish("always")
             return True
         if key in {"up", "down"}:
             self.selection.move(-1 if key == "up" else 1)
@@ -167,12 +155,7 @@ class Modal:
         self.warn = False
         self.checked.symmetric_difference_update({index})
 
-    def render(self, answer: str, rows: int) -> str:
-        if self.kind == "approval":
-            assert self.request is not None
-            request = self.request
-            key = "noPersist" if request.get("noPersist") else "sensitive" if request.get("dangerous") else "sensitivePlain" if request.get("sensitive") else "normal"
-            return self.title + "\n  " + clean_text(request["summary"][:600]).replace("\n", "\n  ") + "\n" + t("ui.approval." + key)
+    def render(self, answer: str, rows: int, columns: int = 80) -> str:
         labels = self.selection.items
         count, index = len(labels), self.selection.index
         normal = self.option_count if self.kind == "choice" else count
@@ -212,6 +195,54 @@ class Modal:
         return "\n".join(lines)
 
 
+class ApprovalModal(Modal):
+    def __init__(self, request: ApprovalRequest, index: int, total: int) -> None:
+        super().__init__(t("ui.approval.title", f" ({index + 1}/{total})" if total > 1 else ""))
+        self.kind = "approval"
+        self.request = request
+        self._once_only = bool(request.get("onceOnly") or request.get("noPersist"))
+        self._width = self._offset = 0
+        self._page = 1
+        self._lines: list[str] = []
+
+    def handle(self, key: str, text: str, answer: Buffer) -> bool:
+        if key == "escape":
+            return super().handle(key, text, answer)
+        if text == "y":
+            self._finish("once")
+        elif text == "n":
+            self._finish("deny")
+        elif text == "a" and not self._once_only and not self.request.get("dangerous"):
+            self._finish("always")
+        else:
+            move = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}.get(key, 0)
+            self._offset = max(0, min(self._offset + move, len(self._lines) - self._page))
+        return True
+
+    def render(self, answer: str, rows: int, columns: int = 80) -> str:
+        inner = max(1, columns - 2)  # 审批框两侧各占一列。
+        width = max(1, inner - 2)
+        if width != self._width:
+            self._lines = wrap_panel_text(self.request["summary"], width)
+            self._width = width
+        key = ("noPersist" if self._once_only else "sensitive" if self.request.get("dangerous")
+               else "sensitivePlain" if self.request.get("sensitive") else "normal")
+        choices = t("ui.approval." + key)
+        # 边框、输入行、状态行及最多四行的状态栏须始终可见。
+        self._page = max(1, rows - 8 - len(wrap_panel_text(self.title, inner)) - len(wrap_panel_text(choices, inner)))
+        length = len(self._lines)
+        paged = length > self._page
+        if paged:
+            hint = t("ui.approval.navigation", length, length)
+            self._page = max(1, self._page - len(wrap_panel_text(hint, inner)))
+        self._offset = min(self._offset, max(0, length - self._page))
+        end = min(length, self._offset + self._page)
+        visible = [self.title, *("  " + line for line in self._lines[self._offset:end])]
+        if paged:
+            visible.append(t("ui.approval.navigation", end, length))
+        return "\n".join([*visible, choices])
+
+
 class SecretValidationModal(Modal):
     def __init__(self, title: str, validating: str, submit: Callable[[str], None]) -> None:
         super().__init__(title)
@@ -238,7 +269,7 @@ class SecretValidationModal(Modal):
             return True
         return False
 
-    def render(self, answer: str, rows: int) -> str:
+    def render(self, answer: str, rows: int, columns: int = 80) -> str:
         return self.title + ("\n" + self.validating if self.busy else "")
 
 

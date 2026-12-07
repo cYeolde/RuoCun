@@ -1,24 +1,8 @@
 """把本轮已完成与进行中的步骤放在可滚动的临时面板里。"""
 
-from prompt_toolkit.utils import get_cwidth
-
 from ...i18n.i18n import getLang, t
-from .app import App, clean_text, panel_line
+from .app import App, panel_line, wrap_panel_text
 from .types import TranscriptItem
-
-
-def _wrap(text: str, columns: int) -> list[str]:
-    rows: list[str] = []
-    for line in clean_text(text).expandtabs(4).splitlines():
-        start = used = 0
-        for index, char in enumerate(line):
-            width = get_cwidth(char)
-            if used and used + width > columns:
-                rows.append(line[start:index])
-                start, used = index, 0
-            used += width
-        rows.append(line[start:])
-    return rows
 
 
 class TurnDetailsPanel:
@@ -51,7 +35,7 @@ class TurnDetailsPanel:
             self._live_key = None
         for item in items[self._next:]:
             if item.kind != "user":
-                self._completed.extend(_wrap(self.view.render_item(item, expanded=True).strip(), width))
+                self._completed.extend(wrap_panel_text(self.view.render_item(item, expanded=True).strip(), width))
         self._next = len(items)
         live = self.view.live
         key = (live.reasoning, live.content, tuple(live.tools), live.shell_tail)
@@ -66,7 +50,7 @@ class TurnDetailsPanel:
                 details.append(self.view.live_text(columns, rows))
             if live.shell_tail:
                 details.extend((t("ui.turn.shellTail"), live.shell_tail))
-            self._live = _wrap("\n".join(details), width)
+            self._live = wrap_panel_text("\n".join(details), width)
         length = len(self._completed) + len(self._live)
         page = max(1, rows - 9)
         self._maximum = max(0, length - page)

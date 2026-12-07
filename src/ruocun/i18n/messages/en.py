@@ -180,6 +180,7 @@ en: dict[str, str] = {'onboard.welcome': 'Welcome to RuoCun Code. Set up your mo
  'ui.live.queued': '{0} queued',
  'ui.live.interrupt': 'esc to interrupt',
  'ui.approval.title': 'Approval needed{0}:',
+ 'ui.approval.navigation': '↑↓ scroll · PgUp/PgDn page · line {0}/{1}',
  'ui.approval.sensitivePlain': 'Sensitive target (.ssh, .git, or credentials) · [y] allow once · [a] remember for similar actions · [n] decline',
  'ui.approval.sensitive': 'High-risk operation · [y] allow once · [n] decline',
  'ui.approval.noPersist': 'Approval is available for this run only · [y] allow once · [n] decline',

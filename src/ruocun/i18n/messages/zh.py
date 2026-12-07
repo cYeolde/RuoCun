@@ -180,6 +180,7 @@ zh: dict[str, str] = {'onboard.welcome': '欢迎使用若存 Code。先设置模
  'ui.live.queued': '已排 {0}',
  'ui.live.interrupt': 'esc 打断',
  'ui.approval.title': '需要批准{0}:',
+ 'ui.approval.navigation': '↑↓ 逐行 · PgUp/PgDn 翻页 · {0}/{1} 行',
  'ui.approval.sensitivePlain': '涉及 .ssh、.git 或凭据等敏感目标 · [y] 放行一次 · [a] 记住同类操作 · [n] 拒绝',
  'ui.approval.sensitive': '敏感操作(极端危险) · [y]是(仅本次) [n]否',
  'ui.approval.noPersist': '此命令记不成通用规则 · [y]是(仅本次) [n]否',

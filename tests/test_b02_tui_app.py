@@ -291,6 +291,69 @@ def test_ctrl_o_opens_only_this_turn_and_yields_to_approval() -> None:
     asyncio.run(scenario())
 
 
+def test_host_approval_keyboard_can_review_full_command_and_destination_before_allowing_once() -> None:
+    import asyncio
+
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from ruocun.agent.input_broker import InputBroker
+    from ruocun.i18n.i18n import setLang
+
+    class Output(DummyOutput):
+        def get_size(self):
+            return Size(rows=21, columns=51)
+
+    async def wait_for(condition):
+        async with asyncio.timeout(3):
+            while not condition():
+                await asyncio.sleep(.01)
+
+    async def scenario():
+        setLang("zh")
+        command = "python report.py " + " ".join(f"--column=field_{n:03}" for n in range(70))
+        summary = ("仅本次在宿主执行，子进程将使用当前系统用户权限。\n任务 export-a\n工作目录 D:\\project\n"
+                   f"$ {command}\n标准输出新文件：D:\\报告\\逐项核对\\result.json")
+        expected = summary.replace("\n", "")
+        with create_pipe_input() as pipe:
+            broker = InputBroker(on_pause=lambda: asyncio.sleep(0), input=pipe, output=Output())
+            broker.configure_terminal({"RUOCUN_THEME": "dark"})
+            await broker.start()
+            try:
+                approval = asyncio.create_task(broker.approval_prompt([{
+                    "id": "report", "toolName": "Bash", "summary": summary, "capability": "exec",
+                    "noPersist": True, "onceOnly": True,
+                }]))
+                await wait_for(lambda: broker._approval is not None)
+                first = broker._dialog_text()
+                assert "当前系统用户权限" in first and "PgUp/PgDn" in first and "[a]" not in first
+                pipe.send_text("a\x1b[B")
+                await wait_for(lambda: broker._dialog_text() != first)
+                assert not approval.done()
+                pipe.send_text("\x1b[A")
+                await wait_for(lambda: broker._dialog_text() == first)
+                covered = 0
+                while covered < len(expected):
+                    current = broker._dialog_text()
+                    content = "".join(line[2:] for line in current.splitlines() if line.startswith("  "))
+                    start = expected.index(content)
+                    assert start <= covered < start + len(content)
+                    covered = start + len(content)
+                    if covered < len(expected):
+                        pipe.send_text("\x1b[6~")
+                        await wait_for(lambda: broker._dialog_text() != current)
+                assert "result.json" in content and not approval.done()
+                pipe.send_text("\x1b[5~")
+                await wait_for(lambda: broker._dialog_text() != current)
+                pipe.send_text("y")
+                assert await asyncio.wait_for(approval, 3) == {"report": "once"}
+            finally:
+                await broker.close()
+
+    asyncio.run(scenario())
+
+
 def test_usage_footer_preserves_scope_precision_and_coverage_at_narrow_widths() -> None:
     from ruocun.i18n.i18n import setLang
     from ruocun.tui.app.status import render_status
