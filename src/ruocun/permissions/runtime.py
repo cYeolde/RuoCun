@@ -750,8 +750,8 @@ class PermissionRuntime:
             if tool.name == "Bash" and "stdoutFile" in shell_args:
                 summary += "\n标准输出新文件：" + shell_args["stdoutFile"]
             if call.call_id in host_requests:
-                summary = (f"仅本次在宿主执行，子进程将使用当前系统用户权限。任务 {task.input_id}，"
-                           f"工作目录 {plan.cwd if plan else self.cwd}。\n"
+                summary = ("仅本次在宿主执行，子进程将使用当前系统用户权限。\n"
+                           f"任务 {task.input_id}  {task.original[:300]}\n工作目录 {plan.cwd if plan else self.cwd}。\n"
                            "原生沙箱拒绝创建标准输出文件，用户程序尚未启动。\n" + summary)
                 host_args = {key: value for key, value in shell_args.items() if key != "hostRetry"}
                 raw = json.dumps({**host_args, "executionLocation": "host",
