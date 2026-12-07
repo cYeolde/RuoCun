@@ -2,9 +2,9 @@
 
 Type: task
 
-Status: ready-for-agent
+Status: claimed
 
-Blocked by: none
+Blocked by: 02-approval.md, 03-execution.md, 04-backends.md, 05-config.md
 
 ## 规格
 
