@@ -41,7 +41,7 @@
 
 第 16 章的深化建议已落地：统一过滤、仓库身份、索引预算、证据与独立验证事件、忘记传播、来源保护和对照评测入口。具体目录、保留规则、迁移与验证边界见 [Memory 工程说明](MEMORY-ENGINEERING.md)，简历对应条目已同步更新。
 
-[第 17 章 · 经验生成](chapters/17-experience-learning.md)：区分用户约定与技术检查的证据，串起候选、版本复核、持久意图和结果回执；保留七道原题，指出引文语义与分析期并发保护缺口，并给出分阶段深化建议。
+[第 17 章 · 经验生成](chapters/17-experience-learning.md)：已补分析到发布的版本基线、关键约束结构化及后续任务复验晋级；保留七道原题与完整回答，解释和第 16 章的闭环及 RSI 的表述边界。
 
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 

@@ -451,7 +451,7 @@ def test_controlled_learning_keeps_multi_file_proof_and_rejects_changed_or_forgo
                 "action": "使用真实登录入口进行过期检查", "source": "login.py",
                 "evidence": [{"id": item["id"], "quote": item["text"][:35]} for item in cited]}]}, ensure_ascii=False)
         result = await reflectControlled(messages, options={"model": "synthetic"}, call=model,
-                                          cwd=store.cwd, validation_sources=snapshots)
+                                          cwd=store.cwd, validation_sources=snapshots, store=store)
         (store.cwd / "routes.json").write_text('{"login": "different-entry"}')
         assert (await applyControlledResult(result, store, today=TODAY, sessionId="source"))["added"] == 0
         (store.cwd / "routes.json").write_text('{"login": "current-entry"}')
@@ -463,6 +463,6 @@ def test_controlled_learning_keeps_multi_file_proof_and_rejects_changed_or_forgo
         await store.delete(f"project/{entry.memory.name}")
         title["text"] = "换一个名字重述旧经验"
         again = await reflectControlled(messages, options={"model": "synthetic"}, call=model,
-                                         cwd=store.cwd, validation_sources=snapshots)
+                                         cwd=store.cwd, validation_sources=snapshots, store=store)
         assert (await applyControlledResult(again, store, today=TODAY, sessionId="source"))["added"] == 0
     asyncio.run(run())

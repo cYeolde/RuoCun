@@ -203,6 +203,10 @@ async def applyConsolidationPlan(
             # Consolidation cannot invent a fact absent from the claimed input.
             continue
         anchors = targets + ([expected] if expected is not None else [])
+        # Rewriting normative sentences via free-form consolidation could reverse a prohibition.
+        # These records require the structured constraint writer, not a generic summarizer.
+        if any([entry.memory.constraints or await store.learningState(entry) == "quarantined" for entry in anchors]):
+            continue
         identity = _origin(base)
         if any(entry.memory.locked or _origin(entry.memory) != identity or entry.memory.name in used
                or current.get(entry.memory.name) != entry for entry in anchors):
@@ -221,6 +225,8 @@ async def applyConsolidationPlan(
                                         for parent in (entry.memory.name, *entry.memory.parents)))[:64],
             evidence=tuple(dict.fromkeys(proof for entry in anchors for proof in entry.memory.evidence))[:32],
             fingerprints=tuple(dict.fromkeys(proof for entry in anchors for proof in entry.memory.fingerprints))[:32],
+            verification=tuple(dict.fromkeys(command for entry in anchors for command in entry.memory.verification))[:4],
+            originTasks=tuple(dict.fromkeys(task for entry in anchors for task in entry.memory.originTasks))[:16],
             validUntil=min(deadlines) if deadlines else None)
         fields = (canonical.title, canonical.text, *identity)
         if any(value and findSecrets(value) for value in fields):

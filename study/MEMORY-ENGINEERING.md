@@ -25,7 +25,7 @@
 
 来源状态有五种：ok 只表示保存的文件指纹匹配；changed 表示至少一个来源变了；stale 表示过期、已取代或来源不存在；unchecked 表示缺少可比较来源；unsupported 表示来源超出支持范围。任何状态都不是业务正确性的保证。
 
-记忆带 applicability、trust、evidence、fingerprints、parents、revision。trust 分 candidate、explicit、evidenced，分别表示候选、明确声明、有已核对来源的局部经验；后者不等于所有场景都成立。证据引用包括会话、消息内容摘要、tool_call_id 和有限原文摘录。
+记忆带 applicability、trust、evidence、fingerprints、parents、revision，以及 constraints、verification、originTasks。trust 分 candidate、explicit、evidenced，分别表示候选、明确声明、有已核对来源的局部经验；后者不等于所有场景都成立。证据引用包括会话、消息内容摘要、tool_call_id 和有限原文摘录。经验复验状态独立于 trust，见下文。
 
 启动只优先展开稳定明确偏好或锁定项，默认正文预算 2048、总预算 4096，其余给带 scope 的标题索引。`memoryTokens` 用 UTF-8 字节数作为保守上界预算，不声称等于供应商实际 token。锁定项也不能突破预算。单文件读取/写入另有 256 KiB 上限。
 
@@ -39,17 +39,35 @@
 
 技术经验要引用配对工具结果与文件证据，验证晚于相关修改，并在工具结果保存时记录文件快照。发布前再比较来源；配置或依赖等已观察文件也保存指纹，期间任一文件改变则不发布旧候选。候选暂存于现有会话检查点，写入沿现有持久意图/回执边界进行。
 
-统一整理沿用现有范围阈值和约 3 天间隔，后台模型调用持有独立非阻塞进程锁，不占文件修改锁。真正发布时用原文摘要比较。整理计划携带其输入记录快照；受控学习当前只比较准备发布时取得的目标快照，尚未冻结分析开始的基线，不能声称覆盖分析期间全部并发修改，详见 [第 17 章](chapters/17-experience-learning.md)。只归并实际输入中的来源，保留证据和父记录，不凭模型空计划新增事实，不因合并增加成功计数。不确定写入不自动重试。
+统一整理沿用现有范围阈值和约 3 天间隔，后台模型调用持有独立非阻塞进程锁，不占文件修改锁。整理计划携带其输入记录快照；受控学习也在模型请求前冻结原生项目目录，模型看到的旧经验与版本基线来自同一次读取。冻结 name、标题去重键、文件名、revision、contentDigest 和项目身份，随 ready 候选持久保存。发布时持有修改锁及进程租约，再比同名／同标题集合与当前来源指纹，保护分析到发布的完整窗口，包括目标原先不存在及手改未加版本号的情况。无关记录变化不全局作废；冲突零写入、不自动重试，旧检查点缺基线也不发布。目录超过 2048 条时跳过本次受控分析。外部文件编辑器不遵守 Memory 锁，因此不声称跨文件事务隔离，后续读取继续复验。
+
+整理只归并实际输入中的来源，保留证据、父记录、原生成任务及检查约定，不凭空新增事实、不继承旧版晋级状态。带结构化约束或已隔离的项不走自由摘要归并。受控学习也不自动重新打开被隔离条目。不确定写入不自动重试。
+
+### 完整约束，防止摘要漏掉“不能”
+
+引用规范性用户原话时必须提交 constraints：target、action、polarity（forbid/require/allow）、condition、sentence、来源消息。校验完整句确实来自当前真实用户、对象／动作／条件为原文片段、方向匹配；截断、双重否定及混合方向等不支持的句子拒绝自动保存。正文和标题由程序根据结构生成，自由摘要不能反转原句。MemoryWrite 同样走该入口，source_id=current 由 Runtime 绑定实际消息；存储层拒绝把已有约束降级为自由摘要，旧反思也不能自由改写其正文。
+
+这是一套保守语法与来源检查，不是通用语义蕴含证明，也不保证自动发现所有未被引用的隐含约束。重要权限仍由独立维护的配置／Hook 执行，记忆不能自动生成权限或扩大授权。
 
 MemoryFeedback 的 adopted 与 verify 分开。verify 只接受当前回合的实际工具 ID，核对配对结果、验证时文件快照、当前文件与后续编辑，程序据此登记 passed/failed/unverified；模型不能直接填 passed。passed 的含义是“该版本上的指定检查成功退出”，不表示断言覆盖充分或所有业务都通过。
 
 事件不改经验正文或置信度，按会话、引用、经验版本等键去重；历史 uses 不再增加，也不冒充通过次数。`/memory stats` 查看独立事件；`/memory export` 导出带范围元数据的脱敏内容。
 
+### 后续任务驱动经验晋级
+
+`learning.py` 从事件计算状态，绑定 revision＋contentDigest。明确用户声明为 declared；技术候选为 pending。达到 validated 要求：先有本会话本任务的 adopted，再有真实配对检查通过；保存的全部 verification 命令都完成，并且两个不同后续任务指纹满足条件。命令必须精确匹配原经验检查约定，来源指纹必须匹配原经验版本；不改写命令为任意“通过”。生成任务 originTasks 不计，重复原提示跨会话也不增加任务数，先检查再补采用不能追认。
+
+任务指纹由 Runtime 对完整用户输入做 NFKC／空白归一化后 SHA256，模型不填写任务身份。它只去重格式差异，不证明语义独立，两个改写提示仍可能表示同一任务；因此 validated 表示约定检查已复验，不表示泛化或提升率。
+
+匹配检查且来源未变，真实断言失败时进入 quarantined，退出启动／检索／普通 MemoryRead；historical 可审计。环境错误不直接隔离，隔离也不是判定经验必然错误。来源变化在读取视图显示 stale，只作旧线索；缺失／过期项退出使用。核查后明确修订为新版本，复验从 pending 重新开始，自动分析和归并不能悄悄恢复隔离项。`MemoryRead`、任务召回及 `/memory stats` 提供状态，反馈触发安全边界视图刷新。
+
+检查来自运行工具的真实回执，但退出码与日志仍不是独立验收器，不保证断言充分或涵盖未观察依赖。更强效果验证继续使用工作区外 verifier 的 Memory A/B 入口，不让模型自评给自己晋级。
+
 ## 保存多久，忘记后会怎样
 
 - 普通已结束会话默认以 30 天为清理门槛，活跃所有者、依赖和来源保护优先；存在有效 Memory 引用或仍保留的验证事件时，源会话不能提前清理。实际清理依然由程序触发，不是定时到点删除。
 - 明确用户偏好不强制短 TTL，可修改或忘记；未明确的新版用户/反馈候选有默认 7 天窗口，episodic 默认有效期 7 天。普通低重要度经验仍按留存规则衰减。valid_until 可显式指定，过期立即退出自动使用，物理清理另有宽限；locked 保留。
-- 事件默认保留 90 天，由 `RUOCUN_MEMORY_EVENT_DAYS` 调整；统计带观察窗口，不能当无限期累计成绩。忘记标记不按该窗口清理，避免旧证据复活。
+- 一般事件默认保留 90 天，由 `RUOCUN_MEMORY_EVENT_DAYS` 调整；统计带观察窗口。当前版本晋级／隔离的证据事件和对应采用记录保留到经验改版、删除或忘记，来源会话同步受引用保护；避免清理统计使隔离失效或已复验状态回退。忘记标记不按窗口清理。
 - `/memory delete project/<name>` 或 MemoryWrite delete 先核对当前版本，再写忘记标记、删除笔记、派生归并记录及关联事件/可识别备份；范围不唯一时拒绝猜测。来源引用的摘要也参与标记，同一旧证据改名或改写仍不能重新发布。共享同一证据的候选可能被一起隔离，这是保守的遗忘边界。
 - `remember_again` 要引用当前用户明确要求才能恢复；它不是模型自行撤销忘记的开关。
 - 下一安全边界刷新启动记忆、移除旧召回补充并遮蔽模型可见的旧 MemoryRead 正文，工具调用与回包仍配对。专门的 prefix 改写为遮蔽结果记录 prune 来源，原始回执保留在归档，不伪造一次新执行。
@@ -104,19 +122,20 @@ PYTHONPATH=src python tools/eval_memory.py cases.json --output results/memory-ab
 - [Codex 本地记忆](https://learn.chatgpt.com/docs/customization/memories)与[开源管线](https://github.com/openai/codex/blob/main/codex-rs/memories/README.md)：参考按会话提炼、统一整理、后台作业协调、来源材料与整理结果分层。运行时仍复用若存原有反思检查点和发布边界；不是照搬其目录或参数。
 - [Anthropic Agent 评测](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)：参考隔离环境、最终产物验收、优先确定性检查与独立人工校准。
 - 针对若存实际发现的问题设计了统一过滤、项目身份、双版本检查、多文件证据、独立事件统计、来源会话保护及忘记传播；这些是本项目的工程实现，不能说成 Claude/Codex 官方都采用的具体方案。
+- 本轮将“文字反馈影响后续决策”的思路与 [Reflexion](https://proceedings.neurips.cc/paper_files/paper/2023/hash/1b44b878bb782e6954cd888628510e90-Abstract-Conference.html)联系；整周期版本比较、保守约束语法和两任务复验门槛是自身设计取舍，不声称论文规定这些参数。[DGM](https://sakana.ai/dgm/)作为边界参照：其探索修改 Agent 自身代码并评测新版本；本项目当前学习规则与评测器固定，因此称“受控经验自改进”，不声称完整 RSI。
 
 面试重点不是“用了谁的 Memory”，而是能解释：为什么这样分范围，哪种证据允许发布，什么时候经验会失效，删除如何传播，以及怎样证明它实际改善了任务结果。
 
 ## 本次验证边界
 
-临时 macOS arm64 Python 3.11.18，新增 26 个测试函数覆盖生命周期与对照评测。POSIX 测试只替换 Windows 私密文件发布层，其余筛选、版本、锁、事件、证据与评测逻辑实际运行；SQLite 归档用内存数据库验证，A/B runner 是明确标记 synthetic 的确定性夹具。
+临时 macOS arm64 Python 3.11.18，前阶段新增 26 个测试函数覆盖生命周期与对照评测；本轮再增 20 个函数、23 个参数化试次，覆盖分析期手改、空目标抢占、检查点基线、否定截断／反转、约束防降级、原任务排除、采用顺序、检查约定、两任务晋级、隔离／改版／来源变化及清理后状态保留。POSIX 测试只替换 Windows 私密文件发布层，其余筛选、版本、锁、事件、证据与评测逻辑实际运行；SQLite 归档用内存数据库验证，A/B runner 是明确标记 synthetic 的确定性夹具。
 
-本次选定回归集结果：157 passed、5 skipped、2 deselected。5 项平台跳过和 2 项显式未运行项涉及 Windows 原生文件发布/GC；不是已通过的检查。改动相关 Ruff 检查通过，33 个源码文件的严格 mypy 检查通过（依赖使用 follow-imports=silent），git diff --check 通过。
+本次选定回归集结果：180 passed、5 skipped、2 deselected。5 项平台跳过和 2 项显式未运行项涉及 Windows 原生文件发布/GC；不是已通过的检查。改动相关 Ruff 检查通过，36 个源码文件的严格 mypy 检查通过（依赖使用 follow-imports=silent），git diff --check 通过。
 
 核心复现命令（Python 3.11，需 pytest）：
 
 ```sh
-PYTHONPATH=src python -m pytest -q tests/test_memory_lifecycle_v2.py tests/test_memory_evaluation.py tests/test_controlled_learning_runtime.py tests/test_archive_query.py
+PYTHONPATH=src python -m pytest -q tests/test_experience_learning_v2.py tests/test_memory_lifecycle_v2.py tests/test_memory_evaluation.py tests/test_controlled_learning_runtime.py tests/test_archive_query.py
 ```
 
 Windows ACL、原生持久化/恢复和真实模型端到端效果仍需目标平台验收。合成试验结果不写成项目实际成功率，测试函数数也不当作真实回放案例数。

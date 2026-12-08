@@ -26,6 +26,16 @@ class SourceFingerprint:
 
 
 @dataclass(frozen=True)
+class MemoryConstraint:
+    target: str
+    action: str
+    polarity: str
+    condition: str
+    sentence: str
+    message: str
+
+
+@dataclass(frozen=True)
 class Memory:
     name: str
     text: str
@@ -50,6 +60,9 @@ class Memory:
     parents: tuple[str, ...] = ()
     revision: int = 1
     schemaVersion: int = 2
+    constraints: tuple[MemoryConstraint, ...] = ()
+    verification: tuple[str, ...] = ()
+    originTasks: tuple[str, ...] = ()
 
 
 def newMemory(

@@ -12,6 +12,7 @@ from .validate import Verdict, validateMemory
 class MemoryView:
     entry: MemoryEntry
     verdict: Verdict
+    stage: str = "pending"
 
 
 async def memoryViews(store: MemoryStore, *, historical: bool = False,
@@ -35,7 +36,10 @@ async def memoryViews(store: MemoryStore, *, historical: bool = False,
         counts[verdict] = counts.get(verdict, 0) + 1
         if not historical and (verdict == "stale" or entry.memory.status != "active"):
             continue
-        result.append(MemoryView(entry, verdict))
+        stage = await store.learningState(entry)
+        if not historical and stage == "quarantined":
+            continue
+        result.append(MemoryView(entry, verdict, "stale" if verdict in {"changed", "stale"} else stage))
     overridden = {dedupKey(view.entry.memory) for view in result if view.entry.scope == "project"
                   and view.entry.memory.type in {"user", "feedback"} and view.entry.memory.trust == "explicit"
                   and view.verdict != "stale"}

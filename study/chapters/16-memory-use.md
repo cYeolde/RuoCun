@@ -1,6 +1,6 @@
 # 第 16 章：上一次的经验，这次还能照着用吗
 
-原文：[上一次的经验，这次还能照着用吗](../../docs/learning/revised/memory-use.html)。本卡已按 2026-12-07 的 Memory 改进更新；目录、迁移和评测用法见 [Memory 工程说明](../MEMORY-ENGINEERING.md)。原题保留，答案对应当前实现。
+原文：[上一次的经验，这次还能照着用吗](../../docs/learning/revised/memory-use.html)。本卡已按 Memory 改进更新；目录、迁移和评测用法见 [Memory 工程说明](../MEMORY-ENGINEERING.md)。原题保留。2026-12-08 补充：本章负责读取和复核，[第 17 章](17-experience-learning.md)负责生成和经验晋级。召回结果现在显示 pending／validated 等状态；隔离项退出自动使用，来源变化只作旧线索。已复验也不能省略本次适用性检查。
 
 ## 时序流程
 

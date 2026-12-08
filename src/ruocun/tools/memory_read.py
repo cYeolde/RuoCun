@@ -40,7 +40,7 @@ def makeMemoryReadTool(store: MemoryStore) -> Tool:
             view = hits[0]
             item = view.entry.memory
             stats = await store.statistics(view.entry)
-            output = (f"[{view.entry.scope}/{item.name} · rev={item.revision} · {view.verdict} · {item.trust}]\n"
+            output = (f"[{view.entry.scope}/{item.name} · rev={item.revision} · {view.verdict} · {item.trust} · {view.stage}]\n"
                       f"适用条件: {item.applicability or '未声明，使用前核对'}\n"
                       f"来源: {item.source or '未绑定文件'}\n"
                       f"近{store.eventRetentionDays}天本经验版本的历史统计（不是当前源码通过保证）：\n"
@@ -48,6 +48,7 @@ def makeMemoryReadTool(store: MemoryStore) -> Tool:
                       f"验证通过={stats.get('passed', 0)} 失败={stats.get('failed', 0)}\n{item.text}\n"
                       "证据引用: " + "; ".join(f"{proof.session}/{proof.message}/{proof.toolCallId}" for proof in item.evidence)
                       + "\n来源指纹: " + "; ".join(f"{fingerprint.path}={fingerprint.digest}" for fingerprint in item.fingerprints))
+            output += "\n复验约定: " + "; ".join(item.verification)
         if not fitsMemoryBudget(output, 8192):
             return "记忆超过读取预算；请用 Read 分段查看：" + str(hits[0].entry.path)
         if ctx.memoryEvidence is not None and not args.get("historical", False):

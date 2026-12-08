@@ -1120,12 +1120,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     async def analyze_reflection(messages: list[dict[str, Any]]) -> dict[str, Any]:
         if controlled_learning:
-            entries = sorted((entry.memory for entry in await memory_store.load() if entry.memory.title),
-                             key=lambda memory: memory.importance, reverse=True)[:30]
             learned = await reflectControlled(messages,
                 options={**options, "model": session.model}, call=call_reflection, cwd=cwd,
-                existing=[{"title": memory.title or "", "text": memory.text} for memory in entries],
-                signal=controlled_signal, validation_sources=copy.deepcopy(controlled_sources))
+                store=memory_store, signal=controlled_signal, validation_sources=copy.deepcopy(controlled_sources))
             return cast(dict[str, Any], conversation._safe(learned))
         fork = compat.resolve_env("DISTILL_FORK", env) != "0"
         current_options: StreamChatOptions = {**options, "model": session.model, "tools": api_tools()}
@@ -1189,7 +1186,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         from .controlled_learning import _evidence
         evidence = _evidence(session.messages, includeFailed=True)
         return {"session": selected, "turn": current_input_id,
-                "users": [{"id": item.get("message_ref", item["id"]), "text": item["text"]}
+                "users": [{"id": item.get("message_ref", item["id"]), "text": item["text"], "task": item["task_id"],
+                           "truncated": item["truncated"]}
                           for item in evidence if item["kind"] == "user"],
                 "checks": evidence, "snapshots": copy.deepcopy(controlled_sources)}
 

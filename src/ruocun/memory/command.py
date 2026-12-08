@@ -41,10 +41,11 @@ async def memoryCommand(text: str, store: MemoryStore) -> str | None:
             ensure_ascii=False, indent=2))
     if parts[1:] == ["stats"]:
         rows = []
-        for view in await memoryViews(store):
+        for view in await memoryViews(store, historical=True):
             counts = await store.statistics(view.entry)
             rows.append({"id": f"{view.entry.scope}/{view.entry.memory.name}",
-                         "revision": view.entry.memory.revision, "source_status": view.verdict, "events": counts})
+                         "revision": view.entry.memory.revision, "source_status": view.verdict,
+                         "learning_state": view.stage, "events": counts})
         return json.dumps(rows, ensure_ascii=False, indent=2)
     targets = _targets(text)
     if targets is None:

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from ..memory.policy import memoryViews
 from ..memory.store import MemoryStore
-from ..memory.validate import hashMemorySource
+from ..memory.validate import hashMemorySource, validateMemory
 from .schema import objectSchema
 from .types import Tool, ToolContext
 
@@ -18,14 +19,18 @@ def makeMemoryFeedbackTool(store: MemoryStore) -> Tool:
         store = ctx.memoryStore or bound_store.forWorkspace(Path(ctx.cwd or ctx.workspaceRoot))
         if ctx.memoryEvidence is None:
             return "未验证：当前执行未绑定可信会话证据。"
-        matches = [view.entry for view in await memoryViews(store)
+        matches = [view.entry for view in await memoryViews(store, historical=True)
+                   if view.entry.memory.status == "active"
                    if args["memory"] == f"{view.entry.scope}/{view.entry.memory.name}"]
         if len(matches) != 1:
             return "未验证：请给出当前可用的唯一 scope/name。"
         entry = matches[0]
         context = ctx.memoryEvidence()
         event = args["action"]
-        proof: dict[str, Any] = {}
+        # Stable full user-message hashes come from Runtime, never from model arguments.
+        users = context.get("users", [])
+        task = users[-1].get("task", users[-1]["id"]) if users else ""
+        proof: dict[str, Any] = {"task": task}
         reference = context["turn"]
         if event == "verify":
             reference = args.get("tool_call_id", "")
@@ -47,9 +52,22 @@ def makeMemoryFeedbackTool(store: MemoryStore) -> Tool:
                 event = "passed" if check.get("passed") else "failed"
                 proof = {"tool_call_id": reference, "command": check["command"],
                          "message": check.get("message_ref", check["id"]), "files": current,
+                         "task": task,
                          "meaning": "该版本上的指定检查退出结果，不证明全部业务覆盖"}
+                same_contract = bool(task and task not in entry.memory.originTasks
+                                     and check["command"] in entry.memory.verification
+                                     and await validateMemory(entry.memory, store.cwd, store.today()) == "ok")
+                # Environment failures cannot refute a lesson; only an actual failed assertion
+                # in the stored check contract quarantines it for review.
+                assertion_failed = bool(re.search(r"\bAssertionError\b|assertion failed|^\s*E\s+assert\s+",
+                                                 check.get("text", ""), re.I | re.M))
+                proof["learning_support"] = same_contract and event == "passed"
+                proof["counterexample"] = same_contract and event == "failed" and assertion_failed
         await store.recordEvent(entry, event, session=context["session"], reference=reference, evidence=proof)
-        return f"已记录 {event}；仅更新独立事件统计，不因召回或模型自述提高经验置信度。"
+        if ctx.memoryChanged:
+            ctx.memoryChanged()
+        stage = await store.learningState(entry)
+        return f"已记录 {event}；经验状态={stage}。晋级需采用记录及两个不同后续任务的指定检查通过，不以召回或模型自述晋级。"
 
     return Tool(name="MemoryFeedback", description="登记经验采用/不适用；verify 根据本轮真实工具回执和源码快照判断通过、失败或未验证。",
                 capability="plan", persistentEffect=True, handler=feedback, schema=objectSchema({

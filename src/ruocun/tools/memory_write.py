@@ -10,6 +10,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
 
+from ..memory.constraints import checkConstraints, constraintTitle, renderConstraints
 from ..memory.identity import checkoutRoot
 from ..memory.secrets import findSecrets
 from ..memory.store import MemoryStore, projectIdOf, routeScope, slug
@@ -67,6 +68,24 @@ def makeMemoryWriteTool(store: MemoryStore) -> Tool:
         users = context.get("users", [])
         explicit = bool(isinstance(quote, str) and len(quote.strip()) >= 4
                         and any(quote in user["text"] for user in users))
+        cited = [{"evidence": {"id": user["id"], "message_ref": user["id"], "kind": "user", "text": user["text"],
+                               "truncated": user.get("truncated", False)},
+                  "quote": quote} for user in users if explicit and quote in user["text"]]
+        raw_constraints = args.get("constraints", [])
+        if isinstance(raw_constraints, list):
+            raw_constraints = [{**item, "source_id": cited[0]["evidence"]["id"]}
+                               if isinstance(item, dict) and item.get("source_id") == "current" and len(cited) == 1
+                               else item for item in raw_constraints]
+        try:
+            constraints = checkConstraints(raw_constraints, cited)
+        except ValueError as error:
+            return f"约束未写入：需完整原句、对象、动作、条件与允许/禁止方向，歧义请由用户澄清。{error}"
+        if constraints:
+            text = renderConstraints(constraints)
+            title = constraintTitle(constraints)
+            source = "user_stated"
+            if findSecrets(text):
+                return "约束原句包含疑似凭据，未写入。"
         if args.get("remember_again") and not explicit:
             return "恢复已忘记经验需要 user_quote 引用当前用户明确重新记住的要求。"
         global_scope = bool(re.search(r"所有项目|跨项目|全局|all projects|globally", quote, re.I)
@@ -107,8 +126,11 @@ def makeMemoryWriteTool(store: MemoryStore) -> Tool:
         evidence = tuple(EvidenceRef(context.get("session", ""), user["id"], kind="user" if explicit else "input",
                                      excerpt=quote[:240] if explicit else "")
                          for user in users if not explicit or quote in user["text"])
-        item = replace(item, applicability=args.get("condition", ""), validUntil=valid_until,
+        applicability = ("；".join(item.condition or item.sentence for item in constraints)
+                         if constraints else args.get("condition", ""))
+        item = replace(item, applicability=applicability, validUntil=valid_until,
                        trust="explicit" if explicit else "candidate", evidence=evidence,
+                       constraints=constraints, originTasks=tuple(user.get("task", user["id"]) for user in users),
                        fingerprints=tuple(fingerprints))
         saved = await store.upsert(scope, item, signal=ctx.signal, rememberAgain=args.get("remember_again", False))
         if ctx.memoryChanged:
@@ -130,6 +152,11 @@ def makeMemoryWriteTool(store: MemoryStore) -> Tool:
         "user_quote": {"type": "string", "description": "当前用户原文；全局习惯须含明确跨项目意图"},
         "condition": {"type": "string", "description": "该经验适用的条件与入口"},
         "sources": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+        "constraints": {"type": "array", "maxItems": 4, "description": "引用规范性用户原话时必填；source_id 填 current，程序绑定当前用户消息；完整句及各字段须逐字取自原文",
+                        "items": objectSchema({key: {"type": "string", **({"enum": ["forbid", "require", "allow"]}
+                                                     if key == "polarity" else {})}
+                                               for key in ["source_id", "sentence", "target", "action", "condition", "polarity"]},
+                                              ["source_id", "sentence", "target", "action", "condition", "polarity"])},
         "valid_until": {"type": "string", "description": "YYYY-MM-DD；过期需重新核对"},
         "remember_again": {"type": "boolean", "description": "用户明确重新要求记住时，解除该条目的忘记标记"},
         "delete": {"type": "boolean"},

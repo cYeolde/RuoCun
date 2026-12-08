@@ -165,6 +165,7 @@ async def _buildTaskMemory(
             continue
         if len(selected) == maxItems:
             break
+        stage = next(view.stage for view in views if view.entry == entry)
         record = _record(entry, verdict)
         if startup is not None:
             same = bool(entry.contentDigest) and full_versions.get((entry.scope, entry.memory.name)) == entry.contentDigest
@@ -177,6 +178,7 @@ async def _buildTaskMemory(
                           f"{source}"
                           f"\n同版本正文已在启动记忆提供；定位摘录（仅供查找）：{entry.memory.text[:120]}{warning}")
             record = f"{record}\n记忆版本：{entry.contentDigest}"
+        record += f"\n经验状态：{stage}（复验记录不保证本次适用）"
         extra = len(record) + (2 if records else 0)
         if used + extra > maxChars or not fitsMemoryBudget(header + "\n\n".join([*records, record]), maxTokens):
             continue

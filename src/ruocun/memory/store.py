@@ -281,16 +281,32 @@ class MemoryStore:
                      evidence: dict[str, Any] | None) -> None:
         if entry.source is not None or self._isForgotten(entry.scope, entry.memory):
             return
-        record = {"scope": entry.scope, "project": self.projectId, "name": entry.memory.name,
+        record: dict[str, Any] = {"scope": entry.scope, "project": self.projectId, "name": entry.memory.name,
                   "revision": entry.memory.revision, "event": event, "date": self.today(),
+                  "contentDigest": entry.contentDigest,
                   "session": session, "reference": reference, "evidence": evidence or {}}
-        key = {field: record[field] for field in ("scope", "project", "name", "revision", "event", "session", "reference")}
+        key = {field: record[field] for field in ("scope", "project", "name", "revision", "contentDigest", "event", "session", "reference")}
         identity = hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         directory = self._writable(entry.scope)
         with _MUTATION_LOCK, memoryLease(directory):
             current = self._occupantSnapshot(entry.path)
             if current is None or not self._matchesSnapshot(entry, current):
                 raise ToolRejected("记忆版本已变，未记录旧版本反馈。")
+            if record["evidence"].get("learning_support") or record["evidence"].get("counterexample"):
+                from .validate import _validate
+                if _validate(entry.memory, self.cwd, self.today()) != "ok":
+                    record["evidence"]["learning_support"] = False
+                    record["evidence"]["counterexample"] = False
+            if record["evidence"].get("learning_support"):
+                previous = [json.loads(file.read_text(encoding="utf-8"))
+                            for file in self._eventDirectory(entry).glob("*.json")]
+                task = record["evidence"].get("task")
+                adopted = any(item.get("event") == "adopted" and item.get("session") == session
+                              and item.get("contentDigest") == entry.contentDigest
+                              and item.get("evidence", {}).get("task") == task for item in previous)
+                from .learning import learningState
+                record["evidence"]["learning_support"] = adopted and learningState(
+                    entry.memory, previous, entry.contentDigest) == "pending"
             target = self._eventDirectory(entry) / f"{identity}.json"
             if not target.exists():
                 self._publishBytes(target, json.dumps(record, ensure_ascii=False).encode())
@@ -309,6 +325,14 @@ class MemoryStore:
             return counts
         return await asyncio.to_thread(read)
 
+    async def learningState(self, entry: MemoryEntry) -> str:
+        from .learning import learningState
+        def read() -> str:
+            events = [json.loads(file.read_text(encoding="utf-8"))
+                      for file in self._eventDirectory(entry).glob("*.json")]
+            return learningState(entry.memory, events, entry.contentDigest)
+        return await asyncio.to_thread(read)
+
     def _eventDirectory(self, entry: MemoryEntry) -> Path:
         return self._native[entry.scope] / ".events" / hashlib.sha256(entry.memory.name.encode()).hexdigest()[:24]
 
@@ -321,10 +345,23 @@ class MemoryStore:
             if not root.exists():
                 return
             with _MUTATION_LOCK, memoryLease(self._writable(scope)):
+                revisions = {entry.memory.name: (entry.memory.revision, entry.contentDigest)
+                             for entry in self._loadNative(scope, True)}
+                records = [json.loads(file.read_text(encoding="utf-8")) for file in root.glob("*/*.json")]
+                retained_tasks = {(item.get("name"), item.get("revision"), item.get("contentDigest"), item.get("session"),
+                                   item.get("evidence", {}).get("task")) for item in records
+                                  if item.get("evidence", {}).get("learning_support")}
                 for file in root.glob("*/*.json"):
                     if not _regular(file, mutable=True):
                         continue
                     event = json.loads(file.read_text(encoding="utf-8"))
+                    proof = event.get("evidence", {})
+                    if ((event.get("revision"), event.get("contentDigest")) == revisions.get(event.get("name"))
+                            and (proof.get("learning_support") or proof.get("counterexample")
+                                 or event.get("event") == "adopted" and
+                                 (event.get("name"), event.get("revision"), event.get("contentDigest"), event.get("session"),
+                                  proof.get("task")) in retained_tasks)):
+                        continue  # Current-revision lifecycle proofs outlive ordinary usage metrics.
                     if event.get("date", "") < self._eventCutoff():
                         file.unlink()
         await asyncio.to_thread(prune)
@@ -362,6 +399,10 @@ class MemoryStore:
 
     @staticmethod
     def _serialize(memory: Memory) -> bytes:
+        if memory.constraints:
+            from .constraints import renderConstraints
+            if renderConstraints(memory.constraints) not in memory.text:
+                raise ToolRejected("结构化约束正文必须保留程序生成的完整原句，未写入。")
         metadata = (memory.name, memory.title, memory.type, memory.created, memory.lastUsed,
                     memory.source, memory.sourceHash, memory.status, memory.supersededBy,
                     memory.validUntil, memory.origin)
@@ -471,12 +512,23 @@ class MemoryStore:
     def _publishExpected(
         self, scope: Scope, memory: Memory, expected: MemoryEntry | None,
         preserveOriginal: bool, signal: Event | None,
+        analysisBaseline: list[dict[str, Any]] | None = None,
     ) -> bool:
         with _MUTATION_LOCK, memoryLease(self._writable(scope)):
             _checkCancellation(signal)
             directory = self._writable(scope)
             self._persistIdentity()
             self._checkRemembered(scope, memory)
+            if analysisBaseline is not None:
+                from .analysis import freezeCatalog, targetCatalog
+                key = dedupKey(memory)
+                current_catalog = freezeCatalog(self._loadNative(scope, True))
+                if targetCatalog(current_catalog, memory.name, key) != targetCatalog(analysisBaseline, memory.name, key):
+                    return False
+                if memory.fingerprints or memory.source not in {None, "inferred", "user_stated"}:
+                    from .validate import _validate
+                    if _validate(memory, self.cwd, self.today()) != "ok":
+                        return False
             if expected is None:
                 if not isMemoryName(memory.name):
                     raise ToolRejected("记忆名不能用作安全文件名，未写入。")
@@ -498,6 +550,9 @@ class MemoryStore:
                     return False
                 if current is None or not self._matchesSnapshot(expected, current):
                     return False
+                if expected.memory.constraints and (not memory.constraints or memory.text != expected.memory.text
+                        and memory.constraints == expected.memory.constraints):
+                    raise ToolRejected("结构化约束不接受自由文本自动改写，须重新核对用户完整原句。")
                 if preserveOriginal:
                     return self._publishPreserving(target, self._serialize(memory), current, signal)
             _checkCancellation(signal)
@@ -508,8 +563,9 @@ class MemoryStore:
     async def publishExpected(
         self, scope: Scope, memory: Memory, expected: MemoryEntry | None, *,
         preserveOriginal: bool = False, signal: Event | None = None,
+        analysisBaseline: list[dict[str, Any]] | None = None,
     ) -> bool:
-        return await asyncio.to_thread(self._publishExpected, scope, memory, expected, preserveOriginal, signal)
+        return await asyncio.to_thread(self._publishExpected, scope, memory, expected, preserveOriginal, signal, analysisBaseline)
 
     def _touchConfirmed(self, entry: MemoryEntry, today: str, signal: Event | None) -> bool:
         with _MUTATION_LOCK, memoryLease(self._writable(entry.scope)):
@@ -598,6 +654,9 @@ class MemoryStore:
                                                            or dedupKey(entry.memory) == key)), None)
             if match is not None and match.source is not None:
                 raise ToolRejected("匹配记忆来自只读兼容来源，请明确导入原生数据后再修改。")
+            if match is not None and match.memory.constraints and (not candidate.constraints
+                    or candidate.text != match.memory.text and candidate.constraints == match.memory.constraints):
+                raise ToolRejected("旧约束不能降级为自由摘要，须通过结构化入口核对新原句。")
             memory = candidate if match is None else replace(candidate,
                 name=match.memory.name, title=candidate.title or match.memory.title,
                 created=match.memory.created, uses=match.memory.uses,

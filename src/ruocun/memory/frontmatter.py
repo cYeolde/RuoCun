@@ -8,7 +8,14 @@ import re
 from dataclasses import asdict
 from typing import Any, cast
 
-from .types import EvidenceRef, Memory, MemoryStatus, MemoryType, SourceFingerprint
+from .types import (
+    EvidenceRef,
+    Memory,
+    MemoryConstraint,
+    MemoryStatus,
+    MemoryType,
+    SourceFingerprint,
+)
 
 _FRAME = re.compile(r"\A---\n(.*?)\n---\n?(.*)\Z", re.DOTALL)
 
@@ -48,9 +55,16 @@ def parseMemoryFile(name: str, raw: str) -> Memory | None:
         evidence = tuple(EvidenceRef(**item) for item in metadata.get("evidence", []))
         fingerprints = tuple(SourceFingerprint(**item) for item in metadata.get("fingerprints", []))
         parents = tuple(metadata.get("parents", []))
+        constraints = tuple(MemoryConstraint(**item) for item in metadata.get("constraints", []))
+        verification = tuple(metadata.get("verification", []))
+        origin_tasks = tuple(metadata.get("originTasks", []))
         if (len(evidence) > 32 or len(fingerprints) > 32 or len(parents) > 64
                 or not all(isinstance(item, str) for item in parents)
                 or not isinstance(metadata.get("applicability", ""), str)
+                or len(constraints) > 4 or len(verification) > 4 or len(origin_tasks) > 16
+                or not all(isinstance(value, str) for value in (*verification, *origin_tasks))
+                or not all(isinstance(value, str) for constraint in constraints for value in asdict(constraint).values())
+                or any(constraint.polarity not in {"allow", "require", "forbid"} for constraint in constraints)
                 or not all(isinstance(value, str) for proof in evidence for value in asdict(proof).values())
                 or not all(isinstance(value, str) for fingerprint in fingerprints
                            for value in asdict(fingerprint).values())):
@@ -75,6 +89,7 @@ def parseMemoryFile(name: str, raw: str) -> Memory | None:
         applicability=metadata.get("applicability", ""), trust=cast(Any, trust),
         evidence=evidence, fingerprints=fingerprints, parents=parents, revision=revision,
         schemaVersion=schema_version,
+        constraints=constraints, verification=verification, originTasks=origin_tasks,
     )
 
 
@@ -106,5 +121,7 @@ def serializeMemory(memory: Memory) -> str:
                   "metadata: " + json.dumps({"applicability": memory.applicability,
                       "evidence": [asdict(item) for item in memory.evidence],
                       "fingerprints": [asdict(item) for item in memory.fingerprints],
+                      "constraints": [asdict(item) for item in memory.constraints],
+                      "verification": memory.verification, "originTasks": memory.originTasks,
                       "parents": memory.parents}, ensure_ascii=False, separators=(",", ":"))))
     return "---\n" + "\n".join(lines) + "\n---\n" + memory.text.strip() + "\n"
