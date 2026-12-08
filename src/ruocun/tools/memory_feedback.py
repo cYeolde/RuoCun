@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from ..memory.policy import memoryViews
 from ..memory.store import MemoryStore
 from ..memory.validate import hashMemorySource, validateMemory
+from ..platform.file_contract import AtomicFileError
 from .schema import objectSchema
 from .types import Tool, ToolContext
 
@@ -67,7 +69,16 @@ def makeMemoryFeedbackTool(store: MemoryStore) -> Tool:
         if ctx.memoryChanged:
             ctx.memoryChanged()
         stage = await store.learningState(entry)
-        return f"已记录 {event}；经验状态={stage}。晋级需采用记录及两个不同后续任务的指定检查通过，不以召回或模型自述晋级。"
+        candidate = None
+        draft_error = ""
+        if stage == "validated":
+            from ..skills.evolution import offerExperience
+            try:
+                candidate = await offerExperience(store, entry)
+            except (OSError, sqlite3.Error, AtomicFileError):
+                draft_error = " 经验事件已记录；技能草稿存储未确认，请核对候选库；本步骤没有发布技能。"
+        draft = f" 技能候选={candidate}；待独立验收，尚未发布。" if candidate else ""
+        return f"已记录 {event}；经验状态={stage}。晋级需采用记录及两个不同后续任务的指定检查通过，不以召回或模型自述晋级。{draft}{draft_error}"
 
     return Tool(name="MemoryFeedback", description="登记经验采用/不适用；verify 根据本轮真实工具回执和源码快照判断通过、失败或未验证。",
                 capability="plan", persistentEffect=True, handler=feedback, schema=objectSchema({

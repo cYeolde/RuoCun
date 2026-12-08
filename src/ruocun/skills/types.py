@@ -15,3 +15,9 @@ class Skill(TypedDict, total=False):
     body: str
     dir: str
     file: str
+    version: str
+    sourceHash: str
+    resources: dict[str, str]
+    requiredTools: list[str]
+    activated: bool
+    managed: dict[str, str]

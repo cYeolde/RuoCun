@@ -129,8 +129,8 @@ def test_startup_and_discovery_candidates_respect_d09_and_s03(tmp_path, monkeypa
     discovery = SkillDiscovery(cwd, disk_enabled=True)
     active = asyncio.run(loadRuntimeSkills(cwd, user_root, compatibility, discovery=discovery))
     assert [skill["name"] for skill in active if skill["name"] in {"startup", "pending"}] == ["startup"]
-    _put(nested / ".ruocun" / "skills", "nested", fields="paths: *.rs\n", body="deep")
-    _put(nested.parent / ".ruocun" / "skills", "nested", fields="paths: *.rs\n", body="shallow")
+    _put(nested / ".ruocun" / "skills", "nested", fields="paths: **/*.rs\n", body="deep")
+    _put(nested.parent / ".ruocun" / "skills", "nested", fields="paths: **/*.rs\n", body="shallow")
     _put(nested / ".ruocun" / "skills", "disabled")
     _put(nested.parent / ".dao" / "skills", "unregistered")
     _put(declared, "legacy")
@@ -150,15 +150,18 @@ def test_startup_and_discovery_candidates_respect_d09_and_s03(tmp_path, monkeypa
     assert [skill["name"] for skill in unreadable.activated] == ["pending"]
     candidate = _prepare(discovery, [path], active, {"disabled"})
     assert active == before
-    assert [skill["name"] for skill in candidate.discovered] == ["nested"]
-    assert candidate.discovered[0]["body"] == "shallow"
+    assert not candidate.discovered
+    assert [skill["name"] for skill in candidate.pending] == ["nested"]
+    assert candidate.pending[0]["body"] == "shallow"
     assert [skill["name"] for skill in candidate.activated] == ["pending"]
-    assert "动态发现" in candidate.catalog_messages[0] and "条件" in candidate.catalog_messages[1]
+    assert "条件" in candidate.catalog_messages[0]
     # 放弃提案后仍能重新发现；只在确认后发布目录缓存和活列表。
     assert _prepare(discovery, [path], active, {"disabled"}) == candidate
     discovery.confirm(candidate, active)
-    assert [skill["name"] for skill in active[len(before):]] == ["nested", "pending"]
+    assert [skill["name"] for skill in active[len(before):]] == ["pending"]
     assert not _prepare(discovery, [path], active, {"disabled"}).activated
+    rust = _prepare(discovery, [str(nested / "new.rs")], active, {"disabled"})
+    assert [skill["name"] for skill in rust.activated] == ["nested"]
     off = SkillDiscovery(cwd, disk_enabled=False)
     core = asyncio.run(loadRuntimeSkills(cwd, user_root, compatibility, discovery=off))
     assert core and all(not skill["dir"] for skill in core)

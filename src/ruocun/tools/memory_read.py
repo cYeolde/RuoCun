@@ -40,7 +40,7 @@ def makeMemoryReadTool(store: MemoryStore) -> Tool:
             view = hits[0]
             item = view.entry.memory
             stats = await store.statistics(view.entry)
-            output = (f"[{view.entry.scope}/{item.name} · rev={item.revision} · {view.verdict} · {item.trust} · {view.stage}]\n"
+            output = (f"[{view.entry.scope}/{item.name} · rev={item.revision} · digest={view.entry.contentDigest} · {view.verdict} · {item.trust} · {view.stage}]\n"
                       f"适用条件: {item.applicability or '未声明，使用前核对'}\n"
                       f"来源: {item.source or '未绑定文件'}\n"
                       f"近{store.eventRetentionDays}天本经验版本的历史统计（不是当前源码通过保证）：\n"

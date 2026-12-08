@@ -122,7 +122,8 @@ from ..session.runtime import verify_controlled_runtime, verify_official_archive
 from ..session.session import Session
 from ..skills.control import SkillControls
 from ..skills.convert import makeSkillAdapter
-from ..skills.discover import DiscoveryCandidate, SkillDiscovery
+from ..skills.discover import SkillDiscovery
+from ..skills.evolution import EvolutionStore
 from ..skills.install import InstallScope
 from ..skills.runtime import SKILLS_HEADER, loadInstalledSkills, loadRuntimeSkills
 from ..skills.skill_audit import createSkillAuditSink
@@ -136,6 +137,7 @@ from ..tools.memory_feedback import makeMemoryFeedbackTool
 from ..tools.memory_read import makeMemoryReadTool
 from ..tools.memory_write import makeMemoryWriteTool
 from ..tools.registry import ToolRegistry
+from ..tools.skill_evolve import makeSkillEvolutionTool
 from ..tools.skill_install import makeSkillInstallTool
 from ..tools.tool_batch import BatchCall
 from ..tools.tools_for_mode import apiToolsForMode
@@ -573,6 +575,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     registry.register(makeMemoryReadTool(memory_store))
     registry.register(makeMemoryWriteTool(memory_store))
     registry.register(makeMemoryFeedbackTool(memory_store))
+    if not args.no_memory and not args.no_skills and not args.eval:
+        registry.register(makeSkillEvolutionTool(memory_store))
     if args.no_memory:
         registry.unregisterByPrefix("Memory")
     registry.register(makeArchiveReadTool())
@@ -585,7 +589,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     skill_discovery = SkillDiscovery(cwd, disk_enabled=not no_disk_skills)
     agent_definitions = await loadAgentDefinitions(cwd, user_root, extension_sources, env=env, disabled=no_disk_skills)
     skills = await loadRuntimeSkills(cwd, user_root, extension_sources, disabled=args.no_skills,
-                                     controls=skill_controls, discovery=skill_discovery)
+                                     controls=skill_controls, discovery=skill_discovery,
+                                     managed=await EvolutionStore(memory_store).activeSkills() if not no_disk_skills else ())
     disabled_skills = frozenset(skill_controls.disabled)  # 当前进程仍使用启动时记录的开关值。
     # 用户可手工创建配置根目录，用量数据写入程序管理的独立子目录。
     skill_state_root = user_root / "skill-state"
@@ -638,8 +643,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                "进程取消请求与终态确认分开；其它扩展仅使用已注册工具及当前可见命令。"
                "工具按分层权限与有效模式裁决；plan限制普通文件写入和命令执行，记忆按其工具权限；auto分类失败转人工确认。"
                "若存当前在Windows上不提供OS沙箱；macOS/Linux可选启用Shell沙箱，默认关闭，网络默认允许；实际限制按配置。请求的沙箱不可用时拒绝执行。"
-               "支持静态Skills、文件访问发现、本地/Git安装、按需正文适配和上下文压缩。"
-               "MemoryRead/MemoryWrite按需读写原生分域记忆；启动注入可关闭，维护不会改写本进程已选择的记忆前缀。"
+               "Skills按目录、正文和资源渐进披露，加载前核对版本及依赖，外部正文保留原文并作确定性映射。"
+               "SkillEvolution只提出未发布候选；独立worker验收后才能发布或回滚，不由模型自报通过。"
+               "MemoryRead/MemoryWrite按需读写分域记忆；采用技术经验时先登记MemoryFeedback adopted，再用实际检查ID verify。"
+               "启动注入可关闭，记忆变更在安全边界刷新当前视图，原始归档保留。"
                "摘要失败保留原上下文并停止本轮。其它未列工具只能通过当前文字交互请求用户决定。")
         if terminal_session and getLang() == "zh":
             text += ("\n\n中文终端思考语言：除非用户明确指定思考语言，推理正文始终使用简体中文。"
@@ -1194,6 +1201,26 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     ctx.memoryChanged = memory_changed_notice
     ctx.memoryEvidence = memory_evidence
     ctx.memoryStore = memory_store
+    ctx.availableToolNames = lambda: {entry["function"]["name"] for entry in registry.toApiTools(hideUnactivatedDeferred=True)
+                                     if registry.isMcpVisible(entry["function"]["name"])}
+
+    async def reconcile_skills(paths: tuple[str, ...] = (), scopes: tuple[str, ...] = (),
+                               cancelled: Callable[[], bool] = lambda: False) -> None:
+        if no_disk_skills or cancelled():
+            return
+        incoming = await EvolutionStore(memory_store).activeSkills()
+        # Root/user directories must also notice files added outside SkillInstall.
+        for scope in tuple(dict.fromkeys((*scopes, "user", "project"))):
+            native = cwd / ".ruocun" if scope == "project" else user_root
+            incoming.extend(await loadInstalledSkills(native / "skills", skills, disabled_skills))
+        candidate = await skill_discovery.prepare(paths, skills, disabled=disabled_skills,
+                                                  incoming=incoming, reconcileManaged=True)
+        if cancelled():
+            return
+        if candidate.catalog_messages:
+            await conversation.replace_context(session, [*session.messages, *(
+                {"role": "system", "content": text} for text in candidate.catalog_messages)], reset_prompt=False)
+        skill_discovery.confirm(candidate, skills)
 
     async def challenge(kind: str) -> str | None:
         if compat.resolve_env("REFLECT", env) == "0":
@@ -1259,7 +1286,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 skill = findUserInvocableSkill(skills, name)
                 if skill is None:
                     return None
-                body = skill["body"]
+                if skill.get("managed"):
+                    return (f"用户明确请求使用 Skill {skill['name']}，参数：{argument}。"
+                            "请先用 Skill 加载并核对当前有效的已发布版本，再处理任务；旧版正文不作为本次执行依据。")
+                if skill.get("file") and skill.get("resources"):
+                    from ..skills.package import bundleSnapshot
+                    try:
+                        changed = bundleSnapshot(Path(skill["file"])) != skill["resources"]
+                    except (OSError, ValueError):
+                        changed = True
+                    if changed:
+                        return (f"用户请求流程 {skill['name']}，参数：{argument}。技能文件已变化，"
+                                "请等待安全边界目录刷新后读取有效版本；不得按旧缓存执行。")
+                body = (f"[用户明确调用 Skill: {skill['name']} · version={skill.get('version', 'bundled')}]\n"
+                        f"资源目录：{skill.get('dir', '')}\n用户参数：{argument}\n{skill['body']}")
             else:
                 return None
         return body if isinstance(content, str) else [
@@ -1697,6 +1737,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         def api_tools() -> list[dict[str, Any]]:
             return apiToolsForMode(registry, "plan" if permissions.getMode() == "plan" else "normal", ctx.lang)
 
+        ctx.availableToolNames = lambda: {entry["function"]["name"] for entry in api_tools()}
+
         permission_commands = asyncio.Lock()
 
         async def cycle_mode() -> str:
@@ -1961,9 +2003,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             def skill_loaded(name: str) -> None:
                 if usage_writable:
                     used_skills.append(name)
-                skill_audit.loaded(current_input_id, conversation.redact(name))
 
             ctx.recordSkillUse = None if args.no_skills else skill_loaded
+            ctx.recordSkillVersion = None if args.no_skills else lambda metadata: skill_audit.loaded(
+                current_input_id, conversation.redact(metadata["name"]), metadata)
 
             async def flush_skill_usage() -> None:
                 nonlocal skill_usage, usage_writable
@@ -1981,37 +2024,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             async def publish_skills() -> None:
                 assert scheduler is not None
                 await flush_skill_usage()
-                if not (accessed or installed_scopes) or signal_event.is_set() or not scheduler.is_current(generation):
-                    return
-                paths = tuple(dict.fromkeys(accessed))
-                accessed.clear()
-                scopes = tuple(dict.fromkeys(installed_scopes))
-                installed_scopes.clear()
-                try:
-                    candidate = await skill_discovery.prepare(paths, skills, disabled=disabled_skills)
-                except OSError:
-                    candidate = DiscoveryCandidate()  # 后续发现失败时仍保留已确认的安装或文件结果。
-                available = [*skills, *candidate.discovered, *candidate.activated]
-                installed = []
-                catalog_texts = list(candidate.catalog_messages)
-                for scope in scopes:
-                    native = cwd / ".ruocun" if scope == "project" else user_root.parent.resolve() / user_root.name
-                    fresh = await loadInstalledSkills(native / "skills", available, disabled_skills)
-                    available.extend(fresh)
-                    installed.extend(fresh)
-                    if lines := skillCatalogLines(fresh):
-                        header = ("\n# Skills added to this session\n"
-                                  "For a matching task, load its procedure with Skill before acting.\n" if ctx.lang == "en" else
-                                  "\n# 本轮可用的新增 Skill\n匹配当前任务时，用 Skill 读取完整流程再执行。\n")
-                        catalog_texts.append(header + lines)
                 if signal_event.is_set() or not scheduler.is_current(generation):
                     return
-                if catalog_texts:
-                    catalog = [{"role": "system", "content": text} for text in catalog_texts]
-                    await conversation.replace_context(session, [*session.messages, *catalog], reset_prompt=False)
-                # 保存期间即使收到暂停，也须发布已确认工作目录对应的同一候选。
-                skill_discovery.confirm(candidate, skills)
-                skills.extend(installed)
+                paths = tuple(dict.fromkeys(accessed))
+                scopes = tuple(dict.fromkeys(installed_scopes))
+                await reconcile_skills(paths, scopes, lambda: signal_event.is_set() or not current_scheduler.is_current(generation))
+                accessed.clear()
+                installed_scopes.clear()
 
             async def switch_recovery_account(name: str) -> bool:
                 return await switch_account(name, current_turn=lambda: current_scheduler.is_current(generation))
@@ -2020,6 +2039,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 nonlocal memory_changed, memory_text, startup_snapshot
                 await boundary()
                 await reflector.drain()
+                await reconcile_skills(cancelled=lambda: signal_event.is_set() or not current_scheduler.is_current(generation))
                 if memory_changed:
                     startup_snapshot = await buildStartupMemorySnapshot(memory_store)
                     memory_text = startup_snapshot.text
@@ -2668,6 +2688,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         await conversation.save(session)
                 return True, 0
             if name == "skills":
+                if args_text == ["refresh"]:
+                    await pause_settled()
+                    await reconcile_skills()
+                    output("技能目录已按版本刷新；已接收输入仍保留原先展开的正文。")
+                    return True, 0
                 if not args_text and broker is not None:
                     await pause_settled()
                     result = await broker.pick_skills(skill_controls)

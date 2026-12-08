@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from ..tools.glob import globToRegExp, walkFiles
 from .bundled import BUNDLED_SKILLS
 from .control import SkillControls, readDisabledNames
 from .discover import SkillDiscovery
+from .package import skillVersion
 from .skills import loadSkills
 from .types import Skill
 
@@ -48,7 +51,7 @@ def _startupVisible(skills: list[Skill], cwd: Path, *, retain_unmatched: bool = 
             visible.append(skill)
         elif skill["name"] in matched:
             preActivated = skill.copy()
-            preActivated.pop("paths", None)
+            preActivated["activated"] = True
             visible.append(preActivated)
         elif retain_unmatched:
             visible.append(skill)
@@ -64,6 +67,7 @@ async def loadRuntimeSkills(
     sourceStates: dict[str, str] | None = None,
     controls: SkillControls | None = None,
     discovery: SkillDiscovery | None = None,
+    managed: Sequence[Skill] = (),
 ) -> list[Skill]:
     """加载启动时可见的技能，并装配会话内的路径发现器。"""
     if disabled:
@@ -109,13 +113,16 @@ async def loadRuntimeSkills(
                 or bundled["name"] in disabledNames):
             continue
         skill: Skill = {"name": bundled["name"], "description": bundled["description"],
-                        "body": bundled["body"], "dir": "", "slug": bundled["name"]}
+                        "body": bundled["body"], "dir": "", "slug": bundled["name"], "version": skillVersion(bundled["body"])}
         if bundled.get("modelInvokable") is False:
             skill["modelInvokable"] = False
         if bundled.get("userInvocable") is False:
             skill["userInvocable"] = False
         core.append(skill)
-    visible = [*core, *(skill for skill in disk if skill["name"] not in disabledNames)]
+    visible = [*core, *(skill for skill in disk if skill["name"] not in disabledNames),
+               *(skill for skill in managed if skill["name"] not in diskNames and skill["name"] not in disabledNames)]
+    if only := os.environ.get("RUOCUN_SKILL_EVAL_ONLY"):
+        visible = [skill for skill in visible if skill["name"] == only]
     result = await asyncio.to_thread(_startupVisible, visible, cwd, retain_unmatched=discovery is not None)
     if discovery is not None:
         result = discovery.initConditionalPool(result)
@@ -151,4 +158,4 @@ async def loadInstalledSkills(directory: Path, active: list[Skill], disabled: Ab
         return []
     known = {skill["name"].lower() for skill in active}
     return [skill for skill in installed if skill["name"].lower() not in known
-            and skill["name"] not in disabled and not skill.get("paths")]
+            and skill["name"] not in disabled]

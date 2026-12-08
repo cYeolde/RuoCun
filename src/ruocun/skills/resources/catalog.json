@@ -46,5 +46,11 @@
     "description": "用户想把当前项目的构建、启动或测试方式保存为可反复调用的技能时使用。",
     "core": true,
     "body_sha256": "cccfbab6ab2ff1a70836d677c9fabc900089348fb29ecf52242935038a4ed9e6"
+  },
+  {
+    "name": "evolve-project-skill",
+    "description": "从已复验项目经验提出 Skill 生成、流程修订或改进方法本身的版本候选时使用。",
+    "core": true,
+    "body_sha256": "0136765a2f06849ccf37a67508b0dcf5c1ad95c1e4f212a1fb3f1eaaaf508a25"
   }
 ]

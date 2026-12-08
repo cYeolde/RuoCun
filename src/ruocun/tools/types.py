@@ -63,6 +63,8 @@ class ToolContext:
     todos: list[dict[str, str]] = field(default_factory=list)
     skills: list[Skill] = field(default_factory=list)
     recordSkillUse: Callable[[str], None] | None = None
+    recordSkillVersion: Callable[[dict[str, Any]], None] | None = None
+    availableToolNames: Callable[[], set[str]] | None = None
     adaptSkill: Callable[[str], Awaitable[str]] | None = None
     setMode: Callable[[Literal["normal", "plan"]], None] | None = None
     askChoice: ChoicePrompt | None = None

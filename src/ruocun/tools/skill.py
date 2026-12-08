@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..skills.package import bundleSnapshot, digest, skillVersion
 from .schema import objectSchema
 from .types import Tool, ToolContext
 
@@ -35,13 +36,37 @@ async def _skill(args: dict[str, Any], ctx: ToolContext) -> str:
     if skill is None:
         available = ", ".join(item["name"] for item in model_skills) or "(无)"
         return f"未找到 skill「{args['name']}」。可用:{available}。"
+    if skill.get("file") and skill.get("resources"):
+        from pathlib import Path
+        try:
+            if bundleSnapshot(Path(skill["file"])) != skill["resources"]:
+                return "技能正文或资源版本已变化；等待安全边界刷新目录，再重新调用 Skill。旧版本未执行。"
+        except (OSError, ValueError):
+            return "技能包已移除或不能校验，未加载。"
+    if skill.get("managed"):
+        from ..skills.evolution import EvolutionStore
+        if ctx.memoryStore is None:
+            return "受控技能缺少当前项目经验库，未加载。"
+        active_versions = await EvolutionStore(ctx.memoryStore).activeSkills()
+        if not any(item.get("managed") == skill["managed"] and item.get("version") == skill.get("version") for item in active_versions):
+            return "该技能已撤回、来源失效或发布代次变化，未加载；请刷新目录。"
+    missing = set(skill.get("requiredTools", [])) - (ctx.availableToolNames() if ctx.availableToolNames else set())
+    if missing:
+        return "技能依赖尚不可用：" + ", ".join(sorted(missing)) + "。先连接／发现实际工具；Skill 不提供额外权限。"
     if ctx.recordSkillUse:
         ctx.recordSkillUse(skill["name"])
     text = await ctx.adaptSkill(skill["body"]) if ctx.adaptSkill else skill["body"]
+    version = skill.get("version") or skillVersion(skill["body"])
+    adaptation = digest({"original": version, "text": text})
+    if ctx.recordSkillVersion:
+        ctx.recordSkillVersion({"name": skill["name"], "version": version, "adapted": adaptation,
+                                "tool_catalog": digest(sorted(ctx.availableToolNames() if ctx.availableToolNames else [])),
+                                "resources": skill.get("resources", {}), "managed": skill.get("managed", {}),
+                                "source": skill.get("file", "bundled")})
     location = (f"(目录:{skill['dir']},正文中引用的相对资源以此为根)\n"
                 if skill.get("dir") else "")
     argsNote = f"\n(用户参数:{args['args']})\n" if args.get("args") else ""
-    return f"# Skill: {skill['name']}\n{location}\n{argsNote}{text}{_FOLLOW}{_CAPABILITY_NOTE}"
+    return f"# Skill: {skill['name']}\n版本:{version}\n适配版本:{adaptation}\n{location}\n{argsNote}{text}{_FOLLOW}{_CAPABILITY_NOTE}"
 
 
 skillTool = Tool(

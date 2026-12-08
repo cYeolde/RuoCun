@@ -63,6 +63,8 @@ MemoryFeedback 的 adopted 与 verify 分开。verify 只接受当前回合的�
 
 检查来自运行工具的真实回执，但退出码与日志仍不是独立验收器，不保证断言充分或涵盖未观察依赖。更强效果验证继续使用工作区外 verifier 的 Memory A/B 入口，不让模型自评给自己晋级。
 
+本轮已接入 Skill 自进化：MemoryFeedback 对达到 validated 且源码匹配的项目技术经验自动准备未发布草稿；独立 worker 再比较无技能／旧版／候选版，合格才发布技能。Memory 的晋级不充当 Skill 的独立验收。经验修订、隔离、忘记或代码不匹配时，派生受控技能退出自动使用；历史包保留供审计。详见 [Skill 工程说明](SKILL-EVOLUTION.md)。
+
 ## 保存多久，忘记后会怎样
 
 - 普通已结束会话默认以 30 天为清理门槛，活跃所有者、依赖和来源保护优先；存在有效 Memory 引用或仍保留的验证事件时，源会话不能提前清理。实际清理依然由程序触发，不是定时到点删除。
@@ -122,7 +124,7 @@ PYTHONPATH=src python tools/eval_memory.py cases.json --output results/memory-ab
 - [Codex 本地记忆](https://learn.chatgpt.com/docs/customization/memories)与[开源管线](https://github.com/openai/codex/blob/main/codex-rs/memories/README.md)：参考按会话提炼、统一整理、后台作业协调、来源材料与整理结果分层。运行时仍复用若存原有反思检查点和发布边界；不是照搬其目录或参数。
 - [Anthropic Agent 评测](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)：参考隔离环境、最终产物验收、优先确定性检查与独立人工校准。
 - 针对若存实际发现的问题设计了统一过滤、项目身份、双版本检查、多文件证据、独立事件统计、来源会话保护及忘记传播；这些是本项目的工程实现，不能说成 Claude/Codex 官方都采用的具体方案。
-- 本轮将“文字反馈影响后续决策”的思路与 [Reflexion](https://proceedings.neurips.cc/paper_files/paper/2023/hash/1b44b878bb782e6954cd888628510e90-Abstract-Conference.html)联系；整周期版本比较、保守约束语法和两任务复验门槛是自身设计取舍，不声称论文规定这些参数。[DGM](https://sakana.ai/dgm/)作为边界参照：其探索修改 Agent 自身代码并评测新版本；本项目当前学习规则与评测器固定，因此称“受控经验自改进”，不声称完整 RSI。
+- 本轮将“文字反馈影响后续决策”的思路与 [Reflexion](https://proceedings.neurips.cc/paper_files/paper/2023/hash/1b44b878bb782e6954cd888628510e90-Abstract-Conference.html)联系；整周期版本比较、保守约束语法和两任务复验门槛是自身设计取舍，不声称论文规定这些参数。[DGM](https://sakana.ai/dgm/)作为边界参照：其探索修改 Agent 自身代码并评测新版本。本项目已接入技能候选、独立验收与版本回退，固定学习和评测规则下提供技能层递归接口，尚不声称完整 RSI 或实测递归收益。
 
 面试重点不是“用了谁的 Memory”，而是能解释：为什么这样分范围，哪种证据允许发布，什么时候经验会失效，删除如何传播，以及怎样证明它实际改善了任务结果。
 

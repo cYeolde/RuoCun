@@ -9,6 +9,7 @@ import asyncio
 import re
 from pathlib import Path
 
+from .package import MAX_FILE_BYTES, bundleSnapshot, skillVersion
 from .types import Skill
 
 
@@ -38,7 +39,8 @@ def skillCatalogLines(skills: list[Skill]) -> str:
         detail = (skill["description"] + trigger).encode("utf-16-le", errors="surrogatepass")
         # 按 UTF-16 单元折叠描述，保持与既有提示预算算法一致。
         detailText = detail[:440].decode("utf-16-le", errors="surrogatepass")
-        lines.append(f"- {name}{call}:{detailText}")
+        version = f" [v={skill['version'][:12]}]" if skill.get("version") else ""
+        lines.append(f"- {name}{call}{version}:{detailText}")
     return "\n".join(lines)
 
 
@@ -68,6 +70,8 @@ def _parse(fallbackName: str, directory: str, raw: str) -> Skill | None:
                     flags["paths"] = [item for item in paths if item]
                 else:
                     flags.pop("paths", None)
+            elif key == "requires-tools":
+                flags["requiredTools"] = [item.strip(" \"'") for item in value.strip("[]").split(",") if item.strip()]
             elif key in ("disable-model-invocation", "disable_model_invocation"):
                 if _truthy(value):
                     flags["modelInvokable"] = False
@@ -110,12 +114,21 @@ def _loadFrom(baseDir: str | Path, allowed_roots: tuple[Path, ...] | None = None
                     continue
                 if not any(file.is_relative_to(root) for root in allowed_roots):
                     continue
-            raw = file.read_bytes().decode("utf-8", errors="replace")
-        except (OSError, RuntimeError):
+            hashes = bundleSnapshot(file)
+            with file.open("rb") as stream:
+                raw = stream.read(MAX_FILE_BYTES + 1).decode("utf-8", errors="strict")
+            # Body and observed version must describe the same read.
+            import hashlib
+            if hashlib.sha256(raw.encode()).hexdigest() != hashes["SKILL.md"]:
+                continue
+        except (OSError, RuntimeError, ValueError, UnicodeError):
             continue
         skill = _parse(slug, str(resourceDir), raw)
         if skill:
             skill["file"] = str(file)
+            skill["resources"] = hashes
+            skill["sourceHash"] = hashes["SKILL.md"]
+            skill["version"] = skillVersion(raw, hashes)
             result.append(skill)
     return result
 

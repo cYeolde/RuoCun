@@ -43,7 +43,7 @@
 
 [第 17 章 · 经验生成](chapters/17-experience-learning.md)：已补分析到发布的版本基线、关键约束结构化及后续任务复验晋级；保留七道原题与完整回答，解释和第 16 章的闭环及 RSI 的表述边界。
 
-[第 18 章 · Skills](chapters/18-skills.md)：目录与正文分开进入上下文，流程由模型选择、具体动作仍由工具执行；保留七道原题，解释同名覆盖、调用开关与动态发布时序，并标出缓存刷新和 paths 条件入口不一致的缺口。
+[第 18 章 · Skills](chapters/18-skills.md)：已修正文刷新及 paths 入口，打通已复验 Memory → Skill 候选 → 三组独立验收 → 版本发布／回滚；七道原题及口述已更新。配置、门槛与运行边界见 [Skill 自进化工程说明](SKILL-EVOLUTION.md)。
 
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 

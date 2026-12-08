@@ -320,7 +320,9 @@ def prepareAgentRun(
             skill = next((skill for skill in parent_ctx.skills
                           if skill_name in (skill.get("name"), skill.get("slug"))), None)
             if skill is not None and "body" in skill:
-                child.messages.append({"role": "system", "content": f"[预加载技能: {skill.get('name', skill_name)}]\n{skill['body']}"})
+                child.messages.append({"role": "system", "content":
+                    f"[要求加载技能: {skill.get('name', skill_name)} · version={skill.get('version', 'bundled')}]\n"
+                    "执行前调用 Skill 获取并校验当前已公布正文；预加载声明不代替版本、来源和工具依赖检查。"})
     else:
         child.messages = copy.deepcopy(initial_messages)
     permit = permissions.forAgent(working, child, mode)
@@ -330,6 +332,9 @@ def prepareAgentRun(
                         readFiles=set(), readMeta={}, pendingUnverifiedWrites=set(), todoWriteRequired=None,
                         currentImageData=None, todos=[], skills=copy.deepcopy(parent_ctx.skills),
                         adaptSkill=None, onFileAccessed=None, onSkillsInstalled=None, notifyUser=None,
+                        recordSkillVersion=None, availableToolNames=lambda: {
+                            item["function"]["name"] for item in child_registry.toApiTools(hideUnactivatedDeferred=True)
+                            if child_registry.isMcpVisible(item["function"]["name"])},
                         toolHooks=None, agentHookRuntime=None, agentMcpRuntime=None,
                         subagentDepth=parent_ctx.subagentDepth + 1, runAgent=None, forkToolSnapshot=None,
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,

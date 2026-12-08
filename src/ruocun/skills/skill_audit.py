@@ -7,7 +7,7 @@ import os
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Literal, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 from ..config.compat import resolve_env
 
@@ -17,6 +17,12 @@ class SkillTraceEvent(TypedDict):
     inputId: str
     ts: int
     name: str
+    version: NotRequired[str]
+    adapted: NotRequired[str]
+    resources: NotRequired[dict[str, str]]
+    managed: NotRequired[dict[str, str]]
+    source: NotRequired[str]
+    tool_catalog: NotRequired[str]
 
 
 class SkillStat(TypedDict):
@@ -26,11 +32,11 @@ class SkillStat(TypedDict):
 
 
 class SkillAuditSink(Protocol):
-    def loaded(self, input_id: str, name: str) -> None: ...
+    def loaded(self, input_id: str, name: str, metadata: dict[str, Any] | None = None) -> None: ...
 
 
 class _Noop:
-    def loaded(self, input_id: str, name: str) -> None:
+    def loaded(self, input_id: str, name: str, metadata: dict[str, Any] | None = None) -> None:
         pass
 
 
@@ -42,10 +48,14 @@ class _Sink:
         except OSError:
             pass
 
-    def loaded(self, input_id: str, name: str) -> None:
+    def loaded(self, input_id: str, name: str, metadata: dict[str, Any] | None = None) -> None:
         event: SkillTraceEvent = {
             "kind": "loaded", "inputId": input_id, "ts": time.time_ns() // 1_000_000, "name": name,
         }
+        if metadata:
+            for key in ("version", "adapted", "resources", "managed", "source", "tool_catalog"):
+                if key in metadata:
+                    event[key] = metadata[key]
         try:
             with self.file.open("a", encoding="utf-8", errors="backslashreplace", newline="\n") as trace:
                 trace.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
