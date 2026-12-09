@@ -405,6 +405,8 @@ class Conversation:
                                         resume=False, archive_import=imported)
         child._known_secrets.update(self._known_secrets)
         try:
+            from .task_budget import inheritTaskBudget
+            await asyncio.to_thread(inheritTaskBudget, self.directory, directory / branch_id, cwd)
             # 以持久引用保留原附件身份。
             # 清理时按附件归属保护这些路径，其中也可能包含父会话目录。
             for file, digest in imported.attachments.items():

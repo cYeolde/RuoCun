@@ -214,6 +214,13 @@ class EvolutionStore:
         suite = self.get("suite", report["suite"])
         from .evaluation import acceptance, frozenValid
         eligible, _ = acceptance(report["trials"], suite, hasBaseline=bool(candidate["base"]))
+        if suite.get("evaluation_schema") == 2:
+            if not report.get("development_gate") or not report.get("holdout_receipt"):
+                raise ToolRejected("开发门槛未通过或缺少独立留出验收。")
+            proof = self.get("holdout-result", report.get("holdout_receipt") or "")
+            if (not report.get("development_gate") or proof.get("candidate") != candidateId
+                    or proof.get("suite") != digest(suite) or proof.get("trials") != digest(report["trials"])):
+                raise ToolRejected("缺少开发门槛与独立留出验收绑定证据。")
         self.packageFiles(candidate["version"])
         if (report.get("candidate") != candidateId or not report.get("accepted") or not eligible
                 or report.get("suite_digest") != digest(suite) or not frozenValid(suite)

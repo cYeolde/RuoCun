@@ -480,6 +480,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         # 先绑定父环境和默认值。项目 .env 只补空缺，受管层位置优先。
         env["ProgramData"] = env.get("PROGRAMDATA", "C:/ProgramData")
     env_file.applyDotenv(cwd / ".env", env)
+    # A project .env cannot turn off or replace its operator-owned shared task budget.
+    from ..session.task_budget import CONFIG_ENV, TaskBudget
+    if os.environ.get(CONFIG_ENV):
+        env[CONFIG_ENV] = os.environ[CONFIG_ENV]
+        await asyncio.to_thread(TaskBudget, Path(env[CONFIG_ENV]), cwd)
+    else:
+        env.pop(CONFIG_ENV, None)
     extension_sources = compat.DEFAULT_COMPATIBILITY
     try:
         profile_config = profiles_store.loadProfiles(config_file)
@@ -687,6 +694,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         sessions_root / selected, selected, cwd, runtime, session, account["key"],
         resume=args.resume is not None,
     )
+    from ..session.task_budget import bindTaskBudget
+    try:
+        await asyncio.to_thread(bindTaskBudget, sessions_root / selected, env, cwd)
+    except BaseException:
+        await conversation.close()
+        raise
     skill_audit = createSkillAuditSink(sessions_root / selected, env)
     memory_audit = createMemoryAuditSink(sessions_root / selected, env, redact=conversation.redact)
     memory_audit.recalled(**recall_counts)
@@ -1560,7 +1573,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             ask, interactive=interactive, env=env, executionEnv=env, yolo=args.yolo,
             approvalPrompt=modal_approval if broker is not None or managed_deck else None,
             projectTrusted=onboarding_trust,
-            readOnlyRoots=[user_root / "skills", user_root / "plugins", user_root / "hook-control"],
+            readOnlyRoots=[user_root / "skills", user_root / "plugins", user_root / "hook-control"]
+            + ([Path(env[CONFIG_ENV]), Path(env[CONFIG_ENV]).resolve().parent / "task-budgets"] if env.get(CONFIG_ENV) else []),
         )
         if long_task:
             permissions.setGoalMode(True)
@@ -2146,6 +2160,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 output(f"[已保存 · revision {conversation.revision}]")
             if result.status in {"context_limit", "outcome_unknown"}:
                 exit_code = 75 if result.status == "context_limit" else 74
+            elif result.status == "budget_limit":
+                exit_code = 76
             if exit_code and broker is not None:
                 await broker.close()
             if exit_code and managed_deck:

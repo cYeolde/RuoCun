@@ -490,10 +490,22 @@ class ContextManager:
         policy = "达到预算硬停" if self.budget_hard else "默认提醒不停"
         ratio = self.session.cacheHitRatio()
         cache_ratio = f"{ratio * 100:.1f}%" if ratio is not None else "未知（含未确认用量）"
-        return (f"累计token（可能含历史）:输入 {usage['promptTokens']} tok(cache 命中 {usage['cacheHitTokens']},"
+        report = (f"累计token（可能含历史）:输入 {usage['promptTokens']} tok(cache 命中 {usage['cacheHitTokens']},"
                 f"命中率 {cache_ratio})· 输出 {usage['completionTokens']} tok\n"
                 f"本次进程费用:约 {formatCNY(self.session.costCNY())}（历史费用不完整；未知缓存输入按未命中价估计）\n"
                 f"本次进程预算:{budget} · {policy} · 主轮数上限 {turns}")
+        from ..session.task_budget import CONFIG_ENV, TaskBudget
+        if self.env.get(CONFIG_ENV):
+            from pathlib import Path
+            ledger = TaskBudget(Path(self.env[CONFIG_ENV])).status()
+            pending = sum(row["status"] in {"pending", "unknown"} for row in ledger["requests"])
+            blocked = any(row["status"] == "unknown" for row in ledger["requests"])
+            remaining = max(0, ledger["maximum_micro_cny"] - ledger["settled_micro_cny"] - ledger["held_micro_cny"])
+            report += (f"\n共享任务预算[{ledger['task_id']}／{ledger['price_version']}]:"
+                       f"已结算 ¥{ledger['settled_micro_cny']/1e6:.6f} · 预留 ¥{ledger['held_micro_cny']/1e6:.6f}"
+                       f" · 可预留 ¥{0 if blocked else remaining/1e6:.6f} · 在途／未确认 {pending} 笔"
+                       + (" · 已暂停新增请求" if blocked else ""))
+        return report
 
     def _contextReport(self) -> str:
         used = self.session.lastPromptTokens or 0

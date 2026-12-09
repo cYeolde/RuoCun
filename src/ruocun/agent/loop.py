@@ -28,6 +28,7 @@ from ..obs.backend import getObsMeta
 from ..session.cache_audit import cachePrefixFingerprint, cacheWireFields
 from ..session.messages import flushReadImages
 from ..session.session import Session
+from ..session.task_budget import TaskBudgetError, TaskBudgetUnknown
 from ..tools.execute import Registry
 from ..tools.registry import ToolRegistry
 from ..tools.tool_batch import (
@@ -348,6 +349,12 @@ async def run_turn(
                     pass  # 观测失败时，模型结果和工具派发照常完成。
         message = copy.deepcopy(response.message) if response is not None else {}
         content = message.get("content") or "".join(stream.text)
+        budget_error = request_error or (response.error_exception if response is not None else None)
+        if isinstance(budget_error, TaskBudgetError):
+            if content:
+                session.messages.append({"role": "assistant", "content": content})
+            await save()
+            return TurnResult("outcome_unknown" if isinstance(budget_error, TaskBudgetUnknown) else "budget_limit", str(budget_error))
         if ctx.signal.is_set() or response is not None and response.cancelled:
             if content:
                 # 取消时保留已展示的部分文字，收集到的工具调用不再派发。

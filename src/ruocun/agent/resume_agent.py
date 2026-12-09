@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from ..session.contract import ArchiveImport, RunRecord, task_inbox_messages
 from ..session.recovery import AgentContinuation, repairToolPairs
+from ..session.task_budget import CONFIG_ENV, TaskBudget
 from ..tools.tools_for_mode import apiToolsForMode
 from .worktree import directory_identity
 
@@ -46,6 +47,9 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
                             prepared.ctx.mcpConfigDigest if any(entry["function"]["name"].startswith("mcp__") for entry in tools)
                             else None),
         "budget": prepared.session.budgetCNY, "turnLimit": prepared.max_turns, "turnsRemaining": prepared.max_turns,
+        "taskBudget": ({"config": prepared.env[CONFIG_ENV],
+                        "signature": TaskBudget(Path(prepared.env[CONFIG_ENV]), workspace).signature}
+                       if prepared.env.get(CONFIG_ENV) else None),
         "reasoningEffort": prepared.reasoning_effort,
         "toolPolicy": "background" if prepared.is_async else "synchronous",
         "dispatchContext": copy.deepcopy(prepared.dispatch_context),
@@ -157,7 +161,7 @@ def validatePreparedContinuation(prepared: PreparedAgentRun, continuation: Agent
     fresh = agentRecoveryMaterial(prepared)
     fields = ("model", "agentType", "definitionVersion", "worktree", "worktreeIdentity", "workspaceRoot", "workspaceIdentity",
               "provider", "baseUrl", "permissions", "externalPolicy", "requestedMode", "toolRoster", "toolRosterDigest", "budget",
-              "turnLimit", "reasoningEffort", "mcpConfigDigest")
+              "turnLimit", "reasoningEffort", "mcpConfigDigest", "taskBudget")
     if (continuationToolPolicy(continuation) != fresh["toolPolicy"] or not saved.get("provider")
             or not saved.get("baseUrl") or any(saved.get(key) != fresh[key] for key in fields)):
         raise ValueError("原代理模型、定义、工具、端点、工作区或权限已变更，未授权继续。")

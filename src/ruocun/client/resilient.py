@@ -674,6 +674,13 @@ def streamChatResilient(
             attempt_send: client.Transport = observed_send
         else:
             attempt_send = send
+        from ..session.task_budget import CONFIG_ENV, TaskBudget
+        budget_file = (os.environ if env is None else env).get(CONFIG_ENV)
+        if budget_file:
+            from pathlib import Path
+
+            from .budget_transport import budgetTransport
+            attempt_send = budgetTransport(attempt_send, TaskBudget(Path(budget_file)))
         watchdog.start(abort_connection)
         try:
             result = client.runStreamAttempt(

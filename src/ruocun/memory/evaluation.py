@@ -66,14 +66,55 @@ def _argv(values: Any, fields: dict[str, str]) -> list[str]:
 
 
 def _usage(profile: Path) -> dict[str, Any]:
+    budget_file = profile / "task-budget-config.json"
+    reference = profile / "task-budget-ref.json"
+    if reference.exists():
+        budget_file = Path(json.loads(reference.read_text("utf-8"))["config"])
+    if budget_file.exists():
+        from ..session.task_budget import TaskBudget
+        task_budget = TaskBudget(budget_file)
+        ledger = task_budget.status()
+        rows = ledger["requests"]
+        known = bool(rows) and all(row["status"] in {"settled", "rejected"} for row in rows)
+        buckets: dict[str, Any] = {}
+        for row in rows:
+            if row["usage"] == "null":
+                continue  # An explicitly contracted unbilled attempt still appears in the ledger.
+            value = json.loads(row["usage"])
+            if not isinstance(value, dict):
+                continue
+            bucket = buckets.setdefault(row["model"], {"prompt_tokens": 0, "completion_tokens": 0,
+                                                       "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0})
+            for key in bucket:
+                if type(value.get(key)) is not int:
+                    known = False
+                else:
+                    bucket[key] += value[key]
+        return {"usage_known": known, "models": buckets, "usage_records": len(rows),
+                "prompt_tokens": sum(row["prompt_tokens"] for row in buckets.values()) if known else None,
+                "completion_tokens": sum(row["completion_tokens"] for row in buckets.values()) if known else None,
+                "billing_requests": rows, "billing_price_version": ledger["price_version"],
+                "billing_cost_micro_cny": ledger["settled_micro_cny"] if known else None,
+                "billing_price_digest": hashlib.sha256(json.dumps(task_budget.config["price_book"], sort_keys=True).encode()).hexdigest()}
     rows = []
     for file in profile.glob("sessions/*/*/cache.jsonl"):
         for line in file.read_text(encoding="utf-8").splitlines():
             rows.append(json.loads(line))
     known = bool(rows) and all(type(row.get("prompt")) is int and type(row.get("completion")) is int for row in rows)
+    buckets = {}
+    if rows and all(isinstance(row.get("model"), str) for row in rows):
+        for row in rows:
+            bucket = buckets.setdefault(row["model"], {"prompt_tokens": 0, "completion_tokens": 0,
+                                                       "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0})
+            for target, key in (("prompt_tokens", "prompt"), ("completion_tokens", "completion"),
+                                ("prompt_cache_hit_tokens", "hit"), ("prompt_cache_miss_tokens", "miss")):
+                if type(row.get(key)) is not int or bucket[target] is None:
+                    bucket[target] = None
+                else:
+                    bucket[target] += row[key]
     return {"prompt_tokens": sum(row["prompt"] for row in rows) if known else None,
             "completion_tokens": sum(row["completion"] for row in rows) if known else None,
-            "usage_records": len(rows), "usage_known": known}
+            "usage_records": len(rows), "usage_known": known, **({"models": buckets} if buckets else {})}
 
 
 def evaluateMemory(manifest: dict[str, Any], *, base: Path, output: Path) -> dict[str, Any]:
