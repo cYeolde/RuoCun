@@ -47,6 +47,8 @@
 
 [第 19 章 · MCP](chapters/19-mcp.md)：区分服务目录、本地工具搜索和真正远端调用；保留七道原题，说明参数双重契约、写入结果未知和子代理连接交接，并指出粗校验／只读策略／预加载顺序的改进方向。
 
+[第 20 章 · Hooks](chapters/20-hooks.md)：先改参再校验与授权，工具结果先于 Post 留存；保留七道面经原题与两道过程练习，解释整参覆盖、超时默认继续、独立回执和扩展沙箱边界。
+
 逐章学习时的复习卡放在 `chapters/`：[第 1 章 · Agent Loop](chapters/01-agent-loop.md)、[第 2 章 · 模型输入](chapters/02-model-input.md)、[第 3 章 · 工具契约](chapters/03-tool-contract.md)、[第 4 章 · 文件编辑](chapters/04-file-editing.md)、[第 5 章 · 权限门](chapters/05-permission-gates.md)、[第 6 章 · 模型协议](chapters/06-model-protocol.md)、[第 7 章 · 请求恢复](chapters/07-request-recovery.md)、[第 8 章 · 耐久执行](chapters/08-durable-execution.md)、[第 9 章 · 任务规划](chapters/09-task-planning.md)。后续每学完一章再补对应一篇。
 
 ## 一条请求如何穿过系统
