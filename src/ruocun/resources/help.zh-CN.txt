@@ -15,6 +15,7 @@
   --permission-mode <auto|default|plan|bypassPermissions> 设置权限模式
   --allow 规则 / --ask 规则 / --deny 规则  追加本次权限规则
   --add-dir 目录  允许访问的额外工作目录
+  --record-replay  任务前冻结初始文件，任务后自动提取待验收回放案例；默认关闭，不调用额外模型
   --sandbox     为本次运行启用系统沙箱。默认关闭。/sandbox [on|off] 查看或切换，与权限模式独立。
   --yolo        免审批模式；deny 规则与危险调用边界仍有效
   --goal、--task、--coordinator  启用同一长任务模式，保留权限边界

@@ -1,0 +1,89 @@
+{
+  "checked_at": "2026-12-09",
+  "host": "Darwin",
+  "python": "3.11.18",
+  "base_commit": "010a1a3b5682fa7db8434bb82e3758a6f1f0f447",
+  "source_sha256": "1138d8bdabebd3b0f228522350b16eda92c4f60de12965c3f1356115e65ecf9b",
+  "source_digest_method": "SHA256 of compact sorted JSON mapping src and tools files (tracked plus new replay modules/CLI) to file SHA256",
+  "primary": {
+    "passed": 378,
+    "skipped": 3,
+    "deselected": 3,
+    "seconds": 55.656,
+    "modules": [
+      "tests.test_advanced_context_runtime",
+      "tests.test_archive_query",
+      "tests.test_archive_read_tool",
+      "tests.test_cache_measurement",
+      "tests.test_compaction_request_budget",
+      "tests.test_evaluation_v2",
+      "tests.test_experience_learning_v2",
+      "tests.test_hooks_safety",
+      "tests.test_memory_lifecycle_v2",
+      "tests.test_mvp_loop",
+      "tests.test_n1_permissions_runtime",
+      "tests.test_project_memory_search",
+      "tests.test_project_memory_store",
+      "tests.test_project_projection",
+      "tests.test_project_rule_review",
+      "tests.test_project_source_projection",
+      "tests.test_replay_extraction",
+      "tests.test_runtime_evaluation",
+      "tests.test_runtime_scenarios",
+      "tests.test_scheduler_pause_queue",
+      "tests.test_skill_evolution",
+      "tests.test_subagent_report",
+      "tests.test_summary_prefix_archive",
+      "tests.test_task_budget",
+      "tests.test_todo_write_safety",
+      "tests.test_tool_permission_modes",
+      "tests.test_turn_usage",
+      "tests.test_upstream_integration",
+      "tests.test_usage_request_attribution",
+      "tests.test_web_results"
+    ],
+    "skips": [
+      {
+        "case": "tests.test_n1_permissions_runtime::test_cli_honors_original_user_destination_in_headless_task",
+        "reason": "Windows native session runtime"
+      },
+      {
+        "case": "tests.test_n1_permissions_runtime::test_remove_user_rule_preserves_unmanaged_settings",
+        "reason": "Windows private settings ACL"
+      },
+      {
+        "case": "tests.test_turn_usage::test_ledger_reopens_after_writing_an_extended_local_path",
+        "reason": "Windows SQLite 的普通路径与日志后缀上限"
+      }
+    ],
+    "deselections": [
+      "tests/test_n1_permissions_runtime.py::test_one_shot_cli_waits_for_its_current_terminal_only[terminal]",
+      "tests/test_n1_permissions_runtime.py::test_one_shot_cli_waits_for_its_current_terminal_only[pipe]",
+      "tests/test_n1_permissions_runtime.py::test_d09_tiers_trust_and_readonly_sources"
+    ],
+    "adapter": "-p test_memory_lifecycle_v2 substitutes private Windows file publication/coordination only for POSIX component tests; it does not bypass the product SQLite gate.",
+    "new_replay_trials": 27,
+    "new_replay_functions": 19
+  },
+  "end_to_end_fixture": {
+    "synthetic_history_cases": 4,
+    "runtime_revisions": 2,
+    "repeats_per_revision": 3,
+    "fresh_subprocess_trials": 24,
+    "external_verifier": true,
+    "scorecard": true,
+    "paid_model_calls": 0,
+    "scope": "Synthetic history and deterministic Python runners; real Git checkouts, subprocesses, raw archive components and graders. Not a live Windows product session or a model quality evaluation."
+  },
+  "static": {
+    "ruff": "ruff check . passed",
+    "mypy": "--platform win32: 373 source files passed; static target only",
+    "compileall": "Python 3.11 src tools and new test module passed"
+  },
+  "limitations": [
+    "Not an all-platform full pytest pass.",
+    "Windows native ACL, SQLite and complete CLI integration remain unverified here.",
+    "No paid model run, historical Terminal-Bench reproduction or new model success/cost/human-agreement metrics.",
+    "Historical extraction is deterministic drafts; external environment and independent acceptance still require operator review."
+  ]
+}

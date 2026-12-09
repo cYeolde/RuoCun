@@ -450,6 +450,60 @@ class Conversation:
                 await task  # 导出已进入发布阶段时继续持锁，等到发布结果明确才释放。
                 raise
 
+    async def replay_trace(self) -> dict[str, Any]:
+        """Read a bounded main raw archive under the same lock, preserving original consumed inputs."""
+        async with self._checkpoint_lock:
+            pages = []
+            offset = 0
+            revision = None
+            while True:
+                page = await self.worker.archive_export("main", offset=offset, limit=100)
+                if revision is not None and revision != page["revision"]:
+                    raise ValueError("提取期间归档发生变化，未发布回放来源。")
+                revision = page["revision"]
+                pages.append(page)
+                offset = page["next_offset"]
+                if offset is None:
+                    break
+                if offset >= 10000:
+                    raise ValueError("历史超过自动回放提取预算。")
+            records = [row for page in pages for row in page["records"]]
+            messages = [message for page in pages for message in page["messages"]]
+            from ..agent.runtime_context import isRuntimeContext
+            consumed = [entry for entry in self._accepted_inputs if entry.state == "consumed"]
+            originals: dict[str, Any] = {}
+            input_records: dict[str, str] = {}
+            latest: dict[int, dict[str, Any]] = {}
+            for row in records:
+                previous = latest.get(row["raw_seq"])
+                if previous is None or row["version"] > previous["version"]:
+                    latest[row["raw_seq"]] = row
+            cursor = 0
+            for row in sorted(latest.values(), key=lambda entry: entry["raw_seq"]):
+                message = row["message"]
+                if (message.get("role") != "user" or isRuntimeContext(message)
+                        or row.get("origin_session") != self.session_id):
+                    continue
+                found = next((i for i in range(cursor, len(consumed)) if (
+                    message.get("ruocun_input_id") == consumed[i].input_id
+                    or message.get("content") == originalInput(consumed[i].payload))), None)
+                if found is not None:
+                    entry = consumed[found]
+                    original = originalInput(entry.payload)
+                    originals[row["id"]] = originals[entry.input_id] = original
+                    input_records[entry.input_id] = row["id"]
+                    cursor = found + 1
+            result = cast(dict[str, Any], self._safe({"view": "full", "session_id": self.session_id,
+                "original_inputs": originals, "input_records": input_records,
+                "scopes": [{"scope": "main", "legacy_gap": pages[0]["legacy_gap"],
+                            "revision": revision, "messages": messages, "records": records}]}))
+            import json
+
+            from ..evaluation.replay_baseline import MAX_BYTES
+            if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_BYTES:
+                raise ValueError("回放原始证据超过自动提取预算。")
+            return result
+
     async def _commit(
         self, session: Session, messages: list[dict[str, Any]], inputs: tuple[AcceptedInput, ...],
         *, state: str | None = None, title: str | None = None, clear_task: bool = False,

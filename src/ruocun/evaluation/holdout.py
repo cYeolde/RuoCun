@@ -13,8 +13,19 @@ from ..tools.types import ToolRejected
 def caseIdentity(case: dict[str, Any], suite: dict[str, Any]) -> str:
     # Changing a case ID, model, price book or suite wrapper does not refresh exposure.
     inputs = [(item["path"], suite["frozen_files"][item["file"]]) for item in case.get("inputs", [])]
-    return digest({"prompt": taskFingerprint(case["prompt"]), "inputs": sorted(inputs),
-                   "task_tree": suite.get("task_tree", [suite["repository"], suite["commit"]])})
+    identity = {"prompt": taskFingerprint(case["prompt"]), "inputs": sorted(inputs),
+                "task_tree": case.get("task_tree", suite.get("task_tree", [suite["repository"], suite["commit"]]))}
+    if case.get("initial_deletions"):
+        identity["initial_deletions"] = sorted(case["initial_deletions"])
+    if case.get("execution_directory", ".") != ".":
+        identity["execution_directory"] = case["execution_directory"]
+    # Explicit defaults must not refresh exposure for an equivalent legacy case.
+    # Treat missing/false conservatively as one identity; true executable inputs
+    # have a distinct effect and are bound separately.
+    executable = sorted(item["path"] for item in case.get("inputs", []) if item.get("executable") is True)
+    if executable:
+        identity["executable_inputs"] = executable
+    return digest(identity)
 
 
 def claim(store: Any, suite: dict[str, Any], candidate: str) -> str:

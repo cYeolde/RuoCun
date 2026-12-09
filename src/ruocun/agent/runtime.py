@@ -322,6 +322,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model")
     parser.add_argument("--yolo", action="store_true")
     parser.add_argument("--sandbox", action="store_true")
+    parser.add_argument("--record-replay", action="store_true", help="任务前采集初始状态，任务后提取待验收回放案例")
     parser.add_argument("--goal", "--task", "--coordinator", action="store_true")
     parser.add_argument("--continue", "-c", dest="resume", nargs="?", const="latest")
     parser.add_argument("--upgrade-session", help="停止旧进程后显式备份并离线升级会话")
@@ -359,7 +360,7 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
     if "--" in raw:
         boundary = raw.index("--")
         raw, literal = raw[:boundary], raw[boundary + 1:]
-    flags = {"--yolo", "--sandbox", "--continue", "-c", "--goal", "--task", "--coordinator", "--verbose", "--debug",
+    flags = {"--yolo", "--sandbox", "--record-replay", "--continue", "-c", "--goal", "--task", "--coordinator", "--verbose", "--debug",
              "--api-key", "--provider", "--model", "--obs", "--reflect-memory", "--reflect-challenger",
              "--progress-advice", "--no-progress-advice", "--eval", "--no-memory", "--no-skills", "--no-hooks",
              "--no-mcp", "--no-project-instructions", "--no-web"}
@@ -418,7 +419,7 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
             extension_positions.add(position)
             if resume_flag is None:
                 args.resume = token.removeprefix("--continue=") or "latest"
-    for name in ("yolo", "sandbox", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
+    for name in ("yolo", "sandbox", "record-replay", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
                  "no-memory", "no-skills", "no-hooks", "no-mcp", "no-project-instructions", "no-web"):
         setattr(args, name.replace("-", "_"), "--" + name in raw)
     args.goal = any(flag in raw for flag in ("--goal", "--task", "--coordinator"))
@@ -1385,6 +1386,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 {"role": "system", "content": text} for text in candidate.catalog_messages)], reset_prompt=False)
         skill_discovery.confirm(candidate, skills)
     current_original: str | None = None
+    from ..evaluation.replay_capture import ReplayRecorder
+    replay_recorder = None
+    if getattr(args, "record_replay", False):
+        try:
+            replay_recorder = ReplayRecorder(user_root / "replay-sources" / selected)
+        except (OSError, ValueError):
+            output("回放来源目录未确认，本次不采集；正常任务继续。")
     human_submissions: set[str] = set()
 
     async def challenge(kind: str) -> str | None:
@@ -1488,6 +1496,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         nonlocal prompt_rejected, exit_code, current_input_id, current_original
         item = next(entry for entry in conversation.queued_inputs() if entry.input_id == input_id)
         original = originalInput(item.payload)
+        if replay_recorder is not None:
+            try:
+                await asyncio.to_thread(replay_recorder.begin, input_id, original,
+                    Path(ctx.cwd or ctx.workspaceRoot),
+                    concurrent_background=bool(background is not None and background.running()))
+            except (OSError, ValueError, RuntimeError):
+                output("回放初始状态未确认，正常任务继续；不会把当前文件冒充历史初始状态。")
         submitted_by_user = input_id in human_submissions
         human_submissions.discard(input_id)
         projection = None
@@ -1639,6 +1654,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             approvalPrompt=approval_prompt,
             projectTrusted=onboarding_trust,
             readOnlyRoots=[user_root / "skills", user_root / "plugins", user_root / "hook-control",
+                           user_root / "replay-sources",
                            *([Path(env["RUOCUN_TASK_BUDGET_CONFIG"]).parent] if env.get("RUOCUN_TASK_BUDGET_CONFIG") else [])],
         )
         if permissions.projectReview.proposed != permissions.projectReview.approved:
@@ -2572,6 +2588,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 finally:
                     active = False
             last_result = result
+            if replay_recorder is not None and result.status != "waiting":
+                try:
+                    trace = await conversation.replay_trace()
+                    trace["runtime_outcome"] = {"status": result.status, "version": __version__, "model": session.model}
+                    recorded = await asyncio.to_thread(replay_recorder.finish, current_input_id, trace)
+                    if recorded is not None:
+                        output(f"[回放案例草稿] {recorded.parent / 'drafts.json'}；独立验收器和环境仍需登记。")
+                except (OSError, ValueError, RuntimeError, StoreError):
+                    output("回放证据提取未确认，保留原会话；不影响已确认的任务结果。")
             if resumed_batches and claimed_recovery_input is not None:
                 summary = ("原回合已继续完成，结果保存在原会话。" if result.status == "complete" else
                            f"原回合未能继续完成，已有结果保存在原会话。{result.error or ''}")
