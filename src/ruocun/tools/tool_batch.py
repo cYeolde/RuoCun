@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from ..client.types import ChatMessage, ImageData
 from ..hooks.hooks import HookDecision, HookOutcome, HookRuntime, HookSpec, RunCtx
 from ..hooks.journal import HookOutcomeUnknown, hookJSON, runJournaledHooks
+from ..hooks.policy import HookNotAuthorized
 from ..obs.backend import getObsMeta, getObsSession, observationScope
 from ..obs.wrap import wrapToolHandler
 from ..session.contract import ToolResult
@@ -39,6 +40,7 @@ class BatchCall:
     tool: Tool
     raw_args: str
     hook_decision: HookDecision | None = None
+    hook_note: str = ""
 
 
 BatchAuthorize = Callable[[Sequence[BatchCall]], Awaitable[dict[str, bool]]]
@@ -192,7 +194,11 @@ async def executeToolBatch(
                 if post:
                     if journal is None:
                         raise ToolRejected("Hook 缺少工具执行日志，命令和工具均未启动。")
+                    await hooks.check_execution(post, RunCtx(hook_cwd, tool_name=name, args_json=raw))
                     post_hooks[call_id] = post
+        except HookNotAuthorized as exc:
+            results[call_id] = _message(call_id, f"Error: {hooks.redacted(str(exc)) if hooks else exc}")
+            continue
         except (ValueError, TypeError, KeyError) as exc:
             if tool is not None and decision == "deny":
                 denied_call = BatchCall(call_id, tool, raw, decision)
@@ -208,8 +214,12 @@ async def executeToolBatch(
         if tool is None:
             results[call_id] = _message(call_id, "Error: 未注册的工具。")
         else:
-            ready[call_id] = BatchCall(call_id, tool, raw, decision)
+            pre = pre_hooks.get(call_id)
+            note = hooks.redacted(pre.additional_context)[:8192] if hooks and pre else ""
+            ready[call_id] = BatchCall(call_id, tool, raw, decision, note)
             arguments[call_id] = args
+            if hooks is not None and pre is not None and pre.input_changes and ctx.notifyUser is not None:
+                ctx.notifyUser(note)
 
     async def dispatch(call: BatchCall) -> ChatMessage:
         call_id, tool, raw = call.call_id, call.tool, call.raw_args
@@ -250,6 +260,13 @@ async def executeToolBatch(
                         shell_failed if type(shell_failed) is bool else looksFailed(message["content"])
                     ):
                         failed_exec.add(call_id)
+                    if hooks is not None and call_id in post_hooks and not ctx.signal.is_set():
+                        # Reuse the completed tool, then recover the independent Post receipt.
+                        # A failed/unresolved Post must not vanish behind the cached tool result.
+                        post_ctx = RunCtx(hook_cwd, tool_name=tool.name, args_json=raw,
+                                          payload={"tool": tool.name, "args": raw, "result": message["content"]})
+                        await _invoke_tool_hook(hooks, "PostToolUse", call_id, post_ctx, ctx.signal,
+                                                post_hooks[call_id], journal)
                     return message
             image = None
             finished_handler = False

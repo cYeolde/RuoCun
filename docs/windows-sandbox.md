@@ -18,4 +18,4 @@ python -m ruocun --cwd 'C:\path\to\project'
 
 内置 Bash、Monitor、Write 和 Edit 以启动项目为写入范围。命令需要额外目录时，交互审批会显示目录和本次命令。审批绑定到单次执行计划，后台恢复沿用原计划。命令的临时文件和常见工具缓存放在专用目录中，启用后首次运行可能需要重新下载依赖。
 
-Hook、MCP 和 LSP 按各自的可信扩展配置执行。沙箱的运行边界对应内置文件和命令入口。网络默认可用，`RUOCUN_SANDBOX_NO_NET=1` 用于限制受管命令的网络。更多细节见 [MXC 上游文档](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/mxc-sandbox/README.md)。
+内置命令的网络默认可用，`RUOCUN_SANDBOX_NO_NET=1` 用于限制受管命令的网络。Hook 另有独立批准清单，默认启用系统沙箱并禁网，不依赖内置命令的开关；缺少批准或后端不可用不会降级执行，只有操作者明确批准才能关闭其沙箱。Hook 复用 Windows MXC／macOS Seatbelt／Linux bwrap 包装入口，目前新增 Hook 的原生隔离验证仅在 macOS 完成，Windows／Linux 仍需原生验收。配置见 [Hook 执行边界](hooks-safety.md)。MCP 和 LSP 仍按各自的可信扩展配置执行，不属于 Hook 或内置工具的隔离保证。更多细节见 [MXC 上游文档](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/mxc-sandbox/README.md)。

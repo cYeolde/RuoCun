@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from pathlib import Path
 from typing import Any, Protocol
 
 from ..session.contract import ToolResult
@@ -23,6 +25,19 @@ class HookJournal(Protocol):
 
 class HookOutcomeUnknown(RuntimeError):
     """无法确认 Hook 命令的执行结果或其持久化输出。"""
+
+
+class HookBlocked(HookOutcomeUnknown):
+    """Hook prerequisite failed; halt without undoing or replaying completed tool effects."""
+
+
+def _checked(event: str, outcome: HookOutcome) -> HookOutcome:
+    if any(item.get("outcomeUnknown") and item.get("policy") != "continue" for item in outcome.failures):
+        raise HookOutcomeUnknown(f"{event} 可能已有副作用，已停止并保存失败收据；请先核实，不能自动重试。")
+    if event != "PreToolUse" and (outcome.block or outcome.permission_decision in ("deny", "ask")):
+        raise HookBlocked(f"{event} 检查未通过，已停止；已保存的工具结果仍然有效，不能重放原操作。"
+                          + (" " + outcome.reason if outcome.reason else ""))
+    return outcome
 
 
 def hookJSON(value: Any) -> str:
@@ -49,6 +64,8 @@ async def runJournaledHooks(
     name = f"{event}:{context.tool_name}" if context.tool_name is not None else event
     fingerprint = _digest(hookJSON([asdict(spec) for spec in commands]))
     metadata = {"toolCallId": identity, "args": context.args_json, "selection": fingerprint, "cwd": context.cwd}
+    metadata["executionPolicy"] = (await asyncio.to_thread(runtime.execution_policy.fingerprint, commands, Path(context.cwd), runtime.env)
+                                   if runtime.execution_policy is not None else "not-authorized")
     if context.tool_name is None:
         metadata["payloadDigest"] = _digest(hookJSON(context.payload))
         metadata["source"] = context.source
@@ -62,13 +79,22 @@ async def runJournaledHooks(
             payload = receipt["outcome"]
             if not isinstance(payload, str) or _digest(payload) != receipt["digest"]:
                 raise ValueError("Hook receipt differs from the completed output.")
-            return HookOutcome(**json.loads(payload))
+            # Cached checks are evidence, not a permanent authorization. Revoked or changed grants
+            # must not unlock a tool whose intent has not yet been written.
+            if event == "PreToolUse":
+                try:
+                    await runtime.check_execution(commands, context)
+                except Exception as error:
+                    raise HookBlocked("Hook 批准／资源版本已失效，未重放 Hook，也未执行原工具。") from error
+            return _checked(event, HookOutcome(**json.loads(payload)))
         # 只有记录接口允许继续且没有可复用的结果时，才实际运行 Hook。
         outcome = await runtime.run(event, context, signal, selected=commands)
         if signal.is_set():
-            outcome = HookOutcome(block=True, reason="Hook 已取消，原调用已停止。")
+            outcome = replace(outcome, block=True, reason="Hook 已取消，原调用已停止。", permission_decision="deny")
         payload = hookJSON(asdict(outcome))
         await journal.result(call_id, hookJSON({"outcome": payload, "digest": _digest(payload)}))
-        return outcome
+        return _checked(event, outcome)
+    except HookBlocked:
+        raise
     except Exception as error:
         raise HookOutcomeUnknown(f"{event} 执行或结果未确认，原现场保留，未重新运行 Hook。") from error

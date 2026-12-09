@@ -1492,7 +1492,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         def agent_hooks(definition: AgentDefinition) -> HookRuntime | None:
             if args.no_hooks or definition.source == "projectSettings" and not project_config_trusted:
                 return None
-            return createAgentHookRuntime(definition, env, audit_dir=sessions_root / selected, redact=conversation.redact)
+            from ..hooks.policy import HookExecutionPolicy
+            return createAgentHookRuntime(definition, env, audit_dir=sessions_root / selected,
+                                          redact=conversation.redact,
+                                          execution_policy=HookExecutionPolicy(user_root / "hook-control/grants.json"))
 
         ctx.agentHookRuntime = agent_hooks
         if not args.no_mcp:
@@ -1557,7 +1560,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             ask, interactive=interactive, env=env, executionEnv=env, yolo=args.yolo,
             approvalPrompt=modal_approval if broker is not None or managed_deck else None,
             projectTrusted=onboarding_trust,
-            readOnlyRoots=[user_root / "skills", user_root / "plugins"],
+            readOnlyRoots=[user_root / "skills", user_root / "plugins", user_root / "hook-control"],
         )
         if long_task:
             permissions.setGoalMode(True)
@@ -1575,13 +1578,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 await conversation.replace_context(session, messages, reset_prompt=False)
         hook_specs = []
         if not args.no_hooks:
+            from ..hooks.policy import HookExecutionPolicy
+            hook_policy = HookExecutionPolicy(user_root / "hook-control/grants.json")
             hook_refs = [HookFileRef(user_root / "hooks.json")]
             if project_config_trusted:
                 hook_refs.append(HookFileRef(cwd / ".ruocun/hooks.json"))
             hook_specs = await asyncio.to_thread(loadHooks, hook_refs)
+            await asyncio.to_thread(hook_policy.validate_required, hook_specs, cwd)
             if hook_specs:
                 ctx.toolHooks = HookRuntime(hook_specs, env, audit_dir=sessions_root / selected,
-                                            redact=conversation.redact)
+                                            redact=conversation.redact,
+                                            execution_policy=hook_policy)
                 prompt_hooks_enabled = bool(ctx.toolHooks.matching("UserPromptSubmit", RunCtx(str(cwd))))
         if broker is not None:
             checkpoint_enabled = readCheckpointEnabled(user_root / "settings.json",

@@ -9,6 +9,7 @@ from typing import Protocol
 
 from ..hooks.hooks import HookRuntime, HookSpec, RunCtx
 from ..hooks.journal import HookJournal, HookOutcomeUnknown, runJournaledHooks
+from ..hooks.policy import HookExecutionPolicy
 from ..session.contract import RunRef
 from ..session.session import Session
 from .agent_defs import AgentDefinition
@@ -21,10 +22,12 @@ class AgentHookJournal(HookJournal, Protocol):
 def createAgentHookRuntime(
     definition: AgentDefinition, env: Mapping[str, str], *,
     audit_dir: Path | None = None, redact: Callable[[str], str] | None = None,
+    execution_policy: HookExecutionPolicy | None = None,
 ) -> HookRuntime | None:
     specs = [HookSpec(event, command=command) for event in ("SubagentStart", "SubagentStop")
              for command in definition.hooks.get(event, ())]
-    return HookRuntime(specs, env, audit_dir=audit_dir, redact=redact) if specs else None
+    return HookRuntime(specs, env, audit_dir=audit_dir, redact=redact,
+                       execution_policy=execution_policy) if specs else None
 
 
 def _context(event: str, cwd: str, agent_id: str, agent_type: str) -> RunCtx:

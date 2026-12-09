@@ -396,6 +396,8 @@ class PermissionRuntime:
                 decisions[call.call_id] = True
                 continue
             summary = plan.summary() if plan is not None else _describe(tool.name, raw)
+            if call.hook_note:
+                summary += "\n[前置 Hook 说明]\n" + call.hook_note
             if sandbox_bypass:
                 summary = "请求本次绕过沙箱\n" + summary
             requests.append({
