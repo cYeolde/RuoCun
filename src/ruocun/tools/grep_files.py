@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from ..permissions.engine import credentialFile
 from .glob import globToRegExp, walkFiles
 from .paths import approvedPath
 from .schema import objectSchema
@@ -105,6 +106,8 @@ def _search(root: str, args: dict[str, Any], ctx: ToolContext) -> str:
     for scanned, (absolute, relative) in enumerate(walkFiles(root), 1):
         if ctx.signal.is_set():
             break
+        if absolute != root and credentialFile(absolute):
+            continue
         if scanned > 50000:
             truncated = True
             break

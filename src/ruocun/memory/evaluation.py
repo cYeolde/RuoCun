@@ -40,7 +40,7 @@ def _execute(argv: Sequence[str], cwd: Path, env: dict[str, str], timeout: int) 
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 else:
                     try:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
                     except ProcessLookupError:
                         pass
                 process.wait(timeout=10)

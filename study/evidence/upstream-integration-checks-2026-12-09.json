@@ -1,0 +1,84 @@
+{
+  "checked_at": "2026-12-09",
+  "upstream": "0018375172e6ba26d47dd772263335ea1d75ac81",
+  "python": "3.11.18",
+  "host": "macOS",
+  "source_digest": "5603ee610cb2db8aed9f331ade91370e3805846e5358f1698f91f2632520deb5",
+  "source_digest_method": "SHA256 of compact sorted JSON mapping each git-index src path to SHA256(file bytes)",
+  "source_files": 391,
+  "primary": {
+    "passed": 343,
+    "skipped": 3,
+    "deselected": 3,
+    "seconds": 41.68,
+    "modules": [
+      "tests.test_advanced_context_runtime",
+      "tests.test_cache_measurement",
+      "tests.test_compaction_request_budget",
+      "tests.test_evaluation_v2",
+      "tests.test_experience_learning_v2",
+      "tests.test_hooks_safety",
+      "tests.test_memory_lifecycle_v2",
+      "tests.test_mvp_loop",
+      "tests.test_n1_permissions_runtime",
+      "tests.test_project_memory_search",
+      "tests.test_project_memory_store",
+      "tests.test_project_projection",
+      "tests.test_project_rule_review",
+      "tests.test_project_source_projection",
+      "tests.test_runtime_evaluation",
+      "tests.test_runtime_scenarios",
+      "tests.test_scheduler_pause_queue",
+      "tests.test_skill_evolution",
+      "tests.test_subagent_report",
+      "tests.test_task_budget",
+      "tests.test_todo_write_safety",
+      "tests.test_tool_permission_modes",
+      "tests.test_turn_usage",
+      "tests.test_upstream_integration",
+      "tests.test_usage_request_attribution",
+      "tests.test_web_results"
+    ],
+    "skips": [
+      {
+        "case": "tests.test_turn_usage::test_ledger_reopens_after_writing_an_extended_local_path",
+        "reason": "Windows SQLite 的普通路径与日志后缀上限"
+      },
+      {
+        "case": "tests.test_n1_permissions_runtime::test_cli_honors_original_user_destination_in_headless_task",
+        "reason": "Windows native session runtime"
+      },
+      {
+        "case": "tests.test_n1_permissions_runtime::test_remove_user_rule_preserves_unmanaged_settings",
+        "reason": "Windows private settings ACL"
+      }
+    ],
+    "deselections": [
+      "tests/test_n1_permissions_runtime.py::test_one_shot_cli_waits_for_its_current_terminal_only[terminal]",
+      "tests/test_n1_permissions_runtime.py::test_one_shot_cli_waits_for_its_current_terminal_only[pipe]",
+      "tests/test_n1_permissions_runtime.py::test_d09_tiers_trust_and_readonly_sources"
+    ],
+    "adapter": "PYTHONPATH=src:tests; pytest -p test_memory_lifecycle_v2 explicitly substitutes Windows file durability only. It does not bypass the product SQLite platform gate or verify Windows ACLs.",
+    "test_mode": "Offline synthetic model responses, actual components/subprocesses, loopback services and native macOS sandbox. No paid model calls."
+  },
+  "posix_shell": {
+    "passed": 16,
+    "skipped": 2,
+    "modules": [
+      "tests/test_shell_backend_boundaries.py",
+      "tests/test_posix_shell_output.py"
+    ]
+  },
+  "static": {
+    "ruff": "ruff check . passed",
+    "mypy": "MYPYPATH=src python3.11 -m mypy --platform win32: 369 source files passed; static Windows target only",
+    "compile": "Python 3.11 compileall src tests tools .github/ci passed",
+    "posix_design": "360 source Python files compiled; --help/--version and actual Seatbelt project/private-file boundary passed"
+  },
+  "new_integration": "6 cases in tests/test_upstream_integration.py cover change/withdrawal during inference, withdrawal propagation through request projection and Skill gating, quarantine, active project/Markdown coexistence, nested Git workspace paths and exact archive-source identity.",
+  "limitations": [
+    "Not a full Windows CLI/MXC/WSL acceptance run.",
+    "Not a full all-platform pytest pass; platform-specific tests are excluded explicitly.",
+    "No reproduction of the author 48-task benchmark or historical Terminal-Bench."
+  ]
+}

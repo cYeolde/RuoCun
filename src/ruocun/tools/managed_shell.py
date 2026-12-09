@@ -10,6 +10,7 @@ import codecs
 import hashlib
 import os
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -21,17 +22,25 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 
-from ..platform.process_tree import ForegroundResult, OutputCallback, scrubbed_env
+from ..platform.process_tree import (
+    ForegroundResult,
+    OutputCallback,
+    ShellOutputDenied,
+    scrubbed_env,
+)
 from ..platform.sandbox import SandboxUnavailable, sandboxExecutionPlan
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import ShellExecutionPlan
 from ..platform.windows.durable_file import (
     PrivateDirectory,
     atomic_publish,
     ensure_private_dir,
     local_path,
+    sync_directory,
     verify_private_file,
 )
-from ..session.contract import RunRecord, RunRef
+from ..platform.windows.sandbox import windowsSandboxWaitsForWorkload
+from ..session.contract import SHELL_LOG_FILES, RunRecord, RunRef
 from ..session.process_identity import identity_alive, process_identity
 from ..version import __version__
 from .shell_runner import (
@@ -40,6 +49,7 @@ from .shell_runner import (
     digest,
     identity,
     package_files,
+    parse_plan,
     plan_payload,
     read_signed,
     validate_manifest,
@@ -53,13 +63,18 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _READ_LIMIT = 16000
+_RUN_FILES = (*SHELL_LOG_FILES, "runner.log", "runner-state.json", "manifest.json", "terminal.json",
+              "grant.json", "start.claim", "cancel.json", "capability")
 _STREAMS: tuple[Literal["stdout", "stderr"], ...] = ("stdout", "stderr")
 
 
 class ShellRunStore(Protocol):
+    def redact(self, text: str) -> str: ...
     async def prepare(self, run_ref: RunRef, snapshot: dict[str, Any]) -> RunRecord: ...
     async def commit(self, record: RunRecord) -> None: ...
     async def recover(self) -> tuple[RunRecord, ...]: ...
+    async def pending_shell_retirements(self) -> dict[str, dict[str, Any]]: ...
+    async def finish_shell_retirement(self, run_id: str) -> None: ...
 
 
 @dataclass
@@ -81,6 +96,14 @@ class _Run:
         return local_path(Path(self.record.snapshot["run_dir"]))
 
 
+@dataclass(frozen=True)
+class BackgroundShellStatus:
+    run_id: str
+    status: str
+    description: str
+    sandbox_enabled: bool | None
+
+
 class ManagedShellManager:
     def __init__(
         self, session_dir: Path, session_id: str, store: ShellRunStore, *,
@@ -91,12 +114,14 @@ class ManagedShellManager:
             sys.executable, "-I", "-X", "utf8", "-m", "ruocun", "--ruocun-shell-runner")
         self.helper_command = tuple(helper_command) if helper_command is not None else None
         self._runs: dict[str, _Run] = {}
+        self._leases: dict[str, ShellLease] = {}
         self._launchers: dict[str, subprocess.Popen[bytes]] = {}
         self._ports: set[asyncio.Task[Any]] = set()
         self._foreground: str | None = None
         self._closed = False
         self._background: BackgroundRuntime | None = None
         self.recovery_errors: dict[str, str] = {}
+        self.retirement_errors: dict[str, str] = {}
         self._recovery_unconfirmed = False
 
     @asynccontextmanager
@@ -173,20 +198,37 @@ class ManagedShellManager:
         if published.get("phase") != "terminal":
             if identity_alive(identity(receipt["runner_identity"])):
                 return None
-            raise RuntimeError("runner终态收据发布尚未确认。")
+            # runner 可能在签发收据后、更新状态镜像前退出。核实原执行及控制身份，
+            # 再同步目录，确认原子替换可持久恢复，即使发布端来不及同步。
+            self._validate_state(entry, published)
+            if any(published.get(name) != receipt.get(name)
+                   for name in ("runner_identity", "owner_identity", "control_epoch")):
+                raise RuntimeError("runner终态收据与原控制状态不匹配。")
+            with PrivateDirectory(entry.directory):
+                sync_directory(entry.directory)
+            return receipt
         if (published.get("status") != receipt.get("status")
                 or published.get("logs") != receipt.get("logs") or published.get("closed") is not True):
             raise RuntimeError("runner终态收据发布确认不匹配。")
         return receipt
 
     async def _accept_terminal(self, entry: _Run, receipt: dict[str, Any], *, recover: bool = False) -> None:
+        if lease := self._leases.pop(entry.record.run_ref.run_id, None):
+            lease.finish()
         entry.terminal = receipt
         metadata: dict[str, Any] = {
             "phase": "terminal", "receipt_digest": hashlib.sha256((entry.directory / "terminal.json").read_bytes()).hexdigest(),
             "runner_identity": receipt["runner_identity"], "code": receipt.get("code"), "closed": True,
         }
-        if recover and "tool_result" not in entry.record.snapshot:
-            metadata["tool_result"] = self._recovery_ack(entry.record.run_ref.run_id)
+        if "tool_result" not in entry.record.snapshot:
+            if entry.record.snapshot.get("retire_unsandboxed") is True:
+                metadata["tool_result"] = "旧无沙箱命令已退出，未重新执行。"
+            elif recover:
+                status = {"completed": "完成", "failed": "失败", "canceled": "取消"}[receipt["status"]]
+                metadata["tool_result"] = (
+                    f"原Shell执行已{status}（退出码 {receipt['code']}），任务id: {entry.record.run_ref.run_id}。"
+                    "使用BashOutput读取输出；未重新执行命令。"
+                )
         await self._commit(entry, status=receipt["status"], **metadata)
 
     @staticmethod
@@ -240,31 +282,56 @@ class ManagedShellManager:
                                detached=bool(reply.get("detached", False)))
         return reply
 
+    async def _recover_start_status(self, entry: _Run) -> dict[str, Any]:
+        # 负载可能已结束并先于回包发布签名收据。重连时只查同一个运行。
+        receipt = await self._port(self._terminal, entry)
+        if receipt is not None:
+            await self._accept_terminal(entry, receipt)
+            return receipt
+        return await self._connect(entry)
+
+    async def _wait_for_start(
+        self, entry: _Run, response: dict[str, Any], signal: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + 30
+        while (response.get("phase") == "start-claimed" and response.get("status") == "launching"
+               or response.get("status") == "canceling"):
+            expired = time.monotonic() >= deadline
+            if (expired or (signal is not None and signal.is_set())) and not entry.record.cancel_requested:
+                await self.cancel(entry.record.run_ref.run_id)
+            if entry.terminal is not None:
+                return entry.terminal
+            if expired:
+                raise RuntimeError("原Shell的启动结果未确认，拒绝重新启动。")
+            await asyncio.sleep(.05)
+            try:
+                response = await self._rpc(entry, "status")
+            except (OSError, ValueError, RuntimeError):
+                response = await self._recover_start_status(entry)
+        return response
+
+    async def _accept_start_terminal(self, entry: _Run) -> None:
+        if entry.terminal is not None:
+            return
+        receipt = await self._port(self._terminal, entry)
+        if receipt is None:
+            raise RuntimeError("原Shell报告终态但缺少可信收据。")
+        await self._accept_terminal(entry, receipt)
+
     async def _confirm_start(self, entry: _Run, signal: threading.Event) -> None:
-        """发出启动请求。回包无法确认时，只核实原运行的状态。"""
+        """只发一次启动请求。启动器认领后等待实际负载确认。"""
         try:
             response = await self._rpc(entry, "start")
-            if response.get("started") is not True:
-                raise RuntimeError("runner未确认启动认领，不重复执行。")
-            if response.get("status") != "running":
-                raise RuntimeError("runner启动后状态需要核验。")
         except (OSError, ValueError, RuntimeError):
-            # 短命令可能已经结束并写出收据。先检查原运行的签名收据。
-            receipt = await self._port(self._terminal, entry)
-            if receipt is not None:
-                await self._accept_terminal(entry, receipt)
-                return
-            if signal.is_set():
-                # 已收到取消且没有查到收据，交由外层启动流程继续收尾。
-                raise
-            # 没有终态收据，还可以通过认证通道核实原 runner 的身份和状态。
-            # 重连会记录确认后的状态，或在进程刚结束时接收终态收据。
-            response = await self._connect(entry)
-            if entry.terminal is not None or (response.get("started") is True and response.get("status") == "running"):
-                return  # 核实结果已经由 _connect 持久化。
-            # 原运行仍无法确认已开始或已结束，由外层保留未确认状态。
-            raise
-        await self._commit(entry, status="running", phase="started")
+            response = await self._recover_start_status(entry)
+        response = await self._wait_for_start(entry, response, signal)
+        if response.get("status") in TERMINAL:
+            await self._accept_start_terminal(entry)
+        elif response.get("started") is True and response.get("status") == "running":
+            if entry.record.status != "running":
+                await self._commit(entry, status="running", phase="started")
+        else:
+            raise RuntimeError("原Shell未能确认实际负载启动，拒绝重新执行。")
 
     def _create_files(self, entry: _Run) -> None:
         runs = self.directory / "runs"
@@ -297,7 +364,24 @@ class ManagedShellManager:
         task.add_done_callback(bind)
         await asyncio.shield(task)
 
-    async def _start(self, plan: ShellExecutionPlan, signal: threading.Event) -> _Run:
+    def _track_lease(self, entry: _Run, lease: ShellLease) -> None:
+        run_id = entry.record.run_ref.run_id
+        self._leases[run_id] = lease
+
+        async def stop_tree() -> None:
+            await self.cancel(run_id)
+            async with asyncio.timeout(20):
+                while entry.terminal is None:
+                    receipt = await self._port(self._terminal, entry)
+                    if receipt is not None:
+                        await self._accept_terminal(entry, receipt)
+                    else:
+                        await asyncio.sleep(.05)
+
+        lease.transfer(stop_tree)
+
+    async def _start(self, plan: ShellExecutionPlan, signal: threading.Event, *, sandbox_enabled: bool,
+                     lease: ShellLease | None) -> _Run:
         if self._closed or os.name != "nt":
             raise ToolRejected("当前环境未提供可恢复Shell执行后端，命令未执行。")
         run_id = str(uuid.uuid4())
@@ -311,6 +395,8 @@ class ManagedShellManager:
             "version": PROTOCOL_VERSION, "package_version": __version__, "package_files": package_files(),
             "session_id": self.session_id, "task_id": reference.task_id, "run_id": run_id,
             "launch_id": uuid.uuid4().hex, "plan_digest": digest(plan_data), "plan": plan_data,
+            "task_bound": lease is not None,
+            "execution_location": "sandbox" if sandbox_enabled else "host",
             "endpoint": r"\\.\pipe\ruocun-shell-" + uuid.uuid4().hex, "owner_identity": asdict(owner),
         }
         if self.helper_command is not None:
@@ -342,6 +428,8 @@ class ManagedShellManager:
             if signal.is_set():
                 raise ToolRejected("授予执行许可前已取消，命令未执行。")
             await self._commit(entry, phase="grant-possible")
+            if lease is not None:
+                self._track_lease(entry, lease)
             grant = {
                 **{name: manifest[name] for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest")},
                 "owner_identity": entry.record.snapshot["owner_identity"],
@@ -426,6 +514,8 @@ class ManagedShellManager:
             return {"id": run_id, "status": "not-found", "stdout": "", "stderr": ""}
         if entry.record.snapshot.get("resolved_by_user"):
             return {"id": run_id, "status": "resolved-by-user", "stdout": "[用户核实，非runner收据] " + str(entry.record.snapshot.get("user_evidence", "")), "stderr": ""}
+        if entry.record.status == "unknown" and not entry.manifest:
+            return {"id": run_id, "status": "unknown", "stdout": "", "stderr": "", "sandboxEnabled": None}
         async with entry.poll_lock:
             return await self._poll(run_id, incremental=incremental)
 
@@ -483,7 +573,22 @@ class ManagedShellManager:
                 entry.stderr_cursor = next_stderr
         return {"id": run_id, "status": entry.record.status, "stdout": stdout, "stderr": stderr,
                 "exitCode": entry.record.snapshot.get("code"), "runnerDir": str(entry.directory),
+                "timedOut": bool(entry.terminal and entry.terminal.get("timed_out")),
+                "sandboxEnabled": self._sandbox_enabled(entry),
                 "stdout_cursor": entry.stdout_cursor, "stderr_cursor": entry.stderr_cursor}
+
+    def background_tasks(self) -> tuple[BackgroundShellStatus, ...]:
+        tasks: list[BackgroundShellStatus] = []
+        for entry in self._runs.values():
+            record = entry.record
+            if (not record.snapshot.get("detached") or record.snapshot.get("resolved_by_user")
+                    or record.status not in {"launching", "running", "canceling", "unknown"}):
+                continue
+            plan = entry.manifest.get("plan")
+            command = plan.get("command") if isinstance(plan, dict) else None
+            description = self.store.redact(str(entry.manifest.get("description") or command or "Shell"))
+            tasks.append(BackgroundShellStatus(record.run_ref.run_id, record.status, description, self._sandbox_enabled(entry)))
+        return tuple(tasks)
 
     def bind_background(self, runtime: BackgroundRuntime) -> None:
         if runtime.sessionId != self.session_id or runtime.store is not self.store:
@@ -680,13 +785,28 @@ class ManagedShellManager:
 
     async def execute(
         self, plan: ShellExecutionPlan, signal: threading.Event, *, background: bool = False,
-        onOutput: OutputCallback | None = None, disableSandbox: bool = False,
+        onOutput: OutputCallback | None = None, disableSandbox: bool = False, sandbox_enabled: bool = True,
+        lease: ShellLease | None = None, prepared: bool = False,
     ) -> ForegroundResult | str:
         try:
-            plan = sandboxExecutionPlan(plan, disableSandbox and not background)
+            if prepared and sandbox_enabled and (plan.sandbox is None or not windowsSandboxWaitsForWorkload(plan)):
+                raise ToolRejected("已选系统沙箱，计划中缺少已冻结的原生沙箱启动请求。")
+            if disableSandbox or sandbox_enabled and not prepared:
+                plan = sandboxExecutionPlan(plan, disableSandbox)
+            elif not sandbox_enabled and plan.sandbox is not None:
+                raise ToolRejected("宿主执行计划与已选择的沙箱位置冲突。")
         except SandboxUnavailable as error:
             raise ToolRejected(str(error)) from error
-        entry = await self._start(plan, signal)
+        entry = await self._start(plan, signal, sandbox_enabled=sandbox_enabled, lease=lease)
+        if entry.terminal is not None and entry.terminal.get("started") is False:
+            if entry.terminal.get("timed_out") is True:
+                return ForegroundResult("", "", entry.terminal["code"], True, entry.terminal["elapsed_ms"],
+                                        timedOut=True)
+            if entry.terminal.get("launch_rejected") is True and self._sandbox_enabled(entry) is True:
+                if entry.terminal.get("output_denied") is True and plan.stdoutFile:
+                    raise ShellOutputDenied("原生沙箱拒绝创建标准输出文件，原命令未启动。")
+                raise ToolRejected("Windows MXC 拒绝启动原始 Shell 进程，命令未执行。")
+            raise ToolRejected("Shell 进程未启动，命令未执行。")
         run_id = entry.record.run_ref.run_id
         if background:
             await self.detach(run_id)
@@ -745,7 +865,8 @@ class ManagedShellManager:
                         collected[1].append(f"\n[实时输出不可用（{observer_error}）；完整工具结果已保留。]")
                     return ForegroundResult("".join(collected[0]), "".join(collected[1]),
                                             int(view.get("exitCode") or 0), view["status"] == "canceled",
-                                            round((time.monotonic() - started) * 1000))
+                                            round((time.monotonic() - started) * 1000),
+                                            timedOut=bool(entry.terminal and entry.terminal.get("timed_out")))
                 if view["status"] == "unknown":
                     raise RuntimeError("Shell执行结果未确认，保留原run，不自动重放。")
                 await asyncio.sleep(.1)
@@ -763,6 +884,67 @@ class ManagedShellManager:
             if self._foreground == run_id:
                 self._foreground = None
 
+    @staticmethod
+    def _sandbox_enabled(entry: _Run) -> bool | None:
+        try:
+            plan = parse_plan(entry.manifest["plan"])
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+            return None
+        if (plan.sandbox is not None and windowsSandboxWaitsForWorkload(plan)
+                and len(plan.argv) == 2 and plan.commandLine is None
+                and os.path.normcase(plan.argv[0]) == os.path.normcase(plan.sandbox.executable)):
+            return True
+        if (
+            plan.sandbox is None and plan.dialect == "cmd"
+            and Path(plan.argv[0]).name.casefold() == "cmd.exe"
+            and plan.argv[1:] == ("/d", "/s", "/c", plan.command)
+            and plan.commandLine == f'"{plan.argv[0]}" /d /s /c "{plan.command}"'
+        ):
+            return False
+        return None
+
+    @staticmethod
+    def _run_directory_identity(path: Path) -> tuple[int, int]:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("旧Shell运行目录不是可核验的普通目录。")
+        return info.st_dev, info.st_ino
+
+    def _remove_retired_files(self, run_id: str, pending: dict[str, Any]) -> None:
+        if str(uuid.UUID(run_id)) != run_id:
+            raise ValueError("旧Shell的运行标识无效。")
+        directory = local_path(self.directory / "runs" / run_id)
+        expected = tuple(pending["directory_identity"])
+        try:
+            actual = self._run_directory_identity(directory)
+        except FileNotFoundError:
+            return
+        if actual != expected:
+            raise ValueError("旧Shell的运行目录已更换，保留现场。")
+        with PrivateDirectory(directory):
+            if self._run_directory_identity(directory) != expected:
+                raise ValueError("旧Shell的运行目录已更换，保留现场。")
+            removable = [directory / name for name in _RUN_FILES if name not in pending["retained"]]
+            for path in removable:
+                try:
+                    verify_private_file(path)
+                except FileNotFoundError:
+                    continue
+                path.unlink()
+        # 已归档的文件和无法证明归属的文件仍留在原址。
+        if not any(directory.iterdir()) and self._run_directory_identity(directory) == expected:
+            directory.rmdir()
+
+    async def _complete_retired_files(self) -> None:
+        for run_id, pending in (await self.store.pending_shell_retirements()).items():
+            try:
+                await self._port(self._remove_retired_files, run_id, pending)
+                await self.store.finish_shell_retirement(run_id)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.retirement_errors[run_id] = type(error).__name__
+            else:
+                self.retirement_errors.pop(run_id, None)
+
     async def restore(self, *, report_errors: bool = False) -> tuple[RunRecord, ...]:
         for record in await self.store.recover():
             if record.snapshot.get("storage_link_version") != 1:
@@ -774,6 +956,7 @@ class ManagedShellManager:
             if record.status == "failed-before-grant":
                 self._runs[record.run_ref.run_id] = _Run(record, {}, b"")
                 continue
+            entry: _Run | None = None
             if (record.snapshot.get("phase") in {"intent", "bootstrap"}
                     and not (directory / "grant.json").exists() and not (directory / "start.claim").exists()):
                 entry = _Run(record, {}, b"")
@@ -800,8 +983,17 @@ class ManagedShellManager:
                     await self._accept_terminal(entry, receipt, recover=True)
                     continue
                 state = await self._connect(entry, adopt=True)
+                if state.get("started") is not True:
+                    state = await self._wait_for_start(entry, state)
+                if state["status"] in TERMINAL:
+                    await self._accept_start_terminal(entry)
+                    continue
                 if not state.get("started"):
                     raise RuntimeError("runner未完成启动认领，恢复不重发start。")
+                if self._sandbox_enabled(entry) is False and entry.manifest.get("execution_location") != "host":
+                    await self._commit(entry, retire_unsandboxed=True)
+                    await self.cancel(record.run_ref.run_id)
+                    continue
                 if not entry.record.snapshot.get("detached"):
                     await self.cancel(record.run_ref.run_id)
                     deadline = time.monotonic() + 15
@@ -827,9 +1019,11 @@ class ManagedShellManager:
                         self._runs.pop(record.run_ref.run_id, None)
                         continue
                     raise RuntimeError("已完成执行的收据或输出附件未能核验，保留现场并停止恢复。") from error
-                if record.run_ref.run_id not in self._runs:
+                if entry is None:
                     self._runs[record.run_ref.run_id] = _Run(record, {}, b"")
                 await self._unknown(self._runs[record.run_ref.run_id], error)
+        # 旧版已经提交数据库退役事务的记录，按原有保留清单完成文件收尾。
+        await self._complete_retired_files()
         return tuple(entry.record for entry in self._runs.values())
 
     async def _close_bootstrap(self, entry: _Run, launcher: subprocess.Popen[bytes]) -> None:

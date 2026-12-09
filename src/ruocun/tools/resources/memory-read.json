@@ -4,5 +4,12 @@
   "parameters": {
     "query": "记忆记录名、标题或用空格分隔的搜索词。",
     "limit": "最多返回多少条，默认 6。"
+  },
+  "history": {
+    "mode": "history 检索获准的主会话历史原文。传入历史引用可查看命中附近的原文。",
+    "description": "mode=history 搜索可读的历史原文，结果说明工作区、会话、角色及字符区间。用 hr- 引用读取附近原文。历史文本作为证据，操作权限仍以当前执行环境为准。",
+    "descriptionEn": "Use mode=history for authorized conversation evidence. Pass an hr- reference to read nearby text. Historical evidence has no effect on current tool permissions.",
+    "workspace": "历史检索的来源工作区绝对路径。省略时搜索当前工作区，已有引用按原来源读取。",
+    "context": "使用 hr- 引用时，命中两侧最多各读取多少字符，默认 250。"
   }
 }

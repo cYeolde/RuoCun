@@ -9,10 +9,12 @@ import importlib
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
@@ -28,6 +30,22 @@ OutputCallback = Callable[[Literal["stdout", "stderr"], str], None]
 ChunkCallback = Callable[[int, bytes], None]
 
 
+class ShellLaunchUnconfirmed(RuntimeError):
+    """沙箱没有确认原始命令进程已创建。"""
+
+
+class ShellLaunchRejected(RuntimeError):
+    """可信后端证据表明原始命令未启动。"""
+
+
+class ShellOutputDenied(ShellLaunchRejected):
+    """原生沙箱在命令启动前拒绝独占创建指定输出，且宿主目录已复核。"""
+
+
+class ShellGroupExitUnconfirmed(RuntimeError):
+    """监管者仍持有组长身份，当前不能确认进程树已经退出。"""
+
+
 @dataclass(frozen=True)
 class ForegroundResult:
     stdout: str
@@ -39,6 +57,21 @@ class ForegroundResult:
     stderrRaw: bytes = b""
     decodingDiagnostics: tuple[str, ...] = ()
     outputCapped: bool = False
+    timedOut: bool = False
+
+
+class _Deadline(threading.Event):
+    def __init__(self, parent: threading.Event, milliseconds: int) -> None:
+        super().__init__()
+        self.parent = parent
+        self.deadline = time.monotonic() + milliseconds / 1000
+        self.expired = False
+
+    def is_set(self) -> bool:
+        if self.parent.is_set() or super().is_set():
+            return True
+        self.expired = time.monotonic() >= self.deadline
+        return self.expired
 
 
 def scrubbed_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -65,11 +98,23 @@ def _run_posix(
     argv: list[str], cwd: str, env: dict[str, str], signal: threading.Event,
     onChunk: ChunkCallback | None = None, *, captureOutput: bool = True,
     stdinData: bytes | None = None, cap: int = OUT_CAP, perStreamLimit: bool = False,
+    onStarted: Callable[[], None] | None = None, stdoutFilter: Callable[[bytes], bytes] | None = None,
+    stdoutStream: BinaryIO | None = None,
 ) -> tuple[bytes, bytes, int, bool, bool]:
-    process = subprocess.Popen(
-        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdinData is None else subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-    )
+    darwin_group = None
+    if sys.platform == "darwin" and len(argv) >= 3 and argv[:2] == ["/usr/bin/sandbox-exec", "-p"]:
+        from .darwin_process_group import DarwinProcessGroup
+        darwin_group = DarwinProcessGroup()
+    try:
+        process = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdinData is None else subprocess.PIPE,
+            stdout=subprocess.PIPE if stdoutStream is None else stdoutStream,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
+    except OSError as error:
+        if onStarted is None:
+            raise
+        raise ShellLaunchRejected("Shell 启动文件或工作目录不可用，命令未执行。") from error
     # 以独立进程组启动，后续可一次终止 Shell 和同组子进程。
     signals = importlib.import_module("signal")
     killpg = getattr(os, "killpg")
@@ -90,6 +135,10 @@ def _run_posix(
         try:
             with stream:
                 while chunk := os.read(stream.fileno(), 65536):
+                    if index == 0 and stdoutFilter is not None:
+                        chunk = stdoutFilter(chunk)
+                        if not chunk:
+                            continue
                     with lock:
                         used = len(output[index]) if perStreamLimit else len(output[0]) + len(output[1])
                         remaining = cap - used if captureOutput else len(chunk)
@@ -102,32 +151,39 @@ def _run_posix(
         except BaseException as error:
             read_errors.append(error)
 
-    readers = [threading.Thread(target=drain, args=(index,), daemon=True) for index in range(2)]
+    readers = [threading.Thread(target=drain, args=(index,), daemon=True) for index in range(2)
+               if index != 0 or stdoutStream is None]
     if stdinData is not None:
         assert process.stdin is not None
         readers.append(threading.Thread(target=_write_process_input, args=(process.stdin, stdinData, read_errors), daemon=True))
-    for reader in readers:
-        reader.start()
     aborted = False
     try:
-        while process.poll() is None:
+        if onStarted is not None:
+            onStarted()
+        for reader in readers:
+            reader.start()
+        while not (darwin_group.leader_exited(process.pid) if darwin_group else process.poll() is not None):
             if signal.is_set() or capped.is_set() or read_errors:
                 aborted = signal.is_set()
-                stop_group()
                 break
             time.sleep(.02)
-        code = process.wait()
-        stop_group()  # 即使 Shell 本身退出，持有输出管道的子孙仍会让读端等待，需要一并回收。
-        for reader in readers:
-            reader.join(10)
-            if reader.is_alive():
-                raise RuntimeError("Shell输出管道退出未确认。")
-        if read_errors:
-            raise RuntimeError("无法读取Shell输出。") from read_errors[0]
-        return bytes(output[0]), bytes(output[1]), code, aborted, capped.is_set()
     finally:
-        stop_group()
-        process.wait()
+        # 所有组信号都先于最终 wait。可撤回的 Seatbelt 授权还需确认组内工作已结束。
+        if darwin_group:
+            try:
+                darwin_group.stop(process.pid)
+            except (OSError, RuntimeError) as error:
+                raise ShellGroupExitUnconfirmed("Seatbelt 进程组退出未确认，目录授权的回收仍待核实。") from error
+        else:
+            stop_group()
+        code = process.wait()
+    for reader in readers:
+        reader.join(10)
+        if reader.is_alive():
+            raise RuntimeError("Shell输出管道退出未确认。")
+    if read_errors:
+        raise RuntimeError("无法读取Shell输出。") from read_errors[0]
+    return bytes(output[0]), bytes(output[1]), code, aborted, capped.is_set()
 
 
 def run_foreground_argv(
@@ -135,6 +191,9 @@ def run_foreground_argv(
     commandLine: str | None = None, codec: str = "utf-8", onOutput: OutputCallback | None = None,
     decodeClixml: bool = False, onRawOutput: ChunkCallback | None = None, captureOutput: bool = True,
     onLogOutput: OutputCallback | None = None, stdinData: bytes | None = None, outputLimit: int | None = None,
+    stdoutFilter: Callable[[bytes], bytes] | None = None,
+    onStarted: Callable[[], None] | None = None,
+    stdoutStream: BinaryIO | None = None,
 ) -> ForegroundResult:
     """用已解析的可执行文件绝对路径和参数启动受控前台进程树。"""
     start = time.monotonic()
@@ -175,12 +234,14 @@ def run_foreground_argv(
 
         stdout, stderr, code, aborted, capped = run_managed(
             argv, cwd, env, signal, cap, commandLine=commandLine, onChunk=chunk, captureOutput=captureOutput,
-            stdinData=stdinData, perStreamLimit=outputLimit is not None,
+            stdinData=stdinData, perStreamLimit=outputLimit is not None, stdoutFilter=stdoutFilter, onStarted=onStarted,
+            stdoutStream=stdoutStream,
         )
     else:
         stdout, stderr, code, aborted, capped = _run_posix(
             argv, cwd, env, signal, onChunk=chunk, captureOutput=captureOutput,
-            stdinData=stdinData, cap=cap, perStreamLimit=outputLimit is not None,
+            stdinData=stdinData, cap=cap, perStreamLimit=outputLimit is not None, onStarted=onStarted,
+            stdoutFilter=stdoutFilter, stdoutStream=stdoutStream,
         )
     for index, decoder in enumerate(decoders):
         tail = decoder.finish()
@@ -205,11 +266,115 @@ def run_foreground_argv(
 
 def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, onOutput: OutputCallback | None = None,
                         onRawOutput: ChunkCallback | None = None, captureOutput: bool = True,
-                        onLogOutput: OutputCallback | None = None) -> ForegroundResult:
+                        onLogOutput: OutputCallback | None = None,
+                        onStarted: Callable[[], None] | None = None) -> ForegroundResult:
     from .shell_plan import _words
     words = _words(plan.command) or []
     powershell = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
     decode_clixml = bool(words and Path(words[0]).name.casefold() in powershell) or any(
         Path(wrapper.partition("\n")[0]).name.casefold() in powershell for wrapper in plan.analysis.wrappers)
-    return run_foreground_argv(list(plan.argv), plan.cwd, signal, environ=dict(plan.environment),
-                               commandLine=plan.commandLine, codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput, captureOutput=captureOutput, onLogOutput=onLogOutput)
+    deadline = _Deadline(signal, plan.timeoutMs) if plan.timeoutMs is not None else None
+    execution_signal = deadline or signal
+    markers: tuple[bytes, ...] | None = None
+    confirmed = rejected = blocked = False
+    received = bytearray()
+    backend_name = "MXC" if os.name == "nt" else "POSIX 沙箱"
+
+    def accept_start(chunk: bytes) -> bytes:
+        nonlocal confirmed, rejected, blocked
+        assert markers is not None
+        started_marker, refused_marker = markers[:2]
+        if confirmed:
+            return chunk
+        if rejected or blocked:
+            raise ShellLaunchUnconfirmed(f"{backend_name} 拒绝帧后出现额外输出，原命令执行结果未确认。")
+        needed = len(started_marker) - len(received)
+        received.extend(chunk[:needed])
+        if not any(marker.startswith(received) for marker in markers):
+            raise ShellLaunchUnconfirmed(f"{backend_name} 启动确认不匹配，原命令执行结果未确认。")
+        if len(received) != len(started_marker):
+            return b""
+        if received != started_marker:
+            if chunk[needed:]:
+                raise ShellLaunchUnconfirmed(f"{backend_name} 拒绝帧与后续输出冲突，原命令执行结果未确认。")
+            rejected = received == refused_marker
+            blocked = not rejected
+            return b""
+        confirmed = True
+        if onStarted is not None:
+            onStarted()
+        return chunk[needed:]
+
+    with ExitStack() as resources:
+        stdout_stream = None
+        argv = list(plan.argv)
+        posix_parent = None
+        if os.name == "nt":
+            from .file_contract import AtomicFileError
+            from .windows.mxc_bridge import create_stdout_file
+            from .windows.sandbox import (
+                WindowsSandboxError,
+                discardWindowsSandboxRequest,
+                pinStdoutParent,
+                probeWindowsSandboxRequest,
+                stdoutTargetMissing,
+                windowsSandboxLaunchMarkers,
+            )
+            try:
+                markers = windowsSandboxLaunchMarkers(plan)
+                if markers is not None:
+                    resources.callback(discardWindowsSandboxRequest, plan)
+                    if not execution_signal.is_set():
+                        probeWindowsSandboxRequest(plan, execution_signal)
+            except (OSError, ValueError, AtomicFileError, WindowsSandboxError) as error:
+                raise ShellLaunchRejected("MXC 无法准备或应用沙箱策略，命令未执行。") from error
+            try:
+                if plan.stdoutFile is not None and not execution_signal.is_set():
+                    if plan.wslDistribution is not None or (plan.sandbox is not None and markers is None):
+                        raise WindowsSandboxError("当前执行后端不支持可信的标准输出文件。")
+                    resources.enter_context(pinStdoutParent(plan))
+                    if markers is None and not execution_signal.is_set():
+                        stdout_stream = resources.enter_context(create_stdout_file(plan.stdoutFile))
+            except (OSError, ValueError, AtomicFileError, WindowsSandboxError) as error:
+                raise ShellLaunchRejected("标准输出目标已存在或无法安全创建，命令未执行。") from error
+        elif sys.platform in {"linux", "darwin"} and plan.stdoutFile is not None and not execution_signal.is_set():
+            from .posix_output import (
+                createOutput,
+                pinParent,
+                policyBlocked,
+                sandboxOutput,
+            )
+            try:
+                posix_parent = resources.enter_context(pinParent(plan))
+                if plan.argv == ("/bin/sh", "-c", plan.command) and plan.sandbox is None:
+                    stdout_stream = resources.enter_context(createOutput(posix_parent, Path(plan.stdoutFile).name))
+                else:
+                    argv, markers = sandboxOutput(plan)
+            except (OSError, ValueError) as error:
+                raise ShellLaunchRejected("标准输出路径、目录身份或原生后端不可用，命令未执行。") from error
+        elif plan.stdoutFile is not None and not execution_signal.is_set():
+            raise ShellLaunchRejected("当前执行后端不支持可信的标准输出文件，命令未执行。")
+        result = run_foreground_argv(
+            argv, plan.cwd, execution_signal, environ=dict(plan.environment), commandLine=plan.commandLine,
+            codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput,
+            captureOutput=captureOutput, onLogOutput=onLogOutput, stdoutFilter=accept_start if markers is not None else None,
+            onStarted=onStarted if markers is None else None, stdoutStream=stdout_stream,
+        )
+        if not result.aborted and not execution_signal.is_set():
+            if markers is not None and not (confirmed or rejected or blocked):
+                raise ShellLaunchUnconfirmed(f"{backend_name} 执行器退出（exit={result.code}），原命令启动未确认。")
+            if sys.platform in {"linux", "darwin"} and blocked and posix_parent is not None and result.code == 1:
+                try:
+                    if policyBlocked(plan, posix_parent):
+                        raise ShellOutputDenied("原生沙箱拒绝在写入范围外创建标准输出文件，用户程序尚未启动。")
+                except (OSError, ValueError):
+                    pass  # 无法复核目标时只保留普通拒绝。
+            if os.name == "nt" and blocked and plan.stdoutFile is not None and plan.sandbox is not None and result.code == 1:
+                if (not plan.sandbox.allowsWrite(plan.stdoutFile) and not plan.sandbox.isProtected(plan.stdoutFile)
+                        and stdoutTargetMissing(Path(plan.stdoutFile))):
+                    raise ShellOutputDenied("MXC 在启动命令前拒绝创建沙箱写入范围外的标准输出文件。")
+            if rejected or blocked:
+                raise ShellLaunchRejected(f"{backend_name} 内无法创建输出文件或原始 Shell 进程，命令未执行。")
+        elif not confirmed and not result.aborted:
+            result = replace(result, aborted=True)
+    return replace(result, timedOut=True) if deadline is not None and deadline.expired and result.aborted else result

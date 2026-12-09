@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 from ..client.types import ImageData
 from ..skills.types import Skill
+from .web_response import WebAccess
 
 if TYPE_CHECKING:
     from ..agent.agent_defs import AgentDefinition
@@ -20,14 +21,23 @@ if TYPE_CHECKING:
     from ..lsp.manager import LspManager
     from ..memory.memory_audit import MemoryAuditSink
     from ..memory.store import MemoryStore
-    from ..platform.sandbox_policy import SandboxPolicy
+    from ..permissions.host_retry import HostRetry
+    from ..platform.shell_lifetime import ShellTaskLifetime
     from ..platform.shell_plan import ShellExecutionPlan
     from ..session.cache_audit import CacheAuditSink
     from .agent import AgentRequest
+    from .fetch_extract import PageExtraction
     from .managed_shell import ManagedShellManager
     from .registry import ToolRegistry, ToolSnapshot
     from .tool_audit import ToolAuditSink
     from .web_network import FetchImpl
+
+
+def allowedInPlan(name: str, capability: str) -> bool:
+    if name.startswith("mcp__") or capability in {"write", "exec"}:
+        return False
+    # 规划可使用既有规则批准的公开资料检索。其余联网入口可能在远端产生写入。
+    return capability != "network" or name in {"WebFetch", "WebSearch"}
 
 
 class ReadMeta(TypedDict):
@@ -67,6 +77,7 @@ class ToolContext:
     availableToolNames: Callable[[], set[str]] | None = None
     adaptSkill: Callable[[str], Awaitable[str]] | None = None
     setMode: Callable[[Literal["normal", "plan"]], None] | None = None
+    planExitMode: Callable[[], str] | None = None
     askChoice: ChoicePrompt | None = None
     ask: Callable[[str], Awaitable[str]] | None = None
     notifyUser: Callable[[str], None] | None = None
@@ -94,20 +105,39 @@ class ToolContext:
     rollbackTaskWait: Callable[[], None] | None = None
     onShellOutput: Callable[[Literal["stdout", "stderr"], str], None] | None = None
     getShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
-    sandboxPolicy: SandboxPolicy | None = None
-    authorizeSandboxShell: Callable[[ShellExecutionPlan, list[str]], Awaitable[ShellExecutionPlan]] | None = None
-    approveSandboxWrite: Callable[[str], Awaitable[bool]] | None = None
+    getLinuxShellPlan: Callable[[str, str], ShellExecutionPlan] | None = None
+    protectedSettings: tuple[str, ...] = ()
+    authorizeSandboxShell: Callable[..., Awaitable[ShellExecutionPlan]] | None = None
+    shellTask: Callable[[], ShellTaskLifetime] | None = None
+    hostRetry: HostRetry | None = None
     searchTools: Callable[[str], str] | None = None
     onFileAccessed: Callable[[str], None] | None = None
+    onFileWritten: Callable[[str], None] | None = None
     onSkillsInstalled: Callable[[Literal["user", "project"]], None] | None = None
     fetchImpl: FetchImpl | None = None
-    extractFromPage: Callable[[str, str], Awaitable[str]] | None = None
+    extractFromPage: Callable[[str, str], Awaitable[str | PageExtraction]] | None = None
     lsp: LspManager | None = None
     archiveRead: Callable[[str, int, int], Awaitable[dict[str, Any]]] | None = None
     archiveQuery: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
     memoryEvidence: Callable[[], dict[str, Any]] | None = None
     memoryChanged: Callable[[], None] | None = None
     memoryStore: MemoryStore | None = None
+    sandboxEnabled: bool = True
+    sessionSandboxEnabled: Callable[[], bool] | None = None
+    projectMemoryView: Callable[[str, list[dict[str, Any]]], list[dict[str, Any]]] | None = None
+    projectHistoryView: Callable[
+        [str, list[dict[str, Any]], Callable[[list[list[str]]], None]], list[dict[str, Any]]
+    ] | None = None
+    historySourceRefs: tuple[str, ...] = ()
+    webAccess: WebAccess = field(default_factory=WebAccess)
+    persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+
+    @property
+    def executionRoot(self) -> str:
+        return self.activeWorktree.worktree.root if self.activeWorktree is not None else self.workspaceRoot
+
+    def currentSandboxEnabled(self) -> bool:
+        return self.sessionSandboxEnabled() if self.sessionSandboxEnabled else self.sandboxEnabled
 
 
 @dataclass(frozen=True)
@@ -122,3 +152,4 @@ class Tool:
     checkPermissions: Callable[[str], Literal["deny", "ask"] | None] | None = None
     shouldDefer: bool = False
     persistentEffect: bool = False  # 需要独占执行并持久记录意图，原有能力标签仍用于权限判断。
+    approvalScope: str | None = None  # 由本地只读适配器绑定的服务身份和操作。

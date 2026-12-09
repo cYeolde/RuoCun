@@ -29,14 +29,28 @@ _VT = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]|\
 _VERBS = {"Read": "readFile", "ListDir": "listDir", "Grep": "grepFiles", "Glob": "fileSearch", "Bash": "execShell",
           "BashOutput": "execPoll", "KillShell": "execKill", "Write": "writeFile", "Edit": "editFile", "MultiEdit": "multiEdit",
           "WebSearch": "webSearch", "WebFetch": "fetchUrl", "MemoryWrite": "memoryWrite", "TodoWrite": "todoWrite",
-          "AskUserQuestion": "askUser", "agent": "agent"}
-_ECHO = {"Bash", "BashOutput", "Grep", "WebSearch", "WebFetch"}
+          "AskUserQuestion": "askUser", "Agent": "agent", "agent": "agent"}
+_SHELL_STATUS = re.compile(r"^\[(?:exit (?P<code>-?\d+)|超时|已中断)(?:\]|[;,])")
 
 
 def clean_text(value: str) -> str:
     """清除原文中的终端控制序列，只有渲染器生成的样式可以控制终端。"""
     return "".join(char for char in _VT.sub("", normalizeSurrogates(value))
                    if char in "\n\t" or ord(char) >= 32 and ord(char) != 127)
+
+
+def wrap_panel_text(text: str, columns: int) -> list[str]:
+    rows: list[str] = []
+    for line in clean_text(text).expandtabs(4).splitlines():
+        start = used = 0
+        for index, char in enumerate(line):
+            width = get_cwidth(char)
+            if used and used + width > columns:
+                rows.append(line[start:index])
+                start, used = index, 0
+            used += width
+        rows.append(line[start:])
+    return rows
 
 
 def panel_line(text: str, columns: int) -> str:
@@ -97,19 +111,24 @@ def activityLabel(name: str, raw: str) -> str:
     return _verb(name)
 
 
-def resultDetail(name: str, ok: bool, content: str) -> str:
+def resultDetail(name: str, ok: bool, content: str, shell_status: str = "") -> str:
     lines = content.split("\n")
     if not ok:
-        return lines[0][:120]
-    if name in {"Read", "Write"}:
+        return (shell_status or lines[0])[:120]
+    if name == "Write":
+        count = re.search(r"[(（](\d+) (?:行|lines?)[)）]", lines[0])
+        return t("ui.detail.lines", int(count[1])) if count else ""
+    if name == "Read":
         return t("ui.detail.lines", len(lines))
     if name in {"ListDir", "Grep", "Glob"}:
         return content if content.startswith("(") else t("ui.detail." + {"ListDir": "items", "Grep": "matches", "Glob": "found"}[name], len(lines))
-    if name == "Bash":
-        return next((line[:100] for line in reversed(lines) if line.strip()), "")
+    if name == "WebSearch" and content.startswith(("订阅源补充 · ", "Publisher feed · ")):
+        return lines[0][:120]
     if name == "WebSearch":
         return content if content.startswith("(") else t("ui.detail.results", len(content.split("\n\n")))
     if name == "WebFetch":
+        if len(lines) > 1 and re.fullmatch(r"https?://\S+ \(HTTP \d{3}\)", lines[1]):
+            return lines[0][:120]
         return t("ui.detail.chars", len(content))
     if name == "Skill":
         if content.startswith("未找到"):
@@ -128,6 +147,7 @@ class App:
         self._commit_item = commit_item
         self.caps, self.background, self.expanded = caps, background, verbose
         self.items: list[TranscriptItem] = []
+        self.turn_start = 0
         self.live = LiveState()
 
     def _paint(self, text: str, semantic: str) -> str:
@@ -145,7 +165,8 @@ class App:
         item = TranscriptItem(len(self.items) + 1, kind, data)
         self.items.append(item)
         if self._commit_item is None:
-            self._commit(self.render_item(item) + "\n")
+            if text := self.transcript_text(item):
+                self._commit(text)
         else:
             self._commit_item(item)
 
@@ -154,6 +175,16 @@ class App:
 
     def content(self, chunk: str) -> None:
         self.live.content += clean_text(chunk)
+
+    def shell_output(self, stream: str, chunk: str) -> None:
+        if not chunk or stream not in {"stdout", "stderr"}:
+            return
+        text = clean_text(chunk)
+        previous = self.live.shell_tail
+        if self.live.shell_stream != stream:
+            previous += ("\n" if previous and not previous.endswith("\n") else "") + f"[{stream}] "
+        self.live.shell_stream = stream
+        self.live.shell_tail = "".join((previous + text)[-4096:].splitlines(keepends=True)[-30:])
 
     def toolStart(self, call: dict[str, Any]) -> None:
         name = clean_text(str(call.get("name", "")))
@@ -166,7 +197,7 @@ class App:
             self._push("reasoning", text=clean_text(reasoning))
         content = message.get("content")
         if isinstance(content, str) and content.strip():
-            self._push("assistant", text=clean_text(content))
+            self._push("assistant", text=clean_text(content), final=not bool(message.get("tool_calls")))
         self.live.reasoning = self.live.content = ""
 
     def toolResult(self, call: dict[str, Any], message: dict[str, Any]) -> None:
@@ -174,7 +205,13 @@ class App:
         name = clean_text(str(function.get("name", "")))
         raw = clean_text(str(function.get("arguments", "")))
         content = clean_text(message.get("content", "")) if isinstance(message.get("content"), str) else ""
-        ok = not content.startswith("Error") and "拒绝" not in content
+        ok = not content.startswith(("Error", "拒绝写入"))
+        shell_status = ""
+        if name in {"Bash", "BashOutput"}:
+            for line in reversed(content.splitlines()):
+                if marker := _SHELL_STATUS.match(line):
+                    shell_status, ok = line, marker["code"] == "0"
+                    break
         try:
             args = json.loads(raw)
             if not isinstance(args, dict):
@@ -191,16 +228,20 @@ class App:
                 raise ValueError("ordinary tool")
         except (ValueError, TypeError):
             displayed = content.removesuffix("\n[exit 0]") if name == "Bash" and content.split("\n")[-1].strip() == "[exit 0]" else content
-            self._push("tool", label=clean_text(activityLabel(name, raw)), detail=resultDetail(name, ok, displayed), ok=ok,
-                       output=displayed.split("\n") if displayed.strip() else [], rawArgs=raw, echo=name in _ECHO)
+            self._push("tool", name=name, label=clean_text(activityLabel(name, raw)), detail=resultDetail(name, ok, displayed, shell_status), ok=ok,
+                       output=displayed.split("\n") if displayed.strip() else [], rawArgs=raw)
         if name in self.live.tools:
             self.live.tools.remove(name)
+        if name in {"Bash", "BashOutput"}:
+            self.live.shell_tail = self.live.shell_stream = ""
 
     def notice(self, text: str) -> None:
         if text.strip():
             self._push("notice", text=clean_text(text.strip()))
 
     def userMessage(self, text: str) -> None:
+        self.flush_live()
+        self.turn_start = len(self.items)
         self._push("user", text=clean_text(text))
 
     def emit(self, kind: str, **payload: Any) -> None:
@@ -209,6 +250,10 @@ class App:
              "user_message": self.userMessage}[kind](str(payload["text"]))
         elif kind == "assistant_done":
             self.assistantDone(payload["message"])
+        elif kind == "shell_output":
+            self.shell_output(str(payload["stream"]), str(payload["text"]))
+        elif kind == "error":
+            self._push(kind, text=clean_text(str(payload["text"])))
         elif kind == "permission_mode":
             self._push(kind, text=clean_text(str(payload["text"])))
         elif kind == "tool_start":
@@ -230,79 +275,94 @@ class App:
         data, kind = item.data, item.kind
         expanded = self.expanded if expanded is None else expanded
         if kind == "assistant":
+            if not data.get("final", True) and not expanded:
+                return self._paint("→ " + panel_line(data["text"], self.caps.columns), "ink")
             value = renderMarkdown(data["text"], self.caps.columns)
-            return "\n" + (_SGR.sub("", value) if self.caps.tier == "none" else value)
+            label = self._paint(t("ui.turn.answer"), "jade") + "\n" if data.get("final", True) else ""
+            return "\n" + label + (_SGR.sub("", value) if self.caps.tier == "none" else value)
         if kind == "user":
             return "\n" + "\n".join(self._panel("  " + padEnd(line or " ", max(1, self.caps.columns - 2))) for line in data["text"].split("\n"))
         if kind == "reasoning":
-            lines = [line for line in data["text"].split("\n") if line.strip()]
-            shown = lines if expanded else lines[-6:]
-            label = t("ui.reasoning.label") + (t("ui.reasoning.more", len(lines)) if len(lines) > 6 and not expanded else "")
-            return "\n" + self._paint("\n".join([label, *("  " + line for line in shown)]), "dim")
+            return self._paint(t("ui.reasoning.label") + "\n" + data["text"], "dim") if expanded else ""
         if kind == "notice":
             return self._paint(data["text"], "dim")
+        if kind == "error":
+            return self._paint("! " + t("ui.turn.failed") + " · " + data["text"], "vermilion")
         if kind == "permission_mode":
             return self._paint(data["text"], "jade")
         if kind == "todo":
+            if not expanded:
+                done = sum(value["status"] == "completed" for value in data["items"])
+                return self._paint("✓ " + t("ui.turn.tasks", done, len(data["items"])), "jade")
             icons = {"pending": "☐", "in_progress": "▶", "completed": "☑"}
             return "\n" + self._paint(t("ui.row.todoTitle"), "jade") + "\n" + "\n".join(
                 self._paint("  " + icons[value["status"]] + " " + value["content"],
                             "dim" if value["status"] == "completed" else "gold" if value["status"] == "in_progress" else "ink") for value in data["items"])
         if kind == "diff":
+            header = f"✓ {t('ui.row.edit')} {data['path']} (-{len(data['removed'])} +{len(data['added'])})"
+            if not expanded:
+                return self._paint(panel_line(header, self.caps.columns), "jade")
             rows = data["rows"] or [*("- " + line for line in data["removed"]), *("+ " + line for line in data["added"])]
-            shown = rows if expanded else rows[:40]
-            output = [self._paint(f"● {t('ui.row.edit')} {data['path']} (-{len(data['removed'])} +{len(data['added'])})", "jade")]
-            output.extend(self._paint("  " + line, "jade" if line.startswith("+") else "vermilion" if line.startswith("-") else "dim") for line in shown)
-            if len(rows) > len(shown):
-                output.append(self._paint("  " + t("ui.row.moreLines", len(rows) - len(shown)), "dim"))
-            return "\n" + "\n".join(output)
+            output = [self._paint(header, "jade")]
+            output.extend(self._paint("  " + line, "jade" if line.startswith("+") else "vermilion" if line.startswith("-") else "dim") for line in rows)
+            return "\n".join(output)
         if kind == "tool":
             output = data["output"]
-            visible = (data["echo"] or expanded) and bool(output)
-            header = self._paint("● ", "jade" if data["ok"] else "vermilion") + data["label"]
-            if data["detail"]:
-                header += "  " + self._paint(data["detail"], "dim" if data["ok"] else "vermilion")
-            if output and not visible:
-                header += "  " + self._paint(t("ui.row.expandHint"), "dim")
+            detail = data["detail"]
+            if data["ok"]:
+                label = "✓ " + data["label"] + (" · " + detail if detail else "")
+                if (not expanded and detail and data.get("name") in {"WebSearch", "WebFetch"}
+                        and get_cwidth(label) > self.caps.columns - 4):
+                    brief = f"✓ {_verb(data['name'])} · {detail}"
+                    label = brief if get_cwidth(brief) <= self.caps.columns - 4 else "✓ " + detail
+                header = self._paint(label if expanded else panel_line(label, self.caps.columns), "jade")
+            else:
+                label = "! " + t("ui.turn.failed") + " · " + data["label"]
+                header = self._paint((label if expanded else panel_line(label, self.caps.columns)) +
+                                     ("\n  " + detail if detail else ""), "vermilion")
             lines = [header]
             if expanded and data["rawArgs"]:
                 lines.append(self._paint("  ⎿ " + t("ui.row.args") + " " + data["rawArgs"], "dim"))
-            if visible:
-                shown = output if expanded else output[:8]
-                lines.extend(self._paint(("  ⎿ " if index == 0 else "    ") + line, "dim") for index, line in enumerate(shown))
-                if len(output) > len(shown):
-                    lines.append(self._paint("  " + t("ui.row.moreLines", len(output) - len(shown)), "dim"))
-            return "\n" + "\n".join(lines)
+            if expanded:
+                lines.extend(self._paint(("  ⎿ " if index == 0 else "    ") + line, "dim") for index, line in enumerate(output))
+            return "\n".join(lines)
         return ""
+
+    def transcript_text(self, item: TranscriptItem) -> str:
+        text = self.render_item(item)
+        return text + "\n" if text else ""
 
     def toggle_expanded(self) -> None:
         self.expanded = not self.expanded
         self._commit(self._paint(t("ui.notice.expandAll" if self.expanded else "ui.notice.collapseAll"), "dim") + "\n")
         if self.expanded:
-            for item in reversed(self.items):
-                if item.kind in {"tool", "reasoning", "diff"}:
+            for item in self.items[self.turn_start:]:
+                if item.kind in {"tool", "reasoning", "diff", "todo"}:
                     self._commit(self.render_item(item, expanded=True) + "\n")
-                    break
 
-    def live_text(self, columns: int, rows: int, tick: int = 0) -> str:
+    def live_text(self, columns: int, rows: int, tick: int = 0, *, working: bool = False) -> str:
         maximum = max(4, min(12, rows - 10))
         text = self.live.content or self.live.reasoning
         parts = []
-        if text:
+        if self.expanded and text:
             parts.append(tail(text, max(1, maximum - 2), columns))
         if self.live.tools:
             label = t("ui.activity.toolRequest", _verb(self.live.tools[-1]))
+        elif self.live.shell_tail:
+            label = t("ui.activity.toolRequest", _verb("Bash"))
         elif self.live.content:
             label = t("ui.activity.replying")
         elif self.live.reasoning:
             label = t("ui.activity.thinking")
+        elif working:
+            label = t("ui.activity.working")
         else:
             return ""
         parts.append(self._paint("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[tick % 10] + " " + label, "jade"))
         return "\n".join(parts)
 
     def replay(self) -> str:
-        return "".join(self.render_item(item) + "\n" for item in self.items)
+        return "".join(self.transcript_text(item) for item in self.items)
 
     def restore_history(self, messages: Sequence[Mapping[str, Any]]) -> None:
         calls: dict[str, dict[str, Any]] = {}
@@ -323,6 +383,7 @@ class App:
 
     def replace_history(self, messages: Sequence[Mapping[str, Any]]) -> None:
         self.items.clear()
+        self.turn_start = 0
         self.live = LiveState()
         # 重建内部展示记录时暂时关闭终端提交，由调用方决定何时重绘。
         commit, commit_item = self._commit, self._commit_item

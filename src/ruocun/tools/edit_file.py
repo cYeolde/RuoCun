@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
 
-from .paths import (
-    approvedPath,
-    atomicWrite,
-    checkReadBaseline,
-    fileLock,
-    refreshReadBaseline,
-)
+from .file_recovery import ExactEditMerge, PreparedFileWrite, runRecoverableFileWrite
+from .paths import approvedPath, checkReadBaseline
 from .schema import objectSchema
 from .types import Tool, ToolContext, ToolRejected
 
@@ -63,43 +58,49 @@ def buildEditHunk(raw: str, old: str, new: str, ctx: int = 3) -> list[str]:
 
 async def _edit(args: dict[str, Any], ctx: ToolContext) -> str:
     absolute = await approvedPath(ctx, args["path"], write=True)
-    result = await asyncio.to_thread(_edit_text, absolute, args, ctx)
+    result = await runRecoverableFileWrite(absolute, ctx, lambda: _prepare_edit(absolute, args, ctx))
+    if ctx.onFileWritten is not None:
+        ctx.onFileWritten(absolute)
     if ctx.onFileAccessed is not None:
         ctx.onFileAccessed(absolute)
     return result
 
 
-def _edit_text(absolute: str, args: dict[str, Any], ctx: ToolContext) -> str:
-    with fileLock(absolute):
-        if ctx.signal.is_set():
-            raise InterruptedError("工具调用已取消")
-        if absolute not in ctx.readFiles:
-            raise ToolRejected(f"编辑前请先用 Read 读过它:{args['path']}")
-        checkReadBaseline(absolute, args["path"], ctx)
-        try:
-            raw = Path(absolute).read_bytes().decode("utf-8", errors="replace")
-        except OSError as exc:
-            raise ToolRejected(f"编辑前无法读取文件:{args['path']}。{exc}") from exc
-        requested = args["old_string"]
-        # 用旧文本锚定替换位置。空字符串无法证明要改动的是文件里的哪一段。
-        if not requested:
-            raise ToolRejected("old_string 不能为空;请从 Read 原文复制需要替换的内容")
-        old = findActualString(raw, requested)
-        if old is None:
-            raise ToolRejected(f"未找到 old_string:{args['path']}")
-        count = raw.count(old)
-        if count > 1 and not args.get("replace_all"):
-            raise ToolRejected(f"old_string 在 {args['path']} 出现 {count} 次，不唯一。"
-                               "只改一处时，把周围未改动的文字同时带入 old_string 和 new_string。"
-                               "要替换所有匹配时请使用 replace_all。")
-        next_text = raw.replace(old, args["new_string"])
-        start_line = raw[:raw.index(old)].count("\n") + 1
-        diff = "\n```diff\n" + "\n".join(buildEditHunk(raw, old, args["new_string"])) + "\n```"
-        atomicWrite(absolute, next_text)
-        refreshReadBaseline(absolute, ctx)
-        if ctx.lang == "en":
-            return f"Edited {args['path']} ({count} replacement(s), line {start_line}){diff}"
-        return f"已编辑 {args['path']}(替换 {count} 处,行 {start_line}){diff}"
+def _prepare_edit(absolute: str, args: dict[str, Any], ctx: ToolContext) -> PreparedFileWrite:
+    if absolute not in ctx.readFiles:
+        raise ToolRejected(f"编辑前请先用 Read 读过它:{args['path']}")
+    checkReadBaseline(absolute, args["path"], ctx)
+    try:
+        data = Path(absolute).read_bytes()
+    except OSError as exc:
+        raise ToolRejected(f"编辑前无法读取文件:{args['path']}。{exc}") from exc
+    raw = data.decode("utf-8", errors="replace")
+    requested = args["old_string"]
+    # 用旧文本锚定替换位置。空字符串无法证明要改动的是文件里的哪一段。
+    if not requested:
+        raise ToolRejected("old_string 不能为空;请从 Read 原文复制需要替换的内容")
+    old = findActualString(raw, requested)
+    if old is None:
+        raise ToolRejected(f"未找到 old_string:{args['path']}")
+    count = raw.count(old)
+    if count > 1 and not args.get("replace_all"):
+        raise ToolRejected(f"old_string 在 {args['path']} 出现 {count} 次，不唯一。"
+                           "只改一处时，把周围未改动的文字同时带入 old_string 和 new_string。"
+                           "要替换所有匹配时请使用 replace_all。")
+    replacement = args["new_string"]
+    start = raw.index(old)
+    next_text = raw.replace(old, replacement)
+    start_line = raw[:start].count("\n") + 1
+    diff = "\n```diff\n" + "\n".join(buildEditHunk(raw, old, replacement)) + "\n```"
+    if ctx.lang == "en":
+        result = f"Edited {args['path']} ({count} replacement(s), line {start_line}){diff}"
+    else:
+        result = f"已编辑 {args['path']}(替换 {count} 处,行 {start_line}){diff}"
+    source = hashlib.sha256(data).hexdigest() if ctx.persistFileRecoveryEvidence is not None else None
+    merge = (ExactEditMerge(raw, start, start + len(old), replacement)
+             if source is not None and old == requested and replacement != old
+             and not args.get("replace_all") and raw.find(old, start + 1) < 0 else None)
+    return PreparedFileWrite(next_text, result, source_sha256=source, edit_merge=merge)
 
 
 editFileTool = Tool(

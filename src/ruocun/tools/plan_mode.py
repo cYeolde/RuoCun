@@ -17,12 +17,16 @@ async def _enter(_args: dict[str, Any], ctx: ToolContext) -> str:
 async def _exit(_args: dict[str, Any], ctx: ToolContext) -> str:
     if ctx.setMode is None:
         return "当前环境不支持模式切换。"
-    if ctx.askChoice is not None:
-        answer = await ctx.askChoice("已设计好方案,是否批准并退出规划模式开始实现?", ["批准,开始实现", "不批准,继续讨论"])
-        if not answer.startswith("批准"):
-            return f"用户未批准方案(回应:{answer})。仍在规划模式,根据反馈调整方案后再试。"
+    if ctx.headless or ctx.askChoice is None or ctx.planExitMode is None:
+        return "退出只读规划需要用户批准。当前会话继续保持规划模式。"
+    mode = ctx.planExitMode()
+    label = "全权放行（bypassPermissions）" if mode == "bypassPermissions" else mode
+    approve = f"批准，以 {label} 模式开始实施"
+    answer = await ctx.askChoice("是否批准当前方案？", [approve, "继续讨论"])
+    if answer != approve:
+        return f"用户选择继续规划（{answer}）。"
     ctx.setMode("normal")
-    return "已退出规划模式,切回 normal。可以开始实现方案。"
+    return f"已批准方案，当前实施模式为 {label}。"
 
 
 enterPlanModeTool = Tool(

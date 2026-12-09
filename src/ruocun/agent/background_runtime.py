@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from ..session.contract import ArchiveImport, OutboxEvent, RunRecord, RunRef
+from ..session.usage_scope import owner_fields, task_usage_owners
 from ..tools.spill import spillOutput
 from .background_types import (
     BackgroundEvent,
@@ -54,6 +55,7 @@ class BackgroundRuntime:
         self._closed = False
         self._seq = 0
         self._runs: dict[str, ExecutionSnapshot] = {}
+        self._usage_turns: dict[str, tuple[str, ...]] = {}
         self._latest: dict[str, str] = {}
         self._inbox: dict[str, BackgroundEvent] = {}
         self._waits: dict[str, WaitHandle] = {}
@@ -89,6 +91,7 @@ class BackgroundRuntime:
             self.fault = None
             self._materialFault = None
         self._runs.clear()
+        self._usage_turns.clear()
         self._latest.clear()
         self._inbox.clear()
         self._waits.clear()
@@ -102,6 +105,7 @@ class BackgroundRuntime:
                 ):
                     raise ValueError("后台检查点执行身份不匹配。")
                 self._runs[snapshot.runId] = snapshot
+                self._usage_turns[snapshot.runId] = task_usage_owners(record.snapshot)
                 self._latest[snapshot.taskId] = snapshot.runId
         for event in view.pending_events:
             raw = event.snapshot
@@ -285,7 +289,8 @@ class BackgroundRuntime:
             or not record.snapshot.get("receipt_digest")
         ):
             raise ValueError("Shell终态导入缺少原运行关闭收据。")
-        if event.type != "started" and old is None and not import_receipt:
+        registering_monitor = snapshot.kind == "monitor" and snapshot.status == "launching" and event.type == "progress"
+        if event.type != "started" and old is None and not import_receipt and not registering_monitor:
             if require_commit:
                 raise RuntimeError("后台事件缺少已登记的同一运行。")
             return
@@ -336,8 +341,11 @@ class BackgroundRuntime:
             run = record or RunRecord(
                 output.run_ref, snapshot.kind, snapshot.status, False, {}
             )
+            owners = self._usage_turns.get(snapshot.runId, task_usage_owners(run.snapshot))
+            if not owners and event.type == "started":
+                owners = task_usage_owners()
             run = replace(
-                run, snapshot={**run.snapshot, "background_execution": asdict(snapshot)}
+                run, snapshot={**run.snapshot, "background_execution": asdict(snapshot), **owner_fields(owners)}
             )
             if self.store is not None:
                 await self.flushAttachments()
@@ -350,6 +358,7 @@ class BackgroundRuntime:
                     output = saved
                     seq = output.seq
             self._runs[snapshot.runId] = snapshot
+            self._usage_turns[snapshot.runId] = owners
             if event.type == "started" or snapshot.taskId not in self._latest:
                 self._latest[snapshot.taskId] = snapshot.runId
             if produces:
@@ -389,11 +398,15 @@ class BackgroundRuntime:
         return [
             snapshot
             for snapshot in self.snapshots()
-            if snapshot.status in {"running", "canceling"}
+            if snapshot.status in {"launching", "running", "canceling"}
         ]
 
     def events(self) -> list[BackgroundEvent]:
         return list(self._inbox.values())
+
+    def pending_usage_turns(self) -> tuple[str | None, ...]:
+        return tuple(dict.fromkeys(owner for event in self._inbox.values()
+                                   for owner in self._usage_turns.get(event.snapshot.runId, ()) or (None,)))
 
     def acknowledge(self, ids: list[str]) -> None:
         self._consumed.difference_update(ids)
@@ -523,6 +536,7 @@ class BackgroundRuntime:
         self._waits.clear()
         self._inbox.clear()
         self._runs.clear()
+        self._usage_turns.clear()
         self._latest.clear()
         self._notify()
 

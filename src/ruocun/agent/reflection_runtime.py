@@ -18,6 +18,7 @@ from ..memory.memory_audit import ReflectAudit
 from ..session.contract import RunRef, ToolRef
 from ..session.conversation import Conversation
 from ..session.session import Session
+from ..session.usage_scope import track_model_task
 from .controlled_learning import hasLearningEvidence
 from .reflect_cadence import CadenceState, applyOutcome, initCadence, tickCadence
 
@@ -132,7 +133,8 @@ class ReflectionRuntime:
                     "confirmed": applied.get("confirmed", 0)})
 
     async def after_turn(self, identity: str, *, provider: str, compaction_imminent: bool = False,
-                         cancelled: Callable[[], bool] | None = None) -> None:
+                         cancelled: Callable[[], bool] | None = None, analyze: Analyze | None = None,
+                         eligible: bool | None = None) -> None:
         if not self.enabled or self.stopped or self.conversation.blocked:
             return
         await self.drain()
@@ -143,7 +145,7 @@ class ReflectionRuntime:
             messages = copy.deepcopy(self.session.messages)
             reason = ("analysis_failed" if self.controlled_budget.get("halted") else
                       "analysis_limit" if self.controlled_budget.get("analyses", 0) >= 6 else
-                      "no_learning_evidence" if not hasLearningEvidence(messages) else None)
+                      "no_learning_evidence" if not (hasLearningEvidence(messages) if eligible is None else eligible) else None)
             if reason is not None:
                 state.update(id=identity, phase="skipped", controlled=True, reason=reason)
                 await self.conversation.set_reflection_state(self.session, state)
@@ -156,10 +158,10 @@ class ReflectionRuntime:
             self.controlled_budget["analyses"] = self.controlled_budget.get("analyses", 0) + 1
             self.analysis_cancelled = cancelled if cancelled is not None else lambda: False
             self.identity = identity
-            self.task = asyncio.create_task(self.analyze(messages), name="ruocun-controlled-learning")
-            # Finish controlled publication at this paired turn boundary. The UI
-            # remains async/cancellable; no background coroutine mutates a live
-            # model/tool checkpoint while a new turn is being committed.
+            self.task = asyncio.create_task((analyze or self.analyze)(messages), name="ruocun-controlled-learning")
+            track_model_task(self.task)
+            # 普通 /exit 会触发退出取消，先在当前配对边界收尾，
+            # 让已完成的经验有机会保存。
             await asyncio.wait({self.task})
             await self.drain()
             return
@@ -179,6 +181,7 @@ class ReflectionRuntime:
         messages = copy.deepcopy(self.session.messages[:length] if fork and length > 0 else self.session.messages)
         self.identity = identity
         self.task = asyncio.create_task(self.analyze(messages), name="ruocun-reflection")
+        track_model_task(self.task)
         if provider != "deepseek" and (compaction_imminent or resolve_env("REFLECT_SYNC", self.env) == "1"):
             await asyncio.wait({self.task})
             await self.drain()

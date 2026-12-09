@@ -10,12 +10,16 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .budget import fitsMemoryBudget
 from .inject import StartupMemorySnapshot, _retentionScore
 from .policy import memoryViews
 from .store import MemoryEntry, MemoryStore
 from .validate import Verdict
+
+if TYPE_CHECKING:
+    from .project_store import ProjectMemory
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[\u3400-\u9fff]+")
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
@@ -64,6 +68,7 @@ class TaskRecallResult:
     foreign: int = 0
     skipped: int = 0
     excluded_full_ids: tuple[str, ...] = ()
+    versions: tuple[tuple[str, str], ...] = ()
 
     @property
     def statistics(self) -> dict[str, int]:
@@ -110,6 +115,17 @@ def _record(entry: MemoryEntry, verdict: Verdict) -> str:
     proof = "；".join(f"{item.session}/{item.message}/{item.toolCallId}" for item in memory.evidence[:3])
     return (f"[{entry.scope}/{memory.name}·{verdict}·{memory.trust}·rev={memory.revision}]{title}{source}"
             f"{conditions}\n{memory.text}{warning}" + (f"\n证据引用：{proof}" if proof else ""))
+
+
+async def _visible_markdown(
+    store: MemoryStore, checks_only: bool,
+) -> tuple[list[tuple[MemoryEntry, Verdict]], int, int, int]:
+    statistics: dict[str, int] = {}
+    views = await memoryViews(store, statistics=statistics)
+    entries = [(v.entry, v.verdict) for v in views
+               if not checks_only or v.entry.memory.type in ("semantic", "procedural")]
+    return (entries, statistics.get("stale", 0), statistics.get("changed", 0),
+            statistics.get("foreign", 0))
 
 
 async def _buildTaskMemory(
@@ -199,8 +215,14 @@ async def buildTaskMemory(
     excludeFullText: Collection[tuple[str, str]] = (),
     onRecall: Callable[[dict[str, int]], None] | None = None,
     startup: StartupMemorySnapshot | None = None, maxTokens: int = 4096,
+    project: ProjectMemory | None = None,
 ) -> TaskRecallResult:
     """构建原有的任务记忆补充文本，沿用默认的选择和渲染。"""
+    if project is not None and project.enabled:
+        from .project_search import buildProjectRecall
+        result = await buildProjectRecall(store, project, query, maxItems=maxItems, maxChars=maxChars,
+                                          excludeFullText=excludeFullText, startup=startup, maxTokens=maxTokens)
+        return _publish(result, onRecall)
     return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars,
                                   excludeFullText=excludeFullText, onRecall=onRecall,
                                   startup=startup, maxTokens=maxTokens)
@@ -208,9 +230,13 @@ async def buildTaskMemory(
 
 async def buildMemoryChecks(
     store: MemoryStore, query: str, *, startup: StartupMemorySnapshot,
+    project: ProjectMemory | None = None, maxItems: int = 2, maxChars: int = 2400,
 ) -> TaskRecallResult:
     """在含可信指令的 2400 字符预算内，提供至多两条旧错检查。
 
     提示供普通模型和工具循环核对，记忆存储、用量及置信度沿用原值。
     """
-    return await _buildTaskMemory(store, query, maxItems=2, maxChars=2400, startup=startup, checks=True)
+    if project is not None and project.enabled:
+        from .project_search import buildProjectRecall
+        return await buildProjectRecall(store, project, query, maxItems=maxItems, maxChars=maxChars, startup=startup)
+    return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars, startup=startup, checks=True)

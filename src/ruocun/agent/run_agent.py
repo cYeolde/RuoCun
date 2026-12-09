@@ -7,25 +7,31 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import time_ns
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from ..client.resilient import ResilientContext, ResilientResult, streamChatResilient
+from ..client.resilient import (
+    ResilientContext,
+    ResilientResult,
+    bind_request_view,
+    streamChatResilient,
+)
 from ..client.types import ChatMessage, ImageData, StreamChatOptions
 from ..config.compat import DEFAULT_COMPATIBILITY, reasoning_effort, resolve_env
 from ..config.model_selection import getAgentModel
 from ..hooks.hooks import HookRuntime
 from ..hooks.journal import HookOutcomeUnknown
+from ..memory.project_projection import filter_projection
 from ..memory.store import MemoryStore
 from ..obs.backend import observationScope, spanScope
 from ..obs.wrap import wrapRequest
 from ..permissions.runtime import PermissionRuntime
-from ..permissions.settings import PermissionMode
+from ..permissions.settings import PermissionMode, narrowMode
 from ..session.contract import (
     ArchiveImport,
     ArchiveRewrite,
@@ -37,14 +43,16 @@ from ..session.contract import (
 )
 from ..session.conversation import Conversation
 from ..session.session import Session
+from ..session.usage_scope import owner_fields, task_usage_owners
 from ..tools.agent import AgentFailure, AgentRequest
 from ..tools.registry import ToolRegistry, ToolSnapshot
 from ..tools.tool_batch import UnknownToolOutcome
 from ..tools.tools_for_mode import apiToolsForMode
-from ..tools.types import ToolContext
+from ..tools.types import ToolContext, allowedInPlan
 from .agent_defs import AgentDefinition
 from .agent_handoff import Handoff
 from .agent_hooks import startAgentHooks, stopAgentHooks
+from .agent_lifecycle import finalAgentText
 from .agent_mcp import AgentMcpRuntime
 from .agent_memory import agentMemoryPrompt
 from .background_types import ExecutionStatus
@@ -64,6 +72,7 @@ from .turn_options import (
     ContextHooks,
     ToolAuthorization,
     ToolFeedbackOptions,
+    TurnEvents,
     TurnPolicy,
 )
 from .worktree import GitBoundaryError, Worktree, finishAgentWorktree, openAgentWorktree
@@ -90,8 +99,7 @@ def buildAgentRegistry(
                              and (not is_async or tool.name in _BACKGROUND_TOOLS)
                              and (tool.name in memory_tools or (tool.name not in definition.disallowed_tools
                                   and (allowed is None or allowed == ("*",) or tool.name in allowed)))
-                             and (not plan or (tool.capability not in {"write", "exec"}
-                                              and not tool.name.startswith("mcp__"))))
+                             and (not plan or allowedInPlan(tool.name, tool.capability)))
 
 
 def _positive_integer(value: str | None, default: int) -> int:
@@ -223,16 +231,14 @@ class _AgentJournal:
 
 
 def _child_permission(parent_mode: PermissionMode, requested: str | None, definition: AgentDefinition) -> PermissionMode:
-    selected = requested if requested is not None else definition.permission_mode
-    if selected not in {None, "normal", "plan", "auto", "default", "bypassPermissions"}:
-        raise AgentFailure(f"代理权限模式无效: {selected}。")
-    if parent_mode == "plan" or selected == "plan":
-        return "plan"
-    if parent_mode == "bypassPermissions" or selected in {None, "normal"}:
-        return parent_mode
-    if selected == "bypassPermissions":
-        return "bypassPermissions"
-    return "auto" if selected == "auto" else "default"
+    mode = parent_mode
+    for selected in (definition.permission_mode, requested):
+        if selected in {None, "normal"}:
+            continue
+        if selected not in {"plan", "auto", "default", "bypassPermissions"}:
+            raise AgentFailure(f"代理权限模式无效: {selected}。")
+        mode = narrowMode(mode, cast(PermissionMode, selected))
+    return mode
 
 
 def _system_prompt(
@@ -263,7 +269,7 @@ class PreparedAgentRun:
     parent_mode: PermissionMode
     env: Mapping[str, str]
     reasoning_effort: str
-    requested_mode: Literal["normal", "plan"] | None
+    requested_mode: Literal["normal", "plan", "default", "auto"] | None
     parent_permissions: PermissionRuntime
     exact_tools: ToolSnapshot | None = None
     is_async: bool = False
@@ -297,7 +303,7 @@ def prepareAgentRun(
         child_registry = (exact_tools.copy_registry() if exact_tools is not None else
                           buildAgentRegistry(registry, definition, plan=mode == "plan", is_async=is_async))
         project_root = Path(parent_ctx.workspaceRoot).resolve()
-        workspace = project_root if cwd is None else cwd.resolve()
+        workspace = Path(parent_ctx.executionRoot).resolve() if cwd is None else cwd.resolve()
         working = Path(cwd or parent_ctx.cwd or workspace).resolve()
         if initial_messages is None:
             initial_tools = apiToolsForMode(child_registry, "plan" if mode == "plan" else "normal", parent_ctx.lang)
@@ -325,8 +331,9 @@ def prepareAgentRun(
                     "执行前调用 Skill 获取并校验当前已公布正文；预加载声明不代替版本、来源和工具依赖检查。"})
     else:
         child.messages = copy.deepcopy(initial_messages)
-    permit = permissions.forAgent(working, child, mode)
+    permit = permissions.forAgent(workspace, child, mode)
     child_ctx = replace(parent_ctx,
+                        sessionSandboxEnabled=parent_ctx.currentSandboxEnabled,
                         workspaceRoot=str(workspace), cwd=str(working), signal=child_signal,
                         createWorktree=None, activeWorktree=None,
                         readFiles=set(), readMeta={}, pendingUnverifiedWrites=set(), todoWriteRequired=None,
@@ -345,12 +352,15 @@ def prepareAgentRun(
                             eventRetentionDays=parent_ctx.memoryStore.eventRetentionDays if parent_ctx.memoryStore else 90)
                             if definition.memory else parent_ctx.memoryStore.forWorkspace(working)
                             if parent_ctx.memoryStore else None),
-                        setMode=None if mode == "plan" else permit.setMode, askChoice=None,
+                        setMode=None if mode == "plan" else permit.setMode, planExitMode=permit.planExitMode, askChoice=None,
                         requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
+                        approveExternalRead=permit.approveExternalRead, approveExternalWrite=permit.approveExternalWrite,
+                        onFileWritten=permit.recordFileWrite,
                         getShellPlan=permit.getShellPlan,
-                        sandboxPolicy=permit.sandboxPolicy,
-                        authorizeSandboxShell=permit.authorizeSandboxShell,
-                        approveSandboxWrite=permit.approveSandboxWrite,
+                        getLinuxShellPlan=permit.getLinuxShellPlan,
+                        protectedSettings=permit.protectedSettings,
+                        authorizeSandboxShell=permit.authorizeSandboxShell, shellTask=permit.shellTask,
+                        hostRetry=permit.hostRetry,
                         searchTools=lambda query: child_registry.searchAndActivateDeferred(query, parent_ctx.lang)
                         + "\n" + child_registry.searchAndActivateMcp(query))
     child_options: StreamChatOptions = {**options, "model": model, "background": True}
@@ -381,8 +391,35 @@ async def runPreparedAgent(
     on_boundary: Callable[[], Awaitable[None]] | None = None,
 ) -> TurnResult:
     """以同一套子代理回合引擎驱动同步和受管后台执行。"""
+    response_refs: list[list[str]] = []
+
     def request_model(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
+        workspace = prepared.ctx.cwd or prepared.ctx.workspaceRoot
+        response_refs.clear()
+
+        def observe(refs: list[list[str]]) -> None:
+            for ref in refs:
+                if ref not in response_refs:
+                    response_refs.append(ref)
+
+        def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
+            history_view = prepared.ctx.projectHistoryView
+            if history_view is not None:
+                return history_view(workspace, messages, observe)
+            view = prepared.ctx.projectMemoryView
+            if view is None:
+                return filter_projection(messages, lambda _identity, _version: False)
+            return view(prepared.ctx.cwd or prepared.ctx.workspaceRoot, messages)
+
+        opts, context = bind_request_view(opts, context, child_view)
+        if request is not None:
+            return request(opts, context)
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
+
+    def protect_response(message: ChatMessage) -> None:
+        prepared.ctx.historySourceRefs = tuple(ref for ref, _ in response_refs)
+        if response_refs:
+            message["ruocun_history_refs"] = list(response_refs)
 
     def api_tools() -> list[dict[str, Any]]:
         if prepared.exact_tools is not None:
@@ -392,22 +429,14 @@ async def runPreparedAgent(
 
     permit = prepared.permission
 
-    @contextmanager
-    def sandbox_call_scope() -> Iterator[None]:
-        # 旧版项目外读取的回调属于父会话，沙箱写入归子会话。
-        # 每次子代理工具调用前重置这两种单次授权。
-        with prepared.parent_permissions.callScope(), permit.callScope():
-            yield
-
     prepared.ctx.archiveRead = getattr(journal, "archive_read", None)
     prepared.ctx.archiveQuery = getattr(journal, "archive_query", None)
     context = ContextManager(prepared.session, cast(ContextJournal, journal), prepared.ctx,
                              prepared.options, dict(prepared.env), lambda _message: None,
-                             request=request or request_model, permission_mode=permit.getMode)
+                             request=request_model, permission_mode=permit.getMode)
     record = getattr(journal, "record", None)
     ref = record.run_ref if record is not None else None
     from .controlled_learning import _evidence, observeLearningSources
-    from .turn_options import TurnEvents
     memory_snapshots: dict[str, dict[str, str]] = {}
 
     def saved_tool(_call: dict[str, Any], _message: dict[str, Any]) -> None:
@@ -469,20 +498,21 @@ async def runPreparedAgent(
             return await run_turn(
                 prepared.session, prepared.options, prepared.registry, prepared.ctx,
                 authorization=ToolAuthorization(
-                    authorize_batch=permit.authorizeBatch,
-                    call_scope=(
-                        sandbox_call_scope if permit.sandboxPolicy is not None else prepared.parent_permissions.callScope
-                    ),
+                    authorize_batch=lambda calls: permit.authorizeBatch(
+                        calls, executionCwd=Path(prepared.ctx.cwd or prepared.ctx.executionRoot),
+                        workspaceRoot=Path(prepared.ctx.executionRoot)),
+                    call_scope=permit.callScope,
                     permission_mode=permit.getMode,
                 ),
-                request=request or request_model, journal=journal, tool_batch_scope=tool_batch_scope,
+                request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
                 api_tools=api_tools, on_boundary=child_boundary,
+                events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response,
+                                  on_tool_message=saved_tool),
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
                 ),
                 policy=TurnPolicy(max_turns=prepared.max_turns, reasoning_effort=prepared.reasoning_effort),
                 feedback=ToolFeedbackOptions(self_challenge=True),
-                events=TurnEvents(on_tool_message=saved_tool),
             )
     finally:
         agentApprovalSignal.reset(owner)
@@ -600,7 +630,7 @@ def createAgentRunner(
         isolation = task.isolation or definition.isolation
         eligible = manager is not None and ((isolation is None and tree is None) or (isolation == "remote" and tree is not None))
         record = RunRecord(run_ref, "fork" if task.fork else "agent", "running", False, {
-            "parent_tool_ref": asdict(parent_ref), "foreground": True, "model": child.model,
+            "parent_tool_ref": asdict(parent_ref), "foreground": True, "model": child.model, **owner_fields(task_usage_owners()),
             "agentType": definition.agent_type, "description": conversation.redact(task.task[:50]), "cwd": child_ctx.cwd,
             "workspaceRoot": child_ctx.workspaceRoot, "startedAt": time_ns() // 1_000_000,
             "output_start": len(child.messages), "output_raw_offset": agentOutputOffset(child.messages, inherited),
@@ -668,9 +698,7 @@ def createAgentRunner(
                 location = f"\n[隔离目录保留：{tree.root}。]" if tree is not None else ""
                 raise AgentFailure((outcome.error or "子代理未完成。") + location)
             activity = await agentOutputMessages(conversation, journal.record)
-            final_text = next((message["content"] for message in reversed(activity)
-                               if message.get("role") == "assistant" and isinstance(message.get("content"), str)
-                               and message["content"]), "(子代理无最终输出)")
+            final_text = finalAgentText(activity) or "(子代理无最终输出)"
             version = await asyncio.to_thread(observeVersion, str(child_ctx.cwd or child_ctx.workspaceRoot), dict(prepared.env))
             final_text = buildAgentReport(final_text, version, run_ref.run_id, prepared.dispatch_context)
             await journal.finish(child, "completed", final_text)

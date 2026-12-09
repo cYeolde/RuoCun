@@ -8,8 +8,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -42,6 +45,49 @@ class ShellExecutionPlan:
     codec: str
     analysis: ShellAnalysis
     sandbox: SandboxPolicy | None = None
+    wslDistribution: str | None = None
+    protectedSettings: tuple[str, ...] = ()
+    timeoutMs: int | None = None
+    workspaceRoot: str | None = None
+    additionalWriteDirectories: tuple[str, ...] = ()
+    privateLoopback: bool = False
+    stdoutFile: str | None = None
+    stdoutParentIdentity: tuple[int, int] | None = None
+
+    def isLocalProjectCheck(self) -> bool:
+        """常用项目检查只接受一个已解析的直接命令，其他形式继续走现有复核。"""
+        if not self.analysis.known or len(self.analysis.commands) != 1:
+            return False
+        words = self.command.strip().split()
+        if not words or any(not re.fullmatch(r"[A-Za-z0-9_./:-]+", word) for word in words):
+            return False
+        program = words[0].removesuffix(".exe")
+        if self.dialect == "cmd":
+            wrappers = self.analysis.wrappers
+            if len(wrappers) != 1 or not wrappers[0].startswith("native "):
+                return False
+            executable = Path(wrappers[0][7:])
+        elif self.wslDistribution is None:
+            resolved = shutil.which(words[0], path=dict(self.environment).get("PATH", os.defpath))
+            if not resolved:
+                return False
+            executable = Path(resolved)
+        else:
+            # Linux 测试后端将 PATH 固定为只读的 /usr/bin:/bin，工作区不会遮盖此命令。
+            executable = None
+        if executable is not None and executable.resolve().is_relative_to(Path(self.cwd).resolve()):
+            return False
+        if program == "git":
+            return (words[1:2] == ["status"] and set(words[2:]) <= {"-s", "--short", "-b", "--branch", "--porcelain"}
+                    or words[1:2] == ["diff"] and set(words[2:]) <= {"--stat", "--name-only", "--check", "--cached"})
+        options = words[1:]
+        if program in {"python", "python3"} and options[:2] == ["-m", "pytest"]:
+            options = options[2:]
+        elif program != "pytest":
+            return False
+        return all(arg in {"-q", "-v", "-x", "--disable-warnings"} or
+                   (re.fullmatch(r"(?:tests/)?test_[\w/.-]+\.py(?:::[\w]+)*", arg) is not None
+                    and ".." not in arg.split("/")) for arg in options)
 
     def summary(self) -> str:
         wrappers = "\n".join(self.analysis.wrappers)
@@ -223,21 +269,36 @@ def analyzeCmd(command: str, cwd: str, env: dict[str, str], depth: int = 0) -> S
 
 
 def buildShellPlan(
-    command: str, cwd: str, *, analyze: bool = True, environ: Mapping[str, str] | None = None,
+    command: str, cwd: str, *, analyze: bool = True, environ: Mapping[str, str] | None = None, shell: str = "native",
 ) -> ShellExecutionPlan:
     if "\0" in command:
         raise ValueError("Shell命令包含空字节，无法执行。")
     directory = str(Path(cwd).resolve())
     env = scrubbed_env(environ)
+    if shell not in {"native", "linux"}:
+        raise ValueError("不支持所请求的 Shell 类型。")
+    if shell == "linux" and os.name == "nt":
+        from .windows.wsl import distribution
+        try:
+            registration, name = distribution()
+        except (OSError, ValueError) as error:
+            raise ValueError("没有可验证的默认 WSL2 发行版，Linux 命令未执行。") from error
+        literal = bool(re.fullmatch(r" *(?:git|pytest|python3?)(?: +[A-Za-z0-9_./:-]+)* *", command))
+        analysis = ShellAnalysis(literal, (command,), (f"WSL2 {name} /bin/sh",))
+        plan = ShellExecutionPlan(command, ("/bin/sh", "-c", command), None, directory, tuple(sorted(env.items())),
+                                  "sh", "utf-8", analysis, wslDistribution=registration)
+        if analyze and plan.isLocalProjectCheck():
+            return plan
+        return replace(plan, analysis=replace(analysis, known=False, reason="explicit Linux test mode"))
     if os.name == "nt":
-        shell = Path(env.get("COMSPEC", env.get("ComSpec", str(Path(env.get("SYSTEMROOT", r"C:\Windows")) / "System32/cmd.exe"))))
-        if not shell.is_absolute() or shell.name.lower() != "cmd.exe" or not shell.is_file():
+        executable = Path(env.get("COMSPEC", env.get("ComSpec", str(Path(env.get("SYSTEMROOT", r"C:\Windows")) / "System32/cmd.exe"))))
+        if not executable.is_absolute() or executable.name.lower() != "cmd.exe" or not executable.is_file():
             raise ValueError("ComSpec必须指向绝对cmd.exe路径，请修正后重试。")
-        argv = (str(shell.resolve()), "/d", "/s", "/c", command)
+        argv = (str(executable.resolve()), "/d", "/s", "/c", command)
         command_line = f'"{argv[0]}" /d /s /c "{command}"'
         analysis = analyzeCmd(command, directory, env) if analyze else ShellAnalysis(False, (command,), reason="execution-only snapshot")
         official_cmd = (Path(env.get("SYSTEMROOT", r"C:\Windows")) / "System32/cmd.exe").resolve()
-        if shell.resolve() != official_cmd:
+        if executable.resolve() != official_cmd:
             analysis = replace(analysis, known=False, reason="custom cmd executable")
         return ShellExecutionPlan(command, argv, command_line, directory, tuple(sorted(env.items())), "cmd", "auto:oem", analysis)
     posix_shell = "/bin/sh"
@@ -250,10 +311,10 @@ def buildShellPlan(
 
 
 async def prepareShellPlan(
-    command: str, cwd: str, *, environ: Mapping[str, str] | None = None,
+    command: str, cwd: str, *, environ: Mapping[str, str] | None = None, shell: str = "native",
 ) -> ShellExecutionPlan:
     from ..permissions.bash.bash_ast import parseBashForSecurity
-    plan = await asyncio.to_thread(buildShellPlan, command, cwd, environ=environ)
+    plan = await asyncio.to_thread(buildShellPlan, command, cwd, environ=environ, shell=shell)
     payloads = plan.analysis.bashPayloads
     if plan.dialect == "bash":
         payloads = (command,)
@@ -265,3 +326,8 @@ async def prepareShellPlan(
         if result["kind"] == "simple":
             commands.extend(result["subcommands"])
     return replace(plan, analysis=replace(plan.analysis, known=known, commands=tuple(commands)))
+
+
+def supportsShellOutput(shell: str) -> bool:
+    """该后端能在沙箱内把原程序的 stdout 直接连接到指定新文件。"""
+    return shell == "native" and sys.platform in {"win32", "linux", "darwin"}

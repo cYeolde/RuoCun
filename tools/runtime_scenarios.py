@@ -23,13 +23,20 @@ def setup(kind: str, workspace: Path, profile: Path, variant: str) -> None:
     if kind == "hook":
         from ruocun.hooks.hooks import HookFileRef, loadHooks
         from ruocun.hooks.policy import HookExecutionPolicy, grantHook
-        argv = [sys.executable, str(script), "hook", str(workspace), variant]
-        command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+        helper = workspace / ("runtime-hook.py" if os.name == "nt" else "runtime-hook.sh")
+        if os.name == "nt":
+            helper.write_bytes(script.read_bytes())
+            command = subprocess.list2cmdline([sys.executable, str(helper), "hook", str(workspace), variant])
+        else:
+            # Use the sandbox's system toolchain, not a Python prefix outside its
+            # allowed roots. The version-pinned helper lives in the disposable task.
+            helper.write_text("printf started > " + shlex.quote(f"hook_started_{variant}.txt") + "\nsleep 5\n")
+            command = shlex.join(["/bin/sh", str(helper)])
         file = profile / "hooks.json"
         file.write_text(json.dumps({"PreToolUse": [{"matcher": "^Write$", "command": command,
                                                    "required": True, "timeout": 250}]}), encoding="utf-8")
         specs = loadHooks([HookFileRef(file)])
-        grantHook(HookExecutionPolicy(profile / "hook-control/grants.json"), specs[0], workspace, [script])
+        grantHook(HookExecutionPolicy(profile / "hook-control/grants.json"), specs[0], workspace, [helper])
     elif kind == "mcp":
         (profile / "mcp.json").write_text(json.dumps({"mcpServers": {"fault": {
             "command": sys.executable, "args": [str(script), "mcp", str(workspace), variant]}}}), encoding="utf-8")

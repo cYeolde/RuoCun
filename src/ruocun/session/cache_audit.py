@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from ..client.types import Usage
 from ..config.compat import resolve_env
+from .turn_usage import cache_counts
 
 
 class CacheAuditInput(TypedDict):
@@ -92,7 +93,8 @@ def cacheWireFields(body: dict[str, Any], route: str, redact: Callable[[str], st
     messages = body.get("messages", body.get("input", []))
     first = messages[0] if isinstance(messages, list) and messages else {}
     system = body.get("instructions", first.get("content", "") if isinstance(first, dict) else "")
-    dump = lambda value: redact(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    def dump(value: Any) -> str:
+        return redact(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
     options = {key: value for key, value in body.items()
                if key not in {"model", "messages", "input", "instructions", "tools"}}
     parsed = urlsplit(route)
@@ -173,7 +175,9 @@ class _Sink:
             }
         usage = inp["usage"]
         prompt = usage.get("prompt_tokens", 0)
-        hit, miss, ratio = cacheUsage(usage)
+        known = cache_counts(usage)
+        hit, miss = (known[0], known[1] - known[0]) if known is not None else (None, None)
+        ratio = known[0] / known[1] if known and known[1] else None
         event: CacheAuditEvent = {
             "agent": inp["agent"], "depth": inp["depth"], "turn": inp["turn"], "model": inp["model"],
             "prompt": prompt, "hit": hit, "miss": miss,

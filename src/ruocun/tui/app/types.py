@@ -20,6 +20,8 @@ class LiveState:
     content: str = ""
     tools: list[str] = field(default_factory=list)
     toolCount: int = 0
+    shell_tail: str = ""
+    shell_stream: str = ""
 
 
 @dataclass

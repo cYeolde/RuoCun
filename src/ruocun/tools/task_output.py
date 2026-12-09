@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
+from ..agent.agent_lifecycle import protectHistoryText
 from ..agent.runtime_context import isRuntimeContext
 from .schema import objectSchema
 from .types import Tool, ToolContext
@@ -48,9 +49,9 @@ def _render(message: dict[str, Any]) -> str:
         for call in message.get("tool_calls") or ():
             function = call["function"]
             parts.append(f"[调用 {function['name']}] {_trunc(function['arguments'])}")
-        return "\n".join(parts)
+        return protectHistoryText("\n".join(parts), message) if parts else ""
     if role in {"tool", "user"} and content:
-        return ("[结果] " if role == "tool" else "[追加消息] ") + _trunc(content)
+        return ("[结果] " if role == "tool" else "[追加消息] ") + protectHistoryText(_trunc(content), message)
     return ""
 
 

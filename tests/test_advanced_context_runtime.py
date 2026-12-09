@@ -257,9 +257,12 @@ def test_source_context_cost_status_queries_show_current_process_scope_and_do_no
         manager, session, journal, _, _, _ = _manager(
             {"RUOCUN_MAX_BUDGET": "2"}, permission_mode=lambda: "bypassPermissions",
         )
-        assert "输入 0 tok" in await manager.command("/usage")
+        initial = await manager.command("/usage")
+        assert "输入 0 tok" in initial and "历史费用不完整" not in initial
         session.usage["promptTokens"] = 4000  # R1 恢复的累计token，没有伪造历史费用桶。
         session.usage["cacheHitTokens"] = 3400
+        assert "命中率未上报" in await manager.command("/usage")
+        session.usage["cacheMissTokens"] = 600
         session.lastPromptTokens = 170_000
         original = copy.deepcopy(session.messages)
         cost = await manager.command("/cost")
@@ -267,6 +270,11 @@ def test_source_context_cost_status_queries_show_current_process_scope_and_do_no
         assert "历史费用不完整" in cost and "2.00" in cost
         assert "命中率 85.0%" in cost
         assert await manager.command("/usage") == cost
+        session.addUsage({"prompt_tokens": 300})
+        assert "命中率 85.0%，仅覆盖 4000 个已报告输入 token" in await manager.command("/usage")
+        session.usage["cacheMissTokens"] = 0
+        session.addUsage({"prompt_tokens": 200, "prompt_cache_hit_tokens": 50, "prompt_cache_miss_tokens": 150})
+        assert "命中率 25.0%，仅覆盖 200 个已报告输入 token" in await manager.command("/usage")
         assert "170,000 / 200,000 tok (85%)" in await manager.command("/context")
         status = await manager.command("/status")
         assert "模式 bypassPermissions · 开关 免审批" in status and "思考 max" in status

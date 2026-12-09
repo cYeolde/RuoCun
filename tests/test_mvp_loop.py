@@ -271,6 +271,187 @@ def test_denied_write_is_paired_without_side_effect():
     assert "拒绝" in session.messages[-2]["content"]
 
 
+def test_independent_file_finishes_while_another_file_waits_for_approval(tmp_path):
+    from ruocun.config.compat import Compatibility
+    from ruocun.permissions.runtime import createPermissionRuntime
+    from ruocun.permissions.settings import emptyPermissions
+
+    async def scenario():
+        prompted, approve_now, independent_written = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        project = tmp_path / "project"
+        project.mkdir()
+        session = Session("SYS", "m", env={})
+        async def review(requests):
+            prompted.set()
+            await approve_now.wait()
+            return {request["id"]: "once" for request in requests}
+
+        permission = await createPermissionRuntime(
+            project, tmp_path / "home", Compatibility(1, ()), session,
+            {**emptyPermissions(), "ask": ["Write(pending.txt)"]}, approve,
+            interactive=True, approvalPrompt=review, executionEnv={}, env={},
+        )
+        registry = ToolRegistry()
+        registry.register(writeFileTool)
+        registry.register(readFileTool)
+        def accessed(path):
+            if path == str(project / "independent.txt"):
+                independent_written.set()
+        ctx = ToolContext(str(project), onFileAccessed=accessed)
+        model = Model([reply(calls=[
+            call('{"path":"pending.txt","content":"approved"}', "Write", "pending"),
+            call('{"path":"independent.txt","content":"finished"}', "Write", "independent"),
+            call('{"path":"./pending.txt"}', "Read", "dependent"),
+        ]), reply("done")])
+        turn = asyncio.create_task(run_turn(
+            session, {"baseUrl": "http://127.0.0.1:1", "apiKey": "synthetic", "model": "m"},
+            registry, ctx, authorization=ToolAuthorization(authorize_batch=permission.authorizeBatch), request=model,
+        ))
+        try:
+            await asyncio.wait_for(prompted.wait(), 3)
+            await asyncio.wait_for(independent_written.wait(), 2)
+            assert (project / "independent.txt").read_text(encoding="utf-8") == "finished"
+            assert not (project / "pending.txt").exists()
+        finally:
+            approve_now.set()
+            result = await turn
+        assert result.status == "complete"
+        messages = [msg for msg in session.messages if msg.get("role") == "tool"]
+        assert [msg["tool_call_id"] for msg in messages] == ["pending", "independent", "dependent"]
+        assert "approved" in messages[-1]["content"]
+
+    asyncio.run(scenario())
+
+
+def test_earlier_local_work_finishes_before_approval_for_a_command(tmp_path):
+    async def scenario():
+        prompted, deny = asyncio.Event(), asyncio.Event()
+
+        async def review(batch):
+            decisions = {}
+            for item in batch:
+                if item.tool.name == "Bash":
+                    prompted.set()
+                    await deny.wait()
+                decisions[item.call_id] = item.tool.name != "Bash"
+            return decisions
+
+        registry = ToolRegistry()
+        registry.register(writeFileTool)
+        registry.register(execShellTool)
+        session = Session("SYS", "m", env={})
+        model = Model([reply(calls=[
+            call('{"path":"ready.txt","content":"ready"}', "Write", "early"),
+            call('{"command":"echo synthetic"}', "Bash", "command"),
+        ]), reply("done")])
+        turn = asyncio.create_task(run_turn(
+            session, {"baseUrl": "http://127.0.0.1:1", "apiKey": "synthetic", "model": "m"},
+            registry, ToolContext(str(tmp_path)), authorization=ToolAuthorization(authorize_batch=review), request=model,
+        ))
+        try:
+            await asyncio.wait_for(prompted.wait(), 3)
+            assert (tmp_path / "ready.txt").is_file()
+        finally:
+            deny.set()
+            result = await turn
+        assert result.status == "complete"
+        assert "拒绝" in session.messages[-2]["content"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name,arguments,independent", [
+    ("WebSearch", {"query": "synthetic query"}, True),
+    ("WebFetch", {"url": "https://example.invalid/fixture"}, True),
+    ("WebFetch", {"url": "https://example.invalid/fixture", "prompt": "提取"}, False),
+    ("replacement", {"query": "synthetic query"}, False),
+])
+def test_local_file_finishes_while_builtin_web_read_waits_for_permission(tmp_path, name, arguments, independent):
+    from ruocun.config.compat import Compatibility
+    from ruocun.permissions.runtime import createPermissionRuntime
+    from ruocun.permissions.settings import emptyPermissions
+    from ruocun.tools.fetch_url import fetchUrlTool
+    from ruocun.tools.web_search import webSearchTool
+
+    async def scenario():
+        prompted, release, written = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        project = tmp_path / "project"
+        project.mkdir()
+        session = Session("SYS", "m", env={})
+        async def review(items):
+            prompted.set()
+            await release.wait()
+            return {item["id"]: "deny" for item in items}
+
+        selected = replace(webSearchTool, description="synthetic replacement") if name == "replacement" else webSearchTool
+        actual = "WebSearch" if name == "replacement" else name
+        permission = await createPermissionRuntime(
+            project, tmp_path / "home", Compatibility(1, ()), session, {**emptyPermissions(), "ask": [actual]},
+            approve, interactive=True, approvalPrompt=review, executionEnv={}, env={},
+        )
+        registry = ToolRegistry()
+        for tool in (fetchUrlTool, selected, writeFileTool):
+            registry.register(tool)
+        calls = [call(json.dumps(arguments), actual, "remote"),
+                 call('{"path":"result.txt","content":"complete"}', "Write", "local")]
+        ctx = ToolContext(str(project), onFileWritten=lambda _: written.set())
+        turn = asyncio.create_task(run_turn(
+            session, {"baseUrl": "http://127.0.0.1:1", "apiKey": "synthetic", "model": "m"},
+            registry, ctx, authorization=ToolAuthorization(authorize_batch=permission.authorizeBatch),
+            request=Model([reply(calls=calls), reply("done")]),
+        ))
+        try:
+            await asyncio.wait_for(prompted.wait(), 3)
+            if independent:
+                await asyncio.wait_for(written.wait(), 2)
+                assert (project / "result.txt").read_text() == "complete"
+            else:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(written.wait(), .12)
+        finally:
+            release.set()
+            result = await turn
+        assert result.status == "complete"
+        assert (project / "result.txt").read_text() == "complete"
+        assert [m["tool_call_id"] for m in session.messages if m.get("role") == "tool"] == ["remote", "local"]
+        assert "拒绝" in session.messages[-3]["content"]
+
+    asyncio.run(scenario())
+
+
+def test_pending_external_paths_leave_capacity_for_a_local_file(tmp_path):
+    async def scenario():
+        pending, independent, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def review(_absolute):
+            pending.set()
+            await release.wait()
+            return False
+
+        project = tmp_path / "project"
+        project.mkdir()
+        registry = ToolRegistry()
+        registry.register(writeFileTool)
+        calls = [call(json.dumps({"path": str(tmp_path / f"other-{n}.txt"), "content": "outside"}), "Write", f"w{n}")
+                 for n in range(8)]
+        calls.append(call('{"path":"inside.txt","content":"inside"}', "Write", "local"))
+        ctx = ToolContext(str(project), approveExternalWrite=review, onFileAccessed=lambda path: independent.set())
+        turn = asyncio.create_task(run_turn(
+            Session("SYS", "m", env={}), {"baseUrl": "http://127.0.0.1:1", "apiKey": "synthetic", "model": "m"},
+            registry, ctx, authorization=ToolAuthorization(approve=approve), request=Model([reply(calls=calls), reply("done")]),
+        ))
+        try:
+            await asyncio.wait_for(pending.wait(), 3)
+            await asyncio.wait_for(independent.wait(), 2)
+            assert (project / "inside.txt").read_text() == "inside"
+        finally:
+            release.set()
+            result = await turn
+        assert result.status == "complete"
+        assert not tuple(tmp_path.glob("other-*.txt"))
+
+    asyncio.run(scenario())
+
+
 def test_context_limit_stops_with_history_preserved():
     session = Session("SYS", "m", env={})
     session.messages.append({"role": "user", "content": "keep"})
@@ -278,6 +459,31 @@ def test_context_limit_stops_with_history_preserved():
     assert result.status == "context_limit"
     assert "新会话" in result.error
     assert session.messages[-1] == {"role": "user", "content": "keep"}
+
+
+def test_denied_file_change_skips_the_dependent_edit_and_preserves_other_work(tmp_path):
+    from ruocun.tools.edit_file import editFileTool
+
+    (tmp_path / "target.txt").write_text("old", encoding="utf-8")
+    registry = ToolRegistry()
+    for tool in (readFileTool, writeFileTool, editFileTool):
+        registry.register(tool)
+    session = Session("SYS", "m", env={})
+    model = Model([reply(calls=[
+        call('{"path":"target.txt"}', "Read", "baseline"),
+        call('{"path":"target.txt","content":"new"}', "Write", "denied"),
+        call('{"path":"other.txt","content":"done"}', "Write", "independent"),
+        call('{"path":"./target.txt","old_string":"old","new_string":"new"}', "Edit", "dependent"),
+    ]), reply("done")])
+
+    async def review(batch):
+        return {item.call_id: item.call_id != "denied" for item in batch}
+
+    assert run(session, model, registry, context=ToolContext(str(tmp_path)),
+               authorization=ToolAuthorization(authorize_batch=review)).status == "complete"
+    assert (tmp_path / "target.txt").read_text(encoding="utf-8") == "old"
+    assert (tmp_path / "other.txt").read_text(encoding="utf-8") == "done"
+    assert "跳过" in session.messages[-2]["content"]
 
 
 def test_source_assistant_reasoning_fields_survive_tool_followup():
@@ -293,6 +499,7 @@ def test_source_assistant_reasoning_fields_survive_tool_followup():
     assert assistant["responseItems"] == first.message["responseItems"]
 
 
+@pytest.mark.native_mxc
 def test_failed_exec_skips_later_effects_in_same_batch(tmp_path):
     # 保留来源对同批停止写入、继续读取的断言，使用实际 Shell 退出状态。
     (tmp_path / "input.txt").write_text("read still runs", encoding="utf-8")

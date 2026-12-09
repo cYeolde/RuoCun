@@ -1,0 +1,92 @@
+{
+  "checked_at": "2026-12-09",
+  "repository": "hmmgotit/RuoCun",
+  "common_base": "5f588f56b95d1c1c271008d41cd89fcb34a17dbd",
+  "fork_before": "d42a7e5ab64e2d1c5c0ec0cbc411e545d1276749",
+  "upstream_main": "0018375172e6ba26d47dd772263335ea1d75ac81",
+  "releases": [
+    {
+      "tag": "v2.5.0",
+      "published": "2026-12-07T14:35:02Z",
+      "url": "https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0",
+      "body": "优化了若存的记忆系统",
+      "assets": [
+        {
+          "name": "ruocun-2.5.0-py311-none-win_amd64.whl",
+          "size": 2715588,
+          "digest": "sha256:9f145893ad328604111562922eaecc00f49d93ced8f8b85ac53582fbc8282197",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.5.0/ruocun-2.5.0-py311-none-win_amd64.whl"
+        },
+        {
+          "name": "ruocun-2.5.0.tar.gz",
+          "size": 2522472,
+          "digest": "sha256:58ee17b61a3c1a046ad5547d986a46aef30623390ad33ba0c83aebbf631bfaa5",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.5.0/ruocun-2.5.0.tar.gz"
+        },
+        {
+          "name": "SHA256SUMS",
+          "size": 192,
+          "digest": "sha256:ad1d6f77d68e3cdf343810a8c4b83f6bdd43a0464ca56d04d439fffe73c0fdb1",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.5.0/SHA256SUMS"
+        }
+      ]
+    },
+    {
+      "tag": "v2.4.3",
+      "published": "2026-12-07T11:24:48Z",
+      "url": "https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3",
+      "body": "若存 V2.4.3 将工具审批和 Shell 沙箱分开控制。新安装默认使用 Auto，获准的命令在当前系统用户的宿主环境运行。已有用户或受信项目配置的 Default 继续生效。\n\n### 使用变化\n\n- 用 `/mode` 在 Default、Auto、全权放行、Plan 之间切换。`/plan` 进入只读规划，退出后恢复此前的权限模式。显式 deny 在四种模式下都生效。\n- 用 `/sandbox on` 或启动参数 `--sandbox` 开启系统沙箱。`/sandbox` 可查看状态。Windows 原生使用 MXC，Linux 使用 Bubblewrap，macOS 使用 Seatbelt。Windows 也可显式选择 WSL2。私有 TCP 回环支持 Linux 和显式 WSL2。\n- 工具自检、项目规则批量认可、子代理权限收窄和跨工具 Git 推送限制共同生效。Auto 只接受完整的审批结论。审批服务中断时，交互用户可以单次接手，无人值守调用停止。\n- 前台报告导出在原生沙箱中受阻时，若存核实命令尚未启动后，可按当前模式审批一次宿主执行。审批卡支持翻页查看完整命令和输出路径，下一条命令仍遵循原沙箱开关。\n\n### 安装\n\nWindows x64 / CPython 3.11 用户下载下方的 wheel。源码包和 `SHA256SUMS` 一并提供。[安装与恢复](https://github.com/hmmgotit/RuoCun/blob/v2.4.3/docs/install-and-recovery.md) · [更新日志](https://github.com/hmmgotit/RuoCun/blob/v2.4.3/CHANGELOG.md)\n\n### 版本验证\n\nWindows 11 x64 对全新安装的正式 wheel 运行完整回归，853 项通过、13 项跳过。12 项适用于 POSIX 或 Seatbelt，1 项需要可选 ONNX 依赖。原生 MXC 和显式 WSL2 均已实测。Ubuntu 和 macOS 原生沙箱检查通过。托管构建与本机构建的 wheel、源码包和校验清单摘要一致。[跨平台 CI](https://github.com/hmmgotit/RuoCun/actions/runs/47807380723) · [Windows 候选包构建](https://github.com/hmmgotit/RuoCun/actions/runs/47807470951)\n",
+      "assets": [
+        {
+          "name": "ruocun-2.4.3-py311-none-win_amd64.whl",
+          "size": 2673962,
+          "digest": "sha256:a36c4544590034f74d39118798127c62a883cfc2ad1792977c8e622e9515b37f",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.4.3/ruocun-2.4.3-py311-none-win_amd64.whl"
+        },
+        {
+          "name": "ruocun-2.4.3.tar.gz",
+          "size": 2488514,
+          "digest": "sha256:42f74b4608e062a6a2f807240e435142930fba82a1a79ec919fd890cdef181f3",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.4.3/ruocun-2.4.3.tar.gz"
+        },
+        {
+          "name": "SHA256SUMS",
+          "size": 192,
+          "digest": "sha256:b5e3fc0e18c129aefee739cd6774c62090e82d8cb4f8f6365963ab199cf2daf0",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.4.3/SHA256SUMS"
+        }
+      ]
+    },
+    {
+      "tag": "v2.3.0",
+      "published": "2026-11-27T11:24:40Z",
+      "url": "https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0",
+      "body": "## 项目工程记忆\n\n若存 v2.3.0 采用 `2.2.0+memory.2` 的记忆实现。原有 Markdown 记忆继续加载。需要积累工程经验的项目，可以运行 `/memory project enable`。用 `/memory project status` 查看检索状态和来源范围。\n\n若存会结合当前任务检索已有的规则、失败线索和验证结果。检索支持关键词、代码标识符与可选的本地语义模型。本地模型不可用时继续使用关键词和代码标识符。工程摘录保留来源，更正或撤回从下一次模型请求开始生效。\n\n## 安装和升级\n\n发行附件包含 Windows x64、CPython 3.11 的 wheel、源码包和 SHA-256 校验文件。升级前退出正在运行的若存，备份用户目录的 `.ruocun` 及项目记忆，按安装说明在独立环境安装。旧版仍可从 v2.2.0 的发布页下载。[安装与回退](https://github.com/hmmgotit/RuoCun/blob/v2.3.0/docs/install-and-recovery.md) · [记忆用法](https://github.com/hmmgotit/RuoCun/blob/v2.3.0/docs/memory-design.md)\n\n## 已有评测\n\n48 道盲题中，改进版通过 37 题，v2.2.0 原版通过 34 题，同版关闭跨会话记忆后通过 32 题。改进版相对原版净增 3 题，三类反例均未退步，未达到预设的净增 5 题。6 道公开题完成 2 道三组对照，独立计分。本次发行沿用该结果，补做安装和升级验证。\n",
+      "assets": [
+        {
+          "name": "ruocun-2.3.0-py311-none-win_amd64.whl",
+          "size": 2565208,
+          "digest": "sha256:c13b6deae30c91c13db27c0f385a99df63cb12813ffc66dcbfa2f558637f9fb7",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.3.0/ruocun-2.3.0-py311-none-win_amd64.whl"
+        },
+        {
+          "name": "ruocun-2.3.0.tar.gz",
+          "size": 2397088,
+          "digest": "sha256:3a84b27d2da4553591bcda80229508640e27c41f33d13a723695cef9fbde65be",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.3.0/ruocun-2.3.0.tar.gz"
+        },
+        {
+          "name": "SHA256SUMS",
+          "size": 192,
+          "digest": "sha256:58020acbd847432440a018d6c3c0f69de7ade91131b22907471a689a60ee36b1",
+          "url": "https://github.com/hmmgotit/RuoCun/releases/download/v2.3.0/SHA256SUMS"
+        }
+      ]
+    }
+  ],
+  "limits": [
+    "Release text is an author disclosure, not independent task-level reproduction.",
+    "Release assets contain packages and SHA256SUMS, not the 48-task raw trials.",
+    "The unchanged docs/benchmark directory describes the historical 71/89 run."
+  ]
+}

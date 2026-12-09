@@ -32,7 +32,7 @@ def memoryLease(directory: Path, name: str = ".mutation.lock", *, blocking: bool
                     stream.seek(0)
                     msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
                 else:
-                    import fcntl
+                    fcntl = importlib.import_module("fcntl")
                     fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except OSError as exc:
                 raise ToolRejected("记忆维护正在由另一个进程执行，请稍后重试。") from exc

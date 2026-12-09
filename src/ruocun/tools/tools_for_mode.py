@@ -3,6 +3,7 @@ from typing import Literal
 
 from ..client.types import ApiTool
 from .registry import ToolRegistry
+from .types import allowedInPlan
 
 Mode = Literal["normal", "plan"]
 
@@ -10,4 +11,4 @@ Mode = Literal["normal", "plan"]
 def apiToolsForMode(registry: ToolRegistry, mode: Mode, lang: str | None = None) -> list[ApiTool]:
     if mode == "normal":
         return registry.toApiTools(lambda tool: registry.isMcpVisible(tool.name), lang, hideUnactivatedDeferred=True)
-    return registry.toApiTools(lambda tool: not tool.name.startswith("mcp__") and tool.capability not in ("write", "exec"), lang, hideUnactivatedDeferred=True)
+    return registry.toApiTools(lambda tool: allowedInPlan(tool.name, tool.capability), lang, hideUnactivatedDeferred=True)

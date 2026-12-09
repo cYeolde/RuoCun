@@ -249,6 +249,8 @@ async def buildCompaction(
     summary = (await opts["summarize"](copy.deepcopy(messages[:cut]))).strip()
     if not summary:
         raise CompactionError("摘要为空，原上下文保留。")
+    from ..memory.project_projection import mark_derived, memory_versions
+    summary = mark_derived(summary, memory_versions(messages[:cut]))
     archive_id = _archiveId(messages, summary_sources, "summary", opts)
     checkpoint: ChatMessage = {"role": "system", "content":
         f"[早期对话摘要]\n{summary}\n[原文归档:{archive_id}；需要细节时用 ArchiveRead。]"}
@@ -258,7 +260,7 @@ async def buildCompaction(
     result = [*[working[index] for index in anchors], checkpoint, *[working[index] for index in tail]]
     origins: list[int | None] = [*anchors, None, *[None if index in pruned else index for index in tail]]
     if pinned and pinned.strip():
-        pin = {"role": "system", "content": f"[当前任务清单]\n{pinned}"}
+        pin: ChatMessage = {"role": "system", "content": f"[当前任务清单]\n{pinned}"}
         if pinned_items is not None:
             pin["todoItems"] = copy.deepcopy(pinned_items)
         result.append(pin)

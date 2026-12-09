@@ -406,20 +406,24 @@ def test_native_sandbox_blocks_outside_write_and_network():
         workspace = base / "workspace"
         workspace.mkdir()
         outside = base / "outside.txt"
-        script = workspace / "check.py"
+        script = workspace / "check.pl"
         script.write_text(
-            "import errno,socket\nfrom pathlib import Path\n"
-            "Path('inside.txt').write_text('allowed')\n"
-            f"try:\n Path({str(outside)!r}).write_text('forbidden')\n"
-            "except PermissionError: pass\nelse: raise AssertionError('outside write allowed')\n"
-            "try:\n s=socket.socket(); s.connect(('127.0.0.1',9))\n"
-            "except OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES),repr(e)\n"
-            "else: raise AssertionError('network allowed')\n"
-            "print('sandbox verified')\n")
-        spec = HookSpec("PreToolUse", command=f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", required=True)
+            "use strict; use Socket;\n"
+            "open(my $f, '>', 'inside.txt') or die $!; print $f 'allowed'; close($f);\n"
+            f"if (open(my $o, '>', {str(outside)!r})) {{ die 'outside write allowed'; }}\n"
+            "die 'outside write not denied' unless $! == 1 || $! == 13;\n"
+            "socket(my $s, PF_INET, SOCK_STREAM, 0) or die $!;\n"
+            "connect($s, sockaddr_in(9, inet_aton('127.0.0.1'))) and die 'network allowed';\n"
+            "die 'network not denied' unless $! == 1 || $! == 13;\n"
+            "die 'missing protocol field' unless $ENV{RUOCUN_HOOK_EVENT} eq 'PreToolUse';\n"
+            "die 'missing grant env' unless $ENV{SYNTHETIC_VISIBLE} eq 'allowed';\n"
+            "die 'inherited unapproved env' if exists $ENV{SYNTHETIC_HIDDEN};\n"
+            "print 'sandbox verified';\n")
+        spec = HookSpec("PreToolUse", command=f"/usr/bin/perl {shlex.quote(str(script))}", required=True)
         policy = HookExecutionPolicy(base / "operator/grants.json")
-        grantHook(policy, spec, workspace, [script])
-        runtime = HookRuntime([spec], {}, execution_policy=policy)
+        grantHook(policy, spec, workspace, [script], env_allow=["SYNTHETIC_VISIBLE"])
+        runtime = HookRuntime([spec], {"SYNTHETIC_VISIBLE": "allowed", "SYNTHETIC_HIDDEN": "hidden"},
+                              execution_policy=policy)
         outcome = asyncio.run(runtime.run("PreToolUse", RunCtx(str(workspace)), threading.Event()))
         assert not outcome.block, outcome.reason
         assert "sandbox verified" in outcome.additional_context

@@ -8,7 +8,32 @@ from ruocun.agent.context_runtime import CompactionFailed, ContextManager
 from ruocun.agent.runtime_context import buildRuntimeContext, isRuntimeContext
 from ruocun.client.resilient import ResilientResult
 from ruocun.session.session import Session
-from ruocun.tools.types import ToolContext
+from ruocun.tools.types import ToolContext, ToolRejected
+from ruocun.tools.write_file import writeFileTool
+
+
+def test_file_write_uses_opened_workspace_and_limits_outside_approval_to_one_file(tmp_path):
+    async def scenario():
+        workspace = tmp_path / "project"
+        server = workspace / "server"
+        server.mkdir(parents=True)
+        approved = tmp_path / "reports" / "one.txt"
+        requests = []
+
+        async def approve(path):
+            requests.append(path)
+            return path == str(approved)
+
+        ctx = ToolContext(str(workspace), cwd=str(server), approveExternalWrite=approve)
+        await writeFileTool.handler({"path": "../client/output.txt", "content": "ok"}, ctx)
+        assert (workspace / "client/output.txt").read_text() == "ok" and not requests
+        await writeFileTool.handler({"path": str(approved), "content": "one"}, ctx)
+        sibling = approved.with_name("two.txt")
+        with pytest.raises(ToolRejected):
+            await writeFileTool.handler({"path": str(sibling), "content": "two"}, ctx)
+        assert requests == [str(approved), str(sibling)] and not sibling.exists()
+
+    asyncio.run(scenario())
 
 
 class Journal:

@@ -29,6 +29,7 @@ from .coordination import memoryLease
 from .frontmatter import parseMemoryFile, serializeMemory
 from .identity import agentDirectory, projectId, projectRoot
 from .types import Memory, MemoryType, Scope
+from .validate import Verdict, _validate
 
 _SCOPE_ORDER: tuple[Scope, ...] = ("project", "user", "knowledge")
 _COMMAND_ORDER: tuple[Scope, ...] = ("user", "knowledge", "project")
@@ -217,6 +218,42 @@ class MemoryStore:
     ) -> list[MemoryEntry]:
         return await asyncio.to_thread(self._load, tuple(scopes), includeSuperseded)
 
+    def projectionStates(self, versions: set[tuple[str, str]]) -> dict[tuple[str, str], Verdict]:
+        """核对本次将发送的 Markdown 版本，只为可见的引用读取文件来源。"""
+        if not versions:
+            return {}
+        project = projectIdOf(self.cwd)
+        today = self.today()
+        result: dict[tuple[str, str], Verdict] = {}
+        seen: set[str] = set()
+        for entry in self._load(_SCOPE_ORDER, False):
+            memory = entry.memory
+            if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project):
+                continue
+            identity = f"{entry.scope}/{memory.name}"
+            if identity in seen:
+                continue
+            seen.add(identity)
+            key = identity, entry.contentDigest
+            if key not in versions:
+                continue
+            if (entry.scope == "user" and memory.type in {"user", "feedback"}
+                    and memory.trust != "explicit" and memory.origin != self.projectId):
+                continue
+            from .engineering_provenance import eligible
+            if not eligible(self, memory):
+                continue
+            from .learning import learningState
+            events = [json.loads(file.read_text(encoding="utf-8"))
+                      for file in self._eventDirectory(entry).glob("*.json")]
+            if learningState(memory, events, entry.contentDigest) == "quarantined":
+                continue
+            if entry.scope == "project" or (entry.scope == "knowledge" and memory.origin == project):
+                result[key] = _validate(memory, self.cwd, today)
+            else:
+                result[key] = "stale" if memory.validUntil and memory.validUntil < today else "ok"
+        return result
+
     def _loadNative(self, scope: Scope, includeSuperseded: bool) -> list[MemoryEntry]:
         if scope not in self.allowedScopes:
             return []
@@ -293,8 +330,9 @@ class MemoryStore:
             if current is None or not self._matchesSnapshot(entry, current):
                 raise ToolRejected("记忆版本已变，未记录旧版本反馈。")
             if record["evidence"].get("learning_support") or record["evidence"].get("counterexample"):
+                from .engineering_provenance import eligible
                 from .validate import _validate
-                if _validate(entry.memory, self.cwd, self.today()) != "ok":
+                if _validate(entry.memory, self.cwd, self.today()) != "ok" or not eligible(self, entry.memory):
                     record["evidence"]["learning_support"] = False
                     record["evidence"]["counterexample"] = False
             if record["evidence"].get("learning_support"):

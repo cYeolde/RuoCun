@@ -6,21 +6,28 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import shutil
+import sys
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from ..platform.process_tree import run_foreground_plan
-from ..platform.sandbox import SandboxUnavailable, sandboxExecutionPlan
+from ..permissions.host_retry import outputTarget
+from ..platform.process_tree import (
+    ShellGroupExitUnconfirmed,
+    ShellLaunchRejected,
+    ShellOutputDenied,
+    run_foreground_plan,
+)
 from ..platform.sandbox_policy import SandboxPolicy
+from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath
-from .sandbox import prepareSandboxPlan
+from .sandbox import directoryLease, prepareShellExecutionPlan
 from .types import Tool, ToolContext, ToolRejected
 
 _PYTHON_INLINE = re.compile(r"(?:^|[\s;&|])python3?\s+-c\b")
@@ -95,22 +102,51 @@ def _spill_output(content: str, cwd: str, *, workspace_only: bool = False, polic
     )
 
 
-def _check(raw: str) -> Literal["ask"] | None:
-    try:
-        args = json.loads(raw)
-    except ValueError:
-        return None
-    return "ask" if isinstance(args, dict) and args.get("dangerouslyDisableSandbox") is True else None
-
-
 async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    lease = directoryLease(args, ctx, background=bool(args.get("background")))
+    if "stdoutFile" in args and ctx.shellTask is not None and lease is None:
+        try:
+            lease = ctx.shellTask().acquire(ctx.signal)
+        except ValueError as error:
+            raise ToolRejected(str(error)) from error
+    parent_id = None
+    try:
+        if "stdoutFile" in args:
+            info = outputTarget(args).parent.stat()
+            parent_id = (info.st_dev, info.st_ino)
+        return await _execute(args, ctx, lease, parent_id)
+    except ShellGroupExitUnconfirmed as error:
+        if lease is not None:
+            lease.fail(error)
+        raise
+    except ShellOutputDenied as error:
+        if (lease is None or lease.is_set() or not ctx.sandboxEnabled or ctx.hostRetry is None
+                or ctx.getShellPlan is None or "hostRetry" in args or parent_id is None):
+            raise ToolRejected(str(error)) from error
+        original = ctx.getShellPlan(args["command"], ctx.cwd or ctx.workspaceRoot)
+        token = ctx.hostRetry.record(args, original, lease.owner, parent_id)
+        if token is None:
+            raise ToolRejected(str(error)) from error
+        return ShellToolOutput(f"原生沙箱拒绝创建标准输出文件 {args['stdoutFile']}，用户程序尚未启动。"
+                               f"可以用原参数及 hostRetry={token} 提交一次单独审批的宿主请求。", failed=True)
+    finally:
+        if lease is not None and not lease.transferred and not lease.done.done():
+            lease.finish()
+
+
+async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | None = None,
+                   parent_id: tuple[int, int] | None = None) -> str:
     global _pythonInlineStreak, _pythonInlineNudged
     background = bool(args.get("background"))
-    unsupported = set(args) - {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories"}
+    supported = {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories",
+                 "shell", "timeout_ms", "writeScope", "privateLoopback", "stdoutFile", "hostRetry"}
+    unsupported = set(args) - supported
     if unsupported:
         return "首版不支持这些Bash参数；命令未执行：" + ", ".join(sorted(unsupported))
+    if args.get("dangerouslyDisableSandbox") is True:
+        raise ToolRejected("受管 Shell 不能整次绕过系统沙箱，命令未执行。")
     command = args["command"]
-    execution_signal = ctx.signal
+    execution_signal = lease or ctx.signal
     if execution_signal.is_set():
         return "[已中断,运行 0s]"
     sleep = re.match(r"^\s*sleep\s+(\d+(?:\.\d+)?)\s*(?:&&|;|\||$)", command)
@@ -135,27 +171,53 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         _pythonInlineStreak += 1
     else:
         _pythonInlineStreak, _pythonInlineNudged = 0, False
-    plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
-    plan = await prepareSandboxPlan(plan, ctx, args.get("additionalWriteDirectories"))
-    if plan.sandbox is not None and args.get("dangerouslyDisableSandbox") is True:
-        raise ToolRejected("Windows 沙箱已开启，不能整次绕过；请请求本次额外可写目录。")
-    # 单次绕过仅限前台命令，后台继续按既定执行边界运行。
-    disable_sandbox = not background and args.get("dangerouslyDisableSandbox") is True
-    try:
-        execution_plan = sandboxExecutionPlan(plan, disable_sandbox)
-    except SandboxUnavailable as error:
-        raise ToolRejected(str(error)) from error
+    shell = args.get("shell", "native")
+    if shell not in ("native", "linux"):
+        raise ToolRejected("不支持所请求的 Shell 类型。")
+    if shell == "linux":
+        if sys.platform not in {"linux", "win32"}:
+            raise ToolRejected("Linux 测试模式需要 Linux 或 Windows WSL2，命令未执行。")
+        if os.name == "nt" and background:
+            raise ToolRejected("WSL2 Linux 测试模式支持一次前台命令及其子进程。")
+        if ctx.getShellPlan is not None and ctx.getLinuxShellPlan is None:
+            raise ToolRejected("没有绑定本次 Linux 测试计划的审批入口。")
+        plan = (ctx.getLinuxShellPlan(command, cwd) if ctx.getLinuxShellPlan else
+                buildShellPlan(command, cwd, analyze=False, shell="linux"))
+    else:
+        plan = ctx.getShellPlan(command, cwd) if ctx.getShellPlan is not None else buildShellPlan(command, cwd, analyze=False)
+    sandbox_enabled = ctx.sandboxEnabled
+    if "hostRetry" in args:
+        if not sandbox_enabled or ctx.hostRetry is None or ctx.getShellPlan is None:
+            raise ToolRejected("宿主重试需要正在使用的沙箱和独立的一次审批。")
+        approved = ctx.hostRetry.consume(args, plan)
+        execution_plan = replace(plan, sandbox=None, stdoutFile=str(outputTarget(args)),
+                                 stdoutParentIdentity=approved.parent, timeoutMs=args.get("timeout_ms"))
+        sandbox_enabled = False
+    else:
+        if "stdoutFile" in args:
+            target = outputTarget(args)
+            plan = replace(plan, stdoutFile=str(target), stdoutParentIdentity=parent_id)
+        execution_plan = await prepareShellExecutionPlan(replace(plan, timeoutMs=args.get("timeout_ms")),
+                                                        ctx, args.get("additionalWriteDirectories"),
+                                                        scope=args.get("writeScope", "once"),
+                                                        privateLoopback=args.get("privateLoopback", False),
+                                                        description=args.get("description", ""))
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
     if background and os.name != "nt":
         raise ToolRejected("当前环境未提供可恢复Shell执行后端，命令未执行。")
-    sandboxed = execution_plan is not plan
     # 备份由宿主程序写入，子进程沙箱的路径限制在此处也需显式检查。
-    backup_notice = _backup_databases(command, plan.cwd, workspace_only=sandboxed, policy=plan.sandbox)
+    backup_notice = _backup_databases(command, plan.cwd, workspace_only=True, policy=execution_plan.sandbox)
     output_callback = ctx.onShellOutput
-    if ctx.managedShell is not None and (os.name == "nt" or background):
-        managed = await ctx.managedShell.execute(plan, execution_signal, background=background,
-                                                 onOutput=output_callback, disableSandbox=disable_sandbox)
+    if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
+        try:
+            managed = await ctx.managedShell.execute(execution_plan, execution_signal, background=background,
+                                                     onOutput=output_callback, sandbox_enabled=sandbox_enabled,
+                                                     lease=lease, prepared=True)
+        except ShellOutputDenied as error:
+            if backup_notice:
+                raise ToolRejected(f"{backup_notice}\n{error} 已生成备份，本次停止。") from error
+            raise
         if isinstance(managed, str):
             return (backup_notice + "\n" if backup_notice else "") + managed
         result = managed
@@ -185,10 +247,14 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
             execution_signal.set()
             await execution  # 等待真正的进程树退出后，再结束本地等待。
             raise
+        except ShellOutputDenied as error:
+            if backup_notice:
+                raise ToolRejected(f"{backup_notice}\n{error} 已生成备份，本次停止。") from error
+            raise
+        except ShellLaunchRejected as error:
+            raise ToolRejected(str(error)) from error
         except FileNotFoundError as error:
-            if execution_plan is plan:
-                raise
-            raise ToolRejected("沙箱启动文件或工作目录不可用，命令未执行。") from error
+            raise ToolRejected("Shell 启动文件或工作目录不可用，命令未执行。") from error
     ctx.pendingUnverifiedWrites.clear()
     if ctx.headless and ctx.todoWriteRequired is not None and (
         result.code in {132, 134, 135, 136, 139}
@@ -196,6 +262,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     ):
         ctx.todoWriteRequired["done"] = False
     parts: list[str] = []
+    if "hostRetry" in args:
+        parts.append("[本次在宿主执行；后续命令继续使用会话沙箱]")
     if observer_error is not None:
         parts.append(f"[实时输出不可用（{observer_error}）；完整工具结果保留如下]")
     if backup_notice:
@@ -204,7 +272,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
         parts.append(result.stdout.rstrip())
     if result.stderr.strip():
         parts.append("[stderr]\n" + result.stderr.rstrip())
-    status = "已中断" if result.aborted else f"exit {result.code}"
+    status = f"超时 {execution_plan.timeoutMs}ms" if result.timedOut else "已中断" if result.aborted else f"exit {result.code}"
     parts.append(f"[{status},运行 {round(result.elapsedMs / 1000)}s]")
     if inline and _pythonInlineStreak >= 3 and not _pythonInlineNudged:
         _pythonInlineNudged = True
@@ -215,7 +283,7 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     if result.aborted and re.search(r"(?:^|[\s;&|])(apt-get|apt|dpkg|aptitude)(?=\s|$|;|&|\|)", command):
         # 恢复包管理器会再次写入系统，先提示用户单独批准恢复命令。
         parts.append("[需恢复] 包管理器命令被中断；继续前请审批并执行 dpkg --configure -a 检查修复状态。")
-    content = _spill_output("\n".join(parts), plan.cwd, workspace_only=sandboxed, policy=plan.sandbox)
+    content = _spill_output("\n".join(parts), plan.cwd, workspace_only=True, policy=execution_plan.sandbox)
     return ShellToolOutput(content, failed=result.aborted or result.code != 0)
 
 
@@ -224,23 +292,32 @@ execShellTool = Tool(
     description=(
         "在工作区前台执行Shell命令，返回stdout/stderr和退出码。Windows默认使用cmd语法；"
         "PowerShell/pwsh/Bash须显式调用，按实际方言审批；非Windows使用/bin/sh。"
-        "没有超时，Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
+        "默认不设时限，可用 timeout_ms 指定毫秒数。Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
         "Shell退出后遗留的受管子孙也会停止。查询内容用Grep、查路径用Glob、读文件用Read。"
-        "系统沙箱默认关闭；RUOCUN_SANDBOX=1 时Windows使用固定独立Codex CLI/MXC，macOS/Linux沿用原生后端。"
-        "Windows开启后失败即报错且不能整次绕过；additionalWriteDirectories仅请求本次目录，仍需用户明确批准。"
+        "执行位置由用户的会话沙箱开关决定。开启沙箱而后端不可用时停止启动。"
+        "沙箱可用 additionalWriteDirectories 请求额外写目录，writeScope 指定授权时长。"
     ),
     schema={
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "要执行的Shell命令；Windows默认cmd，其他解释器显式调用"},
+            "shell": {"type": "string", "enum": ["native", "linux"],
+                      "description": "Windows 下需要任务内 TCP 服务的前台测试选 linux，使用 WSL2 /bin/sh 和独立回环。服务及客户端须在同次调用中启动。native 使用原生 Shell。"},
             "description": {"type": "string", "description": "命令的语义描述（用于审计日志）"},
+            "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "可选的本次命令及其子进程时限，单位毫秒。"},
+            "stdoutFile": {"type": "string", "minLength": 1,
+                           "description": "原生前台命令的标准输出写入此绝对路径的新文件。适合生成报告，不覆盖已有文件。"},
+            "hostRetry": {"type": "string", "minLength": 32, "maxLength": 32,
+                          "description": "在支持宿主重试的后端，以同一命令和输出参数申请单次宿主执行。填写原拒绝返回的凭据。"},
             "background": {"type": "boolean", "description": "true启动为可重连后台Shell，默认false"},
-            "dangerouslyDisableSandbox": {"type": "boolean", "description": "Windows沙箱开启时禁止；其它后端仅本次前台绕过并强制审批"},
+            "writeScope": {"type": "string", "enum": ["once", "task", "background"],
+                           "description": "额外目录默认仅限本次，task 在当前任务内复用，background 明确授权本次后台进程树。"},
+            "privateLoopback": {"type": "boolean", "description": "请求仅本次沙箱运行内的 TCP 回环。"},
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
-                                           "description": "请求本次额外可写的绝对目录；需逐次用户批准，不代表已获授权"},
+                                           "description": "请求额外可写的绝对目录；按权限模式及 writeScope 审批。WSL2 中按顺序映射到 /grants/1、/grants/2 等。"},
         },
         "required": ["command"],
         "additionalProperties": False,
     },
-    capability="exec", checkPermissions=_check, handler=_handler,
+    capability="exec", handler=_handler,
 )

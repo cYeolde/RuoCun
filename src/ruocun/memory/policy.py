@@ -32,6 +32,12 @@ async def memoryViews(store: MemoryStore, *, historical: bool = False,
         if (entry.scope == "user" and entry.memory.type in {"user", "feedback"}
                 and entry.memory.trust != "explicit" and entry.memory.origin != store.projectId):
             continue  # Legacy inferred global preferences require explicit review.
+        import asyncio
+
+        from .engineering_provenance import eligible
+        if not await asyncio.to_thread(eligible, store, entry.memory):
+            counts["stale"] = counts.get("stale", 0) + 1
+            continue
         verdict = await validateMemory(entry.memory, store.cwd, store.today())
         counts[verdict] = counts.get(verdict, 0) + 1
         if not historical and (verdict == "stale" or entry.memory.status != "active"):

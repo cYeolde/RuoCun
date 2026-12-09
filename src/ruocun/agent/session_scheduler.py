@@ -16,6 +16,7 @@ from typing import Literal, Protocol
 from ..client.types import ContentPart
 from ..session.contract import AcceptedInput
 from ..session.inputs import originalInput
+from ..session.usage_scope import bind_background_turns, task_usage_owners
 from .background_runtime import BackgroundRuntime
 from .background_types import WaitHandle
 
@@ -53,8 +54,10 @@ class SessionScheduler:
         notice: Callable[[str], None] | None = None,
         background_runtime: BackgroundRuntime | None = None,
         deliver_background: Callable[[], Awaitable[None]] | None = None,
+        on_combined_inputs: Callable[[list[str]], None] | None = None,
     ) -> None:
         self._queued, self._queue, self._consume = queued_inputs, queue_user, consume_user
+        self._on_combined_inputs = on_combined_inputs
         self._discard, self._persist_state, self._run = discard_queued, set_state, run
         self._notice = notice
         self._background, self._deliver_background = background_runtime, deliver_background
@@ -66,6 +69,7 @@ class SessionScheduler:
         self._active_generation: int | None = None
         self._signal: threading.Event | None = None
         self._active = self._scheduled = False
+        self._recovered_turn = False
         self._pump_task: asyncio.Task[None] | None = None
         self._control = asyncio.Lock()
         self._loop: tuple[asyncio.Event, asyncio.Task[None]] | None = None
@@ -219,13 +223,14 @@ class SessionScheduler:
             if self._queued() or ready:
                 self._release_wait()
                 self._state = "idle"
-        if self._state != "idle" or not (self._queued() or self._has_events()):
+        if self._state != "idle" or not (self._recovered_turn or self._queued() or self._has_events()):
             return
         self._scheduled = True
         self._pump_task = asyncio.create_task(self._pump())
 
-    async def _boundary(self, generation: int) -> bool:
+    async def _boundary(self, generation: int, *, starting: bool = False) -> bool:
         accepted = False
+        inputs: list[str] = []
         while self.is_current(generation):
             async with self._control:
                 if not self.is_current(generation):
@@ -233,15 +238,24 @@ class SessionScheduler:
                 queued = sorted(self._queued(), key=lambda item: item.seq)
                 if not queued:
                     break
-                accepted = await self._consume(queued[0].input_id) or accepted
+                if await self._consume(queued[0].input_id):
+                    inputs.append(queued[0].input_id)
+                    accepted = True
+        if len(inputs) > 1 and self._on_combined_inputs is not None:
+            self._on_combined_inputs(inputs)
         if self.is_current(generation) and self._has_events() and self._deliver_background is not None:
+            if self._background is not None:
+                owners = self._background.pending_usage_turns()
+                if owners:
+                    foreground = () if starting and not accepted else task_usage_owners()
+                    bind_background_turns(tuple(dict.fromkeys((*foreground, *owners))))
             await self._deliver_background()
             accepted = True
         return accepted and self.is_current(generation)
 
     async def _pump(self) -> None:
         self._scheduled = False
-        if self._active or self._state != "idle" or not (self._queued() or self._has_events()):
+        if self._active or self._state != "idle" or not (self._recovered_turn or self._queued() or self._has_events()):
             self._notify()
             return
         self._active = True
@@ -257,7 +271,9 @@ class SessionScheduler:
 
         try:
             await self._set_state("running")
-            work = await self._boundary(generation)
+            recovered = self._recovered_turn
+            self._recovered_turn = False
+            work = recovered or await self._boundary(generation, starting=True)
             if work and self.is_current(generation):
                 self.counters["runCalls"] += 1
                 result = await self._run(signal, boundary, generation)
@@ -353,6 +369,7 @@ class SessionScheduler:
         if self._state == "closed":
             return
         self._generation += 1
+        self._recovered_turn = False
         generation = self._generation
         self._release_wait()
         self._state = "closed" if state == "closed" else "paused"
@@ -427,7 +444,7 @@ class SessionScheduler:
         if self._state != "closed":
             self.lastError = None
 
-    async def recover(self, state: str = "foreground-only") -> None:
+    async def recover(self, state: str = "foreground-only", *, resume_turn: bool = False) -> None:
         if self._state == "closed":
             return
         if self._active or self._scheduled:
@@ -436,7 +453,7 @@ class SessionScheduler:
             self._state = "recovering"
             self._generation += 1
             self._notify()
-            recovered: State = "idle" if state in {"foreground-only", "idle", "closed"} else "paused"
+            recovered: State = "idle" if resume_turn or state in {"foreground-only", "idle", "closed"} else "paused"
             if self._background is not None:
                 handle = self._background.recoveredWait
                 if state in {"waiting", "paused"} and handle is not None:
@@ -446,8 +463,9 @@ class SessionScheduler:
                     recovered = "waiting" if state == "waiting" and not self._queued() else "paused"
                 elif self._has_events():
                     recovered = "paused"
+            self._recovered_turn = resume_turn and recovered == "idle"
             try:
-                await self._set_state(recovered)
+                await self._set_state("running" if self._recovered_turn else recovered)
             except Exception as exc:
                 self._record_error(exc)
                 self._state = "paused"

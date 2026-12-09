@@ -40,7 +40,7 @@ def _file_lock(stream: Any, *, unlock: bool = False) -> None:
         stream.seek(0)
         msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
     else:
-        import fcntl
+        fcntl = importlib.import_module("fcntl")
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 

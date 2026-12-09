@@ -22,6 +22,7 @@ from ..platform.file_contract import (
 PRODUCT = "ruocun"
 FORMAT = "ruocun-session"
 STORAGE_VERSION = 3
+SHELL_LOG_FILES = ("stdout.log", "stderr.log", "stdout.txt", "stderr.txt")
 USER_VERSION = 1
 LEGACY_SESSION_USER_VERSION = 2
 
@@ -141,6 +142,16 @@ ToolResult = str | dict[str, Any]
 
 
 @dataclass(frozen=True)
+class FileMergeIntent:
+    """恢复回合准备提交的单文件合并，路径身份由原文件证据绑定。"""
+
+    input_id: str
+    owner_epoch: int
+    observed_sha256: str
+    merged_sha256: str
+
+
+@dataclass(frozen=True)
 class ToolRecord:
     """保留工具调用的执行状态。结果未知时继续留作待核实。"""
 
@@ -151,6 +162,9 @@ class ToolRecord:
     result: ToolResult | None
     intent: Intent | None
     decision_ref: str | None
+    file_evidence: dict[str, Any] | None = None
+    file_observation: dict[str, str] | None = None
+    file_merge: FileMergeIntent | None = None
 
 
 @dataclass(frozen=True)
@@ -330,6 +344,15 @@ class RecoveryReceipt:
 
 
 @dataclass(frozen=True)
+class RecoveryAttempt:
+    """原输入的一次自动接续。已占用的次数在进程退出后仍然有效。"""
+
+    input_id: str
+    state: Literal["claimed", "finished"]
+    summary: str | None = None
+
+
+@dataclass(frozen=True)
 class RecoveryView:
     """从同一一致视图读取可恢复的检查点、执行和待处理信息。"""
 
@@ -340,6 +363,8 @@ class RecoveryView:
     pending_events: tuple[OutboxEvent, ...]
     missing_attachments: tuple[str, ...]
     decisions: tuple[dict[str, Any], ...] = ()
+    foreground_recovery: dict[str, Any] | None = None
+    recovery_attempt: RecoveryAttempt | None = None
 
 
 @dataclass(frozen=True)
@@ -392,6 +417,20 @@ class StoragePort(Protocol):
         """执行副作用前先提交意图。相同 ToolRef 已有可信结果时返回该结果。"""
         ...
 
+    def commit_file_evidence(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any]) -> None: ...
+
+    def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
+                                observation: dict[str, str]) -> None: ...
+
+    def commit_file_merge_intent(self, owner: DbOwner, input_id: str, ref: ToolRef, evidence: dict[str, Any],
+                                 observed_sha256: str, merged_sha256: str) -> bool: ...
+
+    def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None: ...
+
+    def claim_recovery_attempt(self, owner: DbOwner, input_id: str) -> bool: ...
+
+    def finish_recovery_attempt(self, owner: DbOwner, input_id: str, summary: str) -> None: ...
+
     def commit_result_and_event(
         self,
         owner: DbOwner,
@@ -418,6 +457,12 @@ class StoragePort(Protocol):
     ) -> RunRecord:
         """在同一事务内关联已批准的 Bash 意图与唯一 runner 启动身份。"""
         ...
+
+    def retire_shell_history(self, owner: DbOwner, run_ref: RunRef, directory_identity: tuple[int, int]) -> None: ...
+
+    def pending_shell_retirements(self) -> dict[str, dict[str, Any]]: ...
+
+    def finish_shell_retirement(self, owner: DbOwner, run_id: str) -> None: ...
 
     def commit_shell_run(self, owner: DbOwner, run: RunRecord) -> None:
         """核对当前写入权后保存原执行及控制租约，工具结果已确认时直接复用。"""
@@ -516,6 +561,7 @@ __all__ = [
     "checkpoint_operation_id",
     "checkpoint_request_digest",
     "RecoveryView",
+    "RecoveryAttempt",
     "RecoveryDecision",
     "RecoveryReceipt",
     "RuntimeRecord",

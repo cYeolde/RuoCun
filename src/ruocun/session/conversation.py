@@ -32,10 +32,11 @@ from .contract import (
     RunRecord,
     RunRef,
     RuntimeRecord,
+    StoreError,
     ToolRef,
     ToolResult,
 )
-from .inputs import modelInput, originalInput, packQueuedInput
+from .inputs import isHumanSubmission, modelInput, originalInput, packQueuedInput
 from .messages import flushReadImages
 from .session import Session
 from .storage_worker import StorageWorker
@@ -53,6 +54,7 @@ class Conversation:
         self.revision = 0
         self.owner_epoch = 0
         self.blocked = False
+        self.was_running_at_open = False
         self.historical_usage = False
         self._accepted_inputs: tuple[AcceptedInput, ...] = ()
         self._title = "RuoCun"
@@ -146,6 +148,8 @@ class Conversation:
                 obj.foreground_state = {"foreground-only": "idle", "running": "paused",
                                         "closed": "idle"}.get(checkpoint.background_state,
                                                               checkpoint.background_state)
+                obj.was_running_at_open = (checkpoint.background_state == "running"
+                                           and view.foreground_recovery is not None)
                 # 恢复历史总用量。分模型费用只能从当前进程重新累计。
                 for key in session.usage:
                     session.usage[key] = checkpoint.usage.get(key, 0)  # type: ignore[literal-required]
@@ -218,14 +222,14 @@ class Conversation:
         return tuple(item for item in self._accepted_inputs if item.state == "queued")
 
     async def queue_user(self, session: Session, content: str | list[dict[str, Any]], *,
-                         model_content: str | list[dict[str, Any]] | None = None) -> AcceptedInput:
+                         model_content: str | list[dict[str, Any]] | None = None, human: bool = False) -> AcceptedInput:
         """把排队输入的身份和当前检查点一起提交，确认后才返回接纳回执。"""
         async with self._checkpoint_lock:
             safe_content = self._safe(content)
             if safe_content != content or self._safe(model_content) != model_content:
                 raise ValueError("此输入含当前账户凭据，无法完整保存；未接纳排队，请保留原输入并移除凭据后重试。")
             seq = max((entry.seq for entry in self._accepted_inputs), default=0) + 1
-            item = AcceptedInput(str(uuid.uuid4()), seq, packQueuedInput(safe_content, model_content), (), "queued")
+            item = AcceptedInput(str(uuid.uuid4()), seq, packQueuedInput(safe_content, model_content, human=human), (), "queued")
             await self._commit(session, session.messages, (*self._accepted_inputs, item))
             return item
 
@@ -244,16 +248,19 @@ class Conversation:
             if self.queued_inputs()[0].input_id != input_id:
                 raise ValueError("必须按已确认输入序号消费。")
             messages = session.messages
+            original = originalInput(item.payload)
             if not rejected:
                 self._require_paired(session)
                 projected = modelInput(item.payload) if model_content is None else model_content
                 if self._safe(projected) != projected:
                     raise ValueError("模型输入无法完整保存，保留排队原文，停止本次消费。")
-                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected)}]
+                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected),
+                                        **({"ruocun_input_id": item.input_id} if projected != original else {})}]
                 if hook_context:
                     messages.append({"role": "system", "content": self.redact(hook_context)})
             replacement = replace(item, state="discarded" if rejected else "consumed",
-                                  payload=item.payload if rejected else packQueuedInput(originalInput(item.payload)))
+                                  payload=item.payload if rejected else packQueuedInput(original,
+                                                                                        human=isHumanSubmission(item.payload)))
             updated = tuple(replacement if entry.input_id == input_id else entry for entry in self._accepted_inputs)
             await self._commit(session, messages, updated)
             session.messages = messages
@@ -479,7 +486,9 @@ class Conversation:
                 "cacheHitTokens": session.usage["cacheHitTokens"],
                 "cacheMissTokens": session.usage["cacheMissTokens"],
             },
-            foreground_state, self.revision, background_checkpoint, self.redact(task_title) if task_title else None,
+            # 启动检查若再次中断，下一任会话所有者仍能核对原回合。
+            "running" if state is None and self.was_running_at_open else foreground_state,
+            self.revision, background_checkpoint, self.redact(task_title) if task_title else None,
             reflection_state,
         )
         archive_args: dict[str, Any] = {}
@@ -508,6 +517,8 @@ class Conversation:
         self._task_title = task_title
         self.reflection_state = reflection_state
         self.foreground_state = foreground_state
+        if state is not None:
+            self.was_running_at_open = False
         self._saved_background = copy.deepcopy(background_checkpoint)
 
     def bind_background(self, runtime: BackgroundRuntime) -> None:
@@ -567,6 +578,18 @@ class Conversation:
     async def intent(self, call_id: str, name: str, args: str, effect: bool) -> ToolResult | None:
         return await self.scoped_intent(ToolRef("main", call_id), name, args, effect)
 
+    async def file_evidence(self, call_id: str, evidence: dict[str, Any]) -> None:
+        ref = ToolRef("main", call_id)
+        if self._current_tool.get() != ref:
+            raise StoreError("文件核验证据与当前工具调用不匹配。")
+        merge = evidence.get("edit_merge")
+        if merge is not None and self._safe(merge) != merge:
+            # 摘要仍可核对目标，原文含有敏感内容时不保存用于自动合并的材料。
+            evidence = {key: value for key, value in evidence.items() if key != "edit_merge"}
+        if self._safe(evidence) != evidence:
+            raise StoreError("文件核验证据包含敏感值。")
+        await self.worker.enqueue_file_evidence(ref, evidence).wait()
+
     async def scoped_intent(
         self, tool_ref: ToolRef, name: str, args: str, effect: bool, *,
         agent_run: RunRef | None = None, parent_tool_ref: ToolRef | None = None,
@@ -601,6 +624,15 @@ class Conversation:
     async def commit(self, record: RunRecord) -> None:
         safe = replace(record, snapshot=self._safe(record.snapshot))
         await self.worker.enqueue_shell_run(safe).wait()
+
+    async def retire_shell_history(self, run_ref: RunRef, directory_identity: tuple[int, int]) -> None:
+        await self.worker.enqueue_shell_retirement(run_ref, directory_identity).wait()
+
+    async def pending_shell_retirements(self) -> dict[str, dict[str, Any]]:
+        return await self.worker.pending_shell_retirements()
+
+    async def finish_shell_retirement(self, run_id: str) -> None:
+        await self.worker.enqueue_finish_shell_retirement(run_id).wait()
 
     async def recover(self) -> tuple[RunRecord, ...]:
         view = await self.worker.load_recovery_view()

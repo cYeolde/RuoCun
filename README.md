@@ -4,7 +4,7 @@
 
 **Coding Agent 工程参考实现**
 
-[![发布 v2.0.0](https://img.shields.io/badge/Release-v2.0.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+[![发布 v2.5.0](https://img.shields.io/badge/Release-v2.5.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -26,53 +26,6 @@
 
 这套 21 章中文学习笔记面向写过代码、调过 API、大致了解 function calling 的读者。每章结合源码和项目案例，讲清 Agent harness 的关键设计与取舍，说明为什么这样选、条件变了该怎么判断。学完能用具体例子回答相关面试题。
 
-## 课程示例
-
-点开预览图，就能看到对应的课件原页，再顺着正文里的行号读源码。
-
-### 第 15 章 · 两次请求开头一样，模型服务能复用多少计算
-
-两次请求的 system 一样，为什么缓存命中用量还会变？左侧目录列出了整篇的阅读路线。正文把原目录、切到工作树和工具重排三种请求放在同一张 A／B／C 对照表里，逐项比较工具顺序和请求前缀。
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/prefix-cache.html"><img alt="第 15 章首屏，包含左侧目录、文章标题和三次请求对照" src="docs/assets/lesson-layout-16.png"></a>
-
-把三次请求并排，先找到共同开头从哪一处断开，再用服务回包核对实际命中量。章末还可以用面经自测。 [直达 A／B／C 请求表](https://hmmgotit.github.io/RuoCun/learning/revised/prefix-cache.html#prefix-as-sequence)
-
-<details>
-<summary>第 4 章 · 改价怎样找对位置、保留已有修改并验对结果？</summary>
-
-同事给会员函数加了一行日志。即使普通价函数的原文还能唯一匹配，这次 `Edit` 为什么要先停下来？
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/file-editing.html"><img alt="第 4 章首屏，包含左侧目录和订单预览仍显示 200 元的案例" src="docs/assets/lesson-layout-06.png"></a>
-
-</details>
-
-<details>
-<summary>第 16 章 · 上一次的经验，这次还能照着用吗</summary>
-
-照着上次的经验跑测试，退出码是 0。怎样确认测试走的就是会员页面正在用的代码？
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/memory-use.html"><img alt="第 16 章首屏，包含左侧目录与旧测试和当前页面的入口对照" src="docs/assets/lesson-layout-17.png"></a>
-
-</details>
-
-<details>
-<summary>展开文件编辑、摘要回查与经验验证的课件图解</summary>
-
-**第 4 章** · 下一次编辑时，磁盘上的文件跟刚才读取的一样吗？
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/file-editing.html#stale-observation"><img width="680" alt="读取基线图，对比原文件记录与后来发生变化的磁盘记录" src="docs/learning/revised/figures/file-baseline-engineering.svg"></a>
-
-**第 14 章** · 做了两次压缩以后，如何沿着旧摘要找回会员订单的测试回执？
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/archive-retrieval.html#summary-lineage-paths"><img width="680" alt="摘要 2 通过直接原文和旧摘要两条路线找到原始消息" src="docs/learning/revised/figures/archive-lineage-engineering.svg"></a>
-
-**第 16 章** · 上次的回归用例在当前任务里还测得到正确入口吗？
-
-<a href="https://hmmgotit.github.io/RuoCun/learning/revised/memory-use.html#memory-case"><img width="680" alt="旧测试仍走旧函数，当前页面已经走另一条入口" src="docs/learning/revised/figures/memory-current-entry-engineering.svg"></a>
-
-</details>
-
 ## 五题缓存对照
 
 **五道同题实测，若存输入缓存命中率 99.34%，DeepSeek Harness 为 99.07%。**
@@ -93,6 +46,8 @@
 ## Terminal-Bench 2.1
 
 **在 Terminal-Bench 2.1 项目自测中，若存通过 71 / 89 项任务（79.78%）。与官方榜的 Codex + GPT‑6 Astra（xhigh，85.8%）相差约 6 个百分点，按 89 题折算约 5 题。**
+
+89 题共记录 4,927 次 API 请求，其中 4,922 次有确认用量。按这些请求的输入 token 汇总，**缓存命中率为 99.22%**（348,210,560 / 350,961,719）。先计算每题的缓存命中率，再对 89 题等权平均，得到 **98.82%**。
 
 89 题自测使用 DeepSeek 官方模型 **DeepSeek-V4.1-Flash-1017**，API 模型名为 `deepseek-flash`，主请求配置为 `max`。五题缓存对照的双方也使用该模型，前三题的主请求配置为 `high`，后两题为 `max`。 [模型版本](https://api-docs.deepseek.com/updates/#deepseek-v41-flash-1017-update) · [五题对照条件](docs/benchmark/README.md#五道同题的缓存命中)
 
@@ -123,17 +78,37 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 比如上次分页遇到空页时提前退出了。可以把经验记成「空页仍有下一页游标时，继续翻页」，并附上空页后成功读到下一页的测试证据。遇到相似任务，先核对当前接口是否仍遵循这个规则，再跑相应用例确认。
 
-普通 CLI 默认加载启动记忆快照，`--memory-strategy task` 可为新任务补充相关经验。自动学习默认关闭，显式启用 `--memory-learning controlled` 后，若存可从项目里的纠错和验证结果提炼新经验。 [记忆设计](docs/memory-design.md)
+从 v2.3.0 起，默认使用新版记忆实现，普通 CLI 启动时仍加载已有记忆。用 `/memory project enable` 在当前工作区开启工程记忆，跨会话复用规则、失败线索和验证结果。用 `/memory project status` 查看来源范围、占用和检索状态。[记忆设计与操作](docs/memory-design.md)
+
+## v2.4.2 的崩溃恢复
+
+重新打开原会话后，若存会核验留存的 Shell 回执和文件结果。证据和原授权齐备时，最多自动接续一次。有可信合并材料的单处 `Edit` 可以保留双方改动并续跑，同一处有不同改法时可以用 `/recovery` 查看差异和候选。[安装与恢复](docs/install-and-recovery.md)
+
+## v2.4.3 的工具审批与 Shell 沙箱
+
+新安装首次启动使用 Auto，受管 Shell 在当前用户的宿主环境运行。已有的用户级 Default 和受信项目的 Default 设置继续生效。`/mode` 可切换 Default（人工审批）、Auto（AI 审批）、全权放行和 Plan（只读规划）。用 `/plan` 进入规划，批准方案时会显示恢复的执行模式。工具与动作的显式 deny 在四种模式都生效。例如可用 `/permissions add deny Action(git.push)` 禁止专用推送工具和能够识别的 Shell 推送。
+
+用 `--sandbox` 启动时启用系统沙箱，或在会话中用 `/sandbox on`、`/sandbox off` 切换。`/sandbox` 查看当前状态。权限模式和沙箱开关分别保存于当前会话的运行状态。项目规则扩大免审范围后，用 `/permissions review` 查看具体变更，再输入显示的批量认可命令。[权限与沙箱规格](.scratch/tool-permissions-and-sandbox-20261207/spec.md)
+
+## v2.4.0 的桌面终端
+
+使用 DeepSeek 官方 Flash、Pro 时，可在底部查看本轮估算费用和会话累计缓存命中率。默认收起思考和工具详情，按 `Ctrl+O` 展开或收起。网页搜索会说明来源受限的原因，新闻查询还会尝试匹配的发布方订阅源。[更新日志](CHANGELOG.md)
 
 ## 快速开始
 
-当前发布包面向 **Windows x64 / CPython 3.11**。从 [v2.0.0 Release](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0) 下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。
+当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.0.0-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-2.5.0-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
+
+启用沙箱后，Windows 原生命令使用 Microsoft MXC，Linux 使用 Bubblewrap，macOS 使用 Seatbelt。Windows 上显式选用 Linux 测试环境时，前台 Bash 可在 WSL2 内使用 Bubblewrap。所选后端不可用时，本条命令停止并报告原因。[Windows 沙箱与本地服务测试](docs/windows-sandbox.md)
+
+三个原生后端都支持前台报告导出。例如用 `stdoutFile` 指定报告的新文件路径后，若系统沙箱在生成器启动前拒绝创建该文件，可以为原命令单独申请一次宿主执行。Default 询问用户，Auto 按宿主权限重新审批，全权放行遵守硬性限制，Plan 阻止执行。下一条命令继续使用原沙箱设置。[报告导出与审批条件](docs/windows-sandbox.md#将报告直接写入新文件)
+
+需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。[原生能力与实测边界](.scratch/tool-permissions-and-sandbox-20261207/issues/04-backends.md)
 
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 
@@ -142,6 +117,8 @@ py -3.11 -m venv .venv
 ## 面试源码学习补充
 
 如果要按源码和项目证据准备面试，可从 [21 章源码索引与文档盘点](study/README.md) 开始，配合 [工程补遗](study/ENGINEERING-EXTRAS.md)、[3 天学习计划](study/3-DAY-PLAN.md)、[面试演练](study/INTERVIEW.md) 和 [部署与验证边界](study/DEPLOYMENT.md)。
+
+**2026-12-09 同步：**已整合上游 v2.5.0，并保留受控经验晋级、Skill 独立验收／发布／回滚、Hook 强制检查与共享预算。作者新增 48 题记忆盲测披露，Terminal-Bench 71/89 仍是历史成绩；当前融合版尚未完成真实模型重测。见[改动对照、取舍与评测证据](study/UPSTREAM-SYNC-2026-12-09.md)。
 
 ## 许可证
 

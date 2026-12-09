@@ -16,11 +16,14 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 import ruocun
 from ruocun.agent.runtime_context import isRuntimeContext
-from ruocun.platform.windows.durable_file import ensure_private_dir
+from ruocun.platform.windows.durable_file import atomic_publish, ensure_private_dir
 
 
+@pytest.mark.native_mxc
 def test_seven_tools_approval_and_normal_reopen(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -141,15 +144,17 @@ def test_seven_tools_approval_and_normal_reopen(tmp_path):
                 delta = {"content": "first complete" if len(captured) == 3 else "reopen complete"}
             if "输出两个块：先在 <分析>" in last and "<摘要>" in last:
                 delta = {"content": "<摘要>synthetic-compacted-summary</摘要>"}
-            self.respond(delta, "tool_calls" if len(captured) in (1, 2) else "stop")
+            self.respond(delta, "tool_calls" if len(captured) in (1, 2) else "stop",
+                         with_usage=last != "合成服务商省略本次用量")
 
-        def respond(self, delta, finish):
+        def respond(self, delta, finish, *, with_usage=True):
             frames = [
                 {"choices": [{"delta": delta}]},
                 {"choices": [{"delta": {}, "finish_reason": finish}]},
-                {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
-                                          "prompt_tokens_details": {"cached_tokens": 2}}},
             ]
+            if with_usage:
+                frames.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                                                        "prompt_tokens_details": {"cached_tokens": 2}}})
             data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
             data += "data: [DONE]\n\n"
             self.send_response(200)
@@ -168,7 +173,7 @@ def test_seven_tools_approval_and_normal_reopen(tmp_path):
         "model": "glm-5.3-flash", "key": "synthetic-key",
     }}}), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k in {
-        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP", "RUOCUN_MXC_EXEC",
     }}
     env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                ProgramData=str(home / "program-data"), PYTHONNOUSERSITE="1", PIP_CONFIG_FILE="NUL",
@@ -235,7 +240,7 @@ def test_seven_tools_approval_and_normal_reopen(tmp_path):
                                 input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
         assert second.returncode == 0, second.stdout + second.stderr
         assert "reopen complete" in second.stdout
-        assert "历史费用不完整" in second.stdout
+        assert "历史费用不完整" not in second.stdout and "旧版缺少逐次用量回执" not in second.stdout
         assert len(captured) == 4
         cache_file, = (native / "sessions").glob("*/*/cache.jsonl")
         cache_before_query = cache_file.read_bytes()
@@ -249,9 +254,10 @@ def test_seven_tools_approval_and_normal_reopen(tmp_path):
                                input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
         assert query.returncode == 0, query.stdout + query.stderr
         assert "模式 bypassPermissions · 开关 免审批" in query.stdout
-        assert "输入 40 tok(cache 命中 8,命中率 20.0%)· 输出 20 tok" in query.stdout
-        assert "本次进程费用:约 ￥0.0000（历史费用不完整）" in query.stdout
-        assert "本次进程预算:提醒阈值 ￥0.020 · 达到预算硬停" in query.stdout
+        assert "会话缓存命中 20.0%（8 / 40 个已报告输入 token）" in query.stdout
+        assert "缓存明细覆盖 4/4 次请求 · 输入 40 · 输出 20" in query.stdout
+        assert "会话费用 约 ¥0.0000832" in query.stdout and "第三方渠道采用参考价" in query.stdout
+        assert "本次进程预算（按已知估算额） 提醒阈值 ￥0.020 · 达到预算硬停" in query.stdout
         assert "上下文 0%" in query.stdout and len(captured) == 4
         assert cache_file.read_bytes() == cache_before_query
         assert "synthetic-reopened-memory" in captured[3]["messages"][0]["content"]
@@ -319,6 +325,37 @@ def test_seven_tools_approval_and_normal_reopen(tmp_path):
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=10)
+
+        # 旧版的会话数据库与缓存审计均可保留，升级前没有逐请求费用账本。
+        # 使用只有文字的保存点，避免迁移一场含 Shell、图像和任务材料的会话时遗失它的其他文件。
+        before_seed = set((native / "sessions").glob("*/*/session.db"))
+        seed = subprocess.run(command + ["--no-memory", "合成旧格式会话样本"], cwd=home, env=env,
+                              input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
+        assert seed.returncode == 0 and "reopen complete" in seed.stdout, seed.stdout + seed.stderr
+        seed_db, = set((native / "sessions").glob("*/*/session.db")) - before_seed
+        legacy_home = tmp_path / "v23"
+        legacy_session = legacy_home / seed_db.parent.relative_to(home)
+        (legacy_home / ".ruocun").mkdir(parents=True)
+        for folder in (legacy_session.parent.parent, legacy_session.parent, legacy_session):
+            ensure_private_dir(folder)
+        atomic_publish(legacy_session / "session.db", seed_db.read_bytes())
+        atomic_publish(legacy_session / "cache.jsonl", seed_db.with_name("cache.jsonl").read_bytes())
+        legacy_env = {**env, "HOME": str(legacy_home), "USERPROFILE": str(legacy_home),
+                      "APPDATA": str(legacy_home), "LOCALAPPDATA": str(legacy_home)}
+        legacy = subprocess.run(command + ["--no-memory", "--continue", seed_db.parent.name, "/usage"], cwd=legacy_home,
+                                env=legacy_env, input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
+        assert legacy.returncode == 0, legacy.stdout + legacy.stderr
+        assert "旧版缺少逐次用量回执" in legacy.stdout and "历史用量缺少逐次回执" in legacy.stdout
+        assert "会话费用 金额待确认" in legacy.stdout
+
+        missing = subprocess.run(command + ["--no-memory", "--continue", saved_session, "合成服务商省略本次用量"],
+                                 cwd=home, env=env, input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
+        assert missing.returncode == 0 and "reopen complete" in missing.stdout, missing.stdout + missing.stderr
+        partial = subprocess.run(command + ["--no-memory", "--continue", saved_session, "/usage"], cwd=home, env=env,
+                                 input="", text=True, encoding="utf-8", capture_output=True, timeout=20)
+        assert partial.returncode == 0, partial.stdout + partial.stderr
+        assert "缓存明细覆盖 4/5 次请求" in partial.stdout and "旧版缺少逐次用量回执" not in partial.stdout
+        assert "会话费用 已知估算 ¥0.0000832 · 1 次未能计价" in partial.stdout
     finally:
         server.shutdown()
         server.server_close()

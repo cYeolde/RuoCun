@@ -17,12 +17,14 @@ from typing import TYPE_CHECKING, Any, Callable, TypeVar
 from ..platform.windows.durable_file import (
     PrivateDirectory,
     atomic_publish,
+    local_path,
     verify_private_file,
 )
 from .contract import (
     FORMAT,
     LEGACY_SESSION_USER_VERSION,
     PRODUCT,
+    SHELL_LOG_FILES,
     STORAGE_VERSION,
     USER_VERSION,
     AcceptedInput,
@@ -33,6 +35,7 @@ from .contract import (
     CheckpointOperation,
     CorruptDatabaseError,
     DbOwner,
+    FileMergeIntent,
     IdentityProvider,
     Intent,
     MissingCheckpointError,
@@ -40,6 +43,7 @@ from .contract import (
     OwnerConflictError,
     OwnerFencedError,
     ProcessIdentity,
+    RecoveryAttempt,
     RecoveryDecision,
     RecoveryReceipt,
     RecoveryView,
@@ -172,6 +176,19 @@ def _put_meta(con: "sqlite3.Connection", key: str, value: Any) -> None:
     )
 
 
+def _recovery_attempt_key(input_id: str) -> str:
+    return "foreground_recovery_attempt:" + input_id
+
+
+def _decode_recovery_attempt(input_id: str, saved: Any) -> RecoveryAttempt:
+    if isinstance(saved, dict) and type(saved.get("owner_epoch")) is int:
+        if saved.get("state") == "claimed" and saved.get("summary") is None:
+            return RecoveryAttempt(input_id, "claimed")
+        if saved.get("state") == "finished" and isinstance(saved.get("summary"), str):
+            return RecoveryAttempt(input_id, "finished", saved["summary"])
+    raise CorruptDatabaseError("自动接续记录格式无效。")
+
+
 def _decode_process_identity(data: dict[str, Any]) -> ProcessIdentity:
     return ProcessIdentity(
         host=str(data["host"]), boot=str(data["boot"]),
@@ -215,6 +232,20 @@ def _decode_intent(data: dict[str, Any] | None) -> Intent | None:
     )
 
 
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _decode_file_merge_intent(data: Any) -> FileMergeIntent | None:
+    if data is None:
+        return None
+    if (not isinstance(data, dict) or not isinstance(data.get("input_id"), str) or not data["input_id"]
+            or type(data.get("owner_epoch")) is not int or data["owner_epoch"] < 1
+            or not _is_sha256(data.get("observed_sha256")) or not _is_sha256(data.get("merged_sha256"))):
+        raise CorruptDatabaseError("自动合并意图记录格式无效。")
+    return FileMergeIntent(data["input_id"], data["owner_epoch"], data["observed_sha256"], data["merged_sha256"])
+
+
 def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
     ref = _decode_tool_ref(dict(data["tool_ref"]))
     result = data.get("result")
@@ -228,6 +259,9 @@ def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
         result=result,
         intent=_decode_intent(data.get("intent")),
         decision_ref=data.get("decision_ref"),
+        file_evidence=data.get("file_evidence"),
+        file_observation=data.get("file_observation"),
+        file_merge=_decode_file_merge_intent(data.get("file_merge")),
     )
 
 
@@ -357,6 +391,22 @@ def _all_tools(con: "sqlite3.Connection") -> list[ToolRecord]:
         _decode_tool_record(_loads(row[0]))
         for row in con.execute("SELECT json FROM tools").fetchall()
     ]
+
+
+def _references_shell_output(tool: ToolRecord, run_ref: RunRef) -> bool:
+    """关联已提交的读日志工具与原任务，不依赖工具结果的展示格式。"""
+    if tool.state != "result_committed" or tool.name not in {"BashOutput", "TaskWait"}:
+        return False
+    try:
+        args = _loads(tool.args)
+    except ValueError:
+        return False
+    if not isinstance(args, dict):
+        return False
+    if tool.name == "BashOutput":
+        return args.get("id") == run_ref.run_id
+    ids = args.get("ids")
+    return isinstance(ids, list) and (run_ref.task_id in ids or run_ref.run_id in ids)
 
 
 def _all_runs(con: "sqlite3.Connection") -> list[RunRecord]:
@@ -624,14 +674,22 @@ class DurableStore:
                         if statement.strip():
                             con.execute(statement)
                     con.execute(f"PRAGMA user_version={USER_VERSION}")
-                    _put_meta(con, "identity", {
+                    cwd = self._cwd.resolve()
+                    identity: dict[str, Any] = {
                         "product": PRODUCT,
                         "format": FORMAT,
                         "storage_version": STORAGE_VERSION,
                         "user_version": USER_VERSION,
                         "session_id": self._session_id,
-                        "canonical_cwd": str(self._cwd.resolve()),
-                    })
+                        "canonical_cwd": str(cwd),
+                    }
+                    try:
+                        directory = cwd.stat()
+                    except OSError:
+                        pass
+                    else:
+                        identity["workspace_directory"] = [directory.st_dev, directory.st_ino]
+                    _put_meta(con, "identity", identity)
                 transaction(con, initialize)
             self._verify_database_files()
         except BaseException as exc:
@@ -814,6 +872,139 @@ class DurableStore:
 
         return self._atomic(owner, body)
 
+    def commit_file_evidence(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            record = _read_tool(con, ref)
+            if (record is None or record.name not in {"Write", "Edit"} or record.state != "started"
+                    or record.intent is None or not record.intent.side_effect
+                    or record.intent.owner_epoch != owner.owner_epoch):
+                raise StoreError("文件恢复证据缺少当前已授权的写入意图。")
+            if record.file_evidence is not None and record.file_evidence != evidence:
+                raise StoreError("同一文件写入意图的核验基线发生变化。")
+            _put_tool(con, replace(record, file_evidence=evidence))
+
+        self._atomic(owner, body)
+
+    def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
+                                observation: dict[str, str]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            record = _read_tool(con, ref)
+            if (record is None or record.name not in {"Write", "Edit"} or record.intent is None
+                    or record.file_evidence != evidence or record.decision_ref is not None
+                    or record.state != "outcome_unknown"
+                    and (record.file_observation or {}).get("status") not in {"target_satisfied", "merge_satisfied"}):
+                raise StoreError("待核验文件操作或证据已变化。")
+            status = observation.get("status")
+            if status == "merge_satisfied":
+                merge = record.file_merge
+                if (record.name != "Edit" or merge is None or merge.owner_epoch > owner.owner_epoch
+                        or observation.get("source") != "workspace-read"
+                        or observation.get("currentSha256") != merge.merged_sha256):
+                    raise StoreError("合并结果缺少可核对的恢复意图。")
+                result = "[自动恢复：合并结果已核验] " + observation["reason"] + "原调用回执缺失。"
+                record = replace(record, state="result_committed", result=result)
+            elif status == "target_satisfied":
+                result = "[自动恢复：目标文件内容已核验] " + observation["reason"] + "原调用回执缺失。"
+                record = replace(record, state="result_committed", result=result)
+            else:
+                record = replace(record, state="outcome_unknown", result=None)
+            _put_tool(con, replace(record, file_observation=observation))
+
+        self._atomic(owner, body)
+
+    def commit_file_merge_intent(self, owner: DbOwner, input_id: str, ref: ToolRef, evidence: dict[str, Any],
+                                 observed_sha256: str, merged_sha256: str) -> bool:
+        """先存合并目标摘要，再允许当前接续所有者尝试一次写入。"""
+        def body(con: "sqlite3.Connection") -> bool:
+            if (ref.scope != "main" or not isinstance(evidence.get("edit_merge"), dict)
+                    or not _is_sha256(observed_sha256) or not _is_sha256(merged_sha256)):
+                return False
+            marker = _read_meta(con, "foreground_recovery")
+            claim = _read_meta(con, _recovery_attempt_key(input_id))
+            raw = _read_meta(con, "checkpoint")
+            if (not isinstance(marker, dict) or marker.get("input") != input_id
+                    or not isinstance(marker.get("calls"), list) or ref.tool_call_id not in marker["calls"]
+                    or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
+                    or not isinstance(claim, dict) or claim.get("owner_epoch") != owner.owner_epoch
+                    or _decode_recovery_attempt(input_id, claim).state != "claimed" or not isinstance(raw, dict)):
+                return False
+            checkpoint = _decode_checkpoint(raw)
+            latest = next((entry for entry in reversed(checkpoint.accepted_inputs) if entry.state == "consumed"), None)
+            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                return False
+            record = _read_tool(con, ref)
+            if (record is None or record.name != "Edit" or record.state != "outcome_unknown"
+                    or record.intent is None or not record.intent.side_effect
+                    or record.intent.owner_epoch != marker["owner_epoch"]
+                    or record.decision_ref is not None or record.file_evidence != evidence
+                    or record.file_merge is not None):
+                return False
+            observation = record.file_observation or {}
+            if (observation.get("status") != "conflict" or observation.get("source") != "workspace-read"
+                    or observation.get("currentSha256") != observed_sha256
+                    or any(other.state != "result_committed" for other in _all_tools(con) if other.tool_ref != ref)
+                    or any(run.status == "unknown" for run in _all_runs(con))):
+                return False
+            merge = FileMergeIntent(input_id, owner.owner_epoch, observed_sha256, merged_sha256)
+            _put_tool(con, replace(record, file_merge=merge))
+            return True
+
+        return self._atomic(owner, body)
+
+    def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            raw = _read_meta(con, "checkpoint")
+            if not isinstance(raw, dict):
+                raise MissingCheckpointError("自动续跑标记缺少保存点。")
+            checkpoint = _decode_checkpoint(raw)
+            if checkpoint.background_state != "running" or not any(
+                item.state == "consumed" and item.input_id == marker["input"] for item in checkpoint.accepted_inputs
+            ):
+                raise StoreError("没有匹配的已接受前台回合。")
+            if any(_read_tool(con, ToolRef("main", call_id)) is not None for call_id in marker["calls"]):
+                return
+            _put_meta(con, "foreground_recovery", {**marker, "owner_epoch": owner.owner_epoch})
+
+        self._atomic(owner, body)
+
+    def claim_recovery_attempt(self, owner: DbOwner, input_id: str) -> bool:
+        """先持久化占用原输入的唯一一次自动接续，再允许运行。"""
+        def body(con: "sqlite3.Connection") -> bool:
+            marker = _read_meta(con, "foreground_recovery")
+            raw = _read_meta(con, "checkpoint")
+            if (not isinstance(marker, dict) or marker.get("input") != input_id
+                    or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
+                    or not isinstance(raw, dict)):
+                return False
+            checkpoint = _decode_checkpoint(raw)
+            latest = next((entry for entry in reversed(checkpoint.accepted_inputs)
+                           if entry.state == "consumed"), None)
+            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                return False
+            key = _recovery_attempt_key(input_id)
+            if con.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone() is not None:
+                return False
+            _put_meta(con, key, {"state": "claimed", "owner_epoch": owner.owner_epoch})
+            return True
+
+        return self._atomic(owner, body)
+
+    def finish_recovery_attempt(self, owner: DbOwner, input_id: str, summary: str) -> None:
+        """存储接续摘要，保留原工具记录及已经使用的尝试次数。"""
+        def body(con: "sqlite3.Connection") -> None:
+            key = _recovery_attempt_key(input_id)
+            saved = _read_meta(con, key)
+            if not isinstance(saved, dict) or saved.get("owner_epoch") != owner.owner_epoch:
+                raise StoreError("自动接续没有匹配的执行所有者。")
+            attempt = _decode_recovery_attempt(input_id, saved)
+            if attempt.state == "finished":
+                if attempt.summary != summary:
+                    raise StoreError("自动接续收尾与已保存摘要不一致。")
+                return
+            _put_meta(con, key, {**saved, "state": "finished", "summary": summary})
+
+        self._atomic(owner, body)
+
     @staticmethod
     def _verify_background_agent(con: "sqlite3.Connection", owner: DbOwner, run: RunRecord, *, registering: bool = False) -> RunRecord | None:
         data = run.snapshot
@@ -995,6 +1186,60 @@ class DurableStore:
     def commit_shell_run(self, owner: DbOwner, run: RunRecord) -> None:
         self._atomic(owner, lambda con: self._save_shell_run(con, run))
 
+    def retire_shell_history(self, owner: DbOwner, run_ref: RunRef, directory_identity: tuple[int, int]) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            pending = _read_meta(con, "shell_retirements") or {}
+            run = _read_run(con, run_ref)
+            if run is None and run_ref.run_id in pending:
+                return
+            if (run is None or run.run_ref != run_ref or run.kind != "shell"
+                    or run.status not in {"completed", "failed", "canceled"}
+                    or run.snapshot.get("retire_unsandboxed") is not True
+                    or run.snapshot.get("closed") is not True or not run.snapshot.get("receipt_digest")):
+                raise StoreError("旧Shell没有可信关闭收据，保留运行历史。")
+            ref = ToolRef(**run.snapshot["tool_ref"])
+            tool = _read_tool(con, ref)
+            if (tool is None or tool.state != "result_committed" or tool.intent is None
+                    or tool.intent.run_ref != run_ref):
+                raise StoreError("旧Shell的工具结果尚未保存，保留运行历史。")
+
+            # 已登记附件和已返回给对话的日志目录继续由会话保有。
+            directory = Path(run.snapshot["run_dir"])
+            retained = {Path(file).name for file in (_read_meta(con, "attachments") or {})
+                        if local_path(Path(file).parent) == directory}
+            if any(_references_shell_output(previous, run_ref) for previous in _all_tools(con)):
+                retained.update(SHELL_LOG_FILES)
+            pending[run_ref.run_id] = {"directory_identity": directory_identity, "retained": sorted(retained)}
+            _put_meta(con, "shell_retirements", pending)
+
+            # 只删除属于这条执行的通知，已经进入对话的消息照常保留。
+            events = [row[0] for row in con.execute("SELECT id,json FROM events")
+                      if _loads(row[1]).get("run_ref") == asdict(run_ref)]
+            con.executemany("DELETE FROM events WHERE id=?", ((event_id,) for event_id in events))
+            checkpoint = _read_meta(con, "checkpoint")
+            if checkpoint is not None:
+                background = checkpoint.get("background") or {}
+                wait = background.get("wait")
+                if wait is not None:
+                    targets = [target for target in wait["targets"] if target["runId"] != run_ref.run_id]
+                    if len(targets) != len(wait["targets"]):
+                        background["wait"] = {**wait, "targets": targets} if targets else None
+                        _put_meta(con, "checkpoint", checkpoint)
+            con.execute("DELETE FROM runs WHERE id=?", (run_ref.run_id,))
+
+        self._atomic(owner, body)
+
+    def pending_shell_retirements(self) -> dict[str, dict[str, Any]]:
+        return _read_meta(self._require_con(), "shell_retirements") or {}
+
+    def finish_shell_retirement(self, owner: DbOwner, run_id: str) -> None:
+        def body(con: "sqlite3.Connection") -> None:
+            pending = _read_meta(con, "shell_retirements") or {}
+            if pending.pop(run_id, None) is not None:
+                _put_meta(con, "shell_retirements", pending)
+
+        self._atomic(owner, body)
+
     @staticmethod
     def _is_task_description_update(prior: RunRecord, updated: RunRecord) -> bool:
         previous = prior.snapshot.get("background_execution")
@@ -1157,12 +1402,16 @@ class DurableStore:
                 or not isinstance(data.get("cwd"), str)):
             raise StoreError("监控执行与已批准参数不符。")
         if prior is None:
-            if run.status != "running" or parent.state != "started" or run.cancel_requested:
+            if run.status != "launching" or parent.state != "started" or run.cancel_requested or data.get("startedAt") is not None:
                 raise StoreError("监控首次登记状态无效。")
         else:
-            fixed = ("monitor_epoch", "parent_tool_ref", "command", "cwd", "persistent", "timeout_ms", "startedAt")
+            fixed = ("monitor_epoch", "parent_tool_ref", "command", "cwd", "persistent", "timeout_ms")
+            confirming = prior.status == "launching" and run.status == "running"
             if (any(prior.snapshot.get(key) != data.get(key) for key in fixed)
                     or prior.cancel_requested and not run.cancel_requested
+                    or prior.status != "launching" and run.status == "launching"
+                    or confirming and (parent.state != "result_committed" or type(data.get("startedAt")) is not int)
+                    or not confirming and prior.snapshot.get("startedAt") != data.get("startedAt")
                     or prior.status in {"canceling", "unknown", "interrupted"} and run.status == "running"):
                 raise StoreError("监控执行身份或取消状态发生冲突。")
 
@@ -1330,7 +1579,7 @@ class DurableStore:
                 if record.state == "started":
                     _put_tool(con, replace(record, state="outcome_unknown"))
             for run in _all_runs(con):
-                if run.kind in {"agent", "fork", "monitor"} and run.status in {"running", "canceling"}:
+                if run.kind in {"agent", "fork", "monitor"} and run.status in {"launching", "running", "canceling"}:
                     parent = unresolved_children.get(run.run_ref.run_id)
                     unknown = (run.kind in {"agent", "fork"} and parent is not None
                                and run.snapshot.get("parent_tool_ref") == asdict(parent))
@@ -1477,6 +1726,12 @@ class DurableStore:
                 _decode_checkpoint(checkpoint_raw)
                 if isinstance(checkpoint_raw, dict) else None
             )
+            marker = _read_meta(con, "foreground_recovery")
+            attempt = None
+            if isinstance(marker, dict) and isinstance(input_id := marker.get("input"), str):
+                saved = _read_meta(con, _recovery_attempt_key(input_id))
+                if saved is not None:
+                    attempt = _decode_recovery_attempt(input_id, saved)
             return RecoveryView(
                 owner=owner,
                 checkpoint=checkpoint,
@@ -1485,6 +1740,8 @@ class DurableStore:
                 pending_events=tuple(_pending_events(con)),
                 missing_attachments=tuple(self._missing_attachments(con)),
                 decisions=tuple(_loads(row[0]) for row in con.execute("SELECT json FROM decisions ORDER BY rowid")),
+                foreground_recovery=marker,
+                recovery_attempt=attempt,
             )
 
         return transaction(con, read, readonly=True)

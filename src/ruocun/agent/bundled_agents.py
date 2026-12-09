@@ -22,12 +22,12 @@ def _builtin(name: str, **fields: Any) -> AgentDefinition:
 
 def bundledAgentDefinitions(env: Mapping[str, str]) -> dict[str, AgentDefinition]:
     definitions = (
-        _builtin("general-purpose", permission_mode="auto", memory="project"),
+        _builtin("general-purpose", memory="project"),
         _builtin("explore", model=(resolve_env("EXPLORE_MODEL", env) or "").strip() or "inherit",
                         disallowed_tools=_FILE_WRITES, omit_project_instructions=True),
-        _builtin("plan", disallowed_tools=_FILE_WRITES | {"Bash", "BashOutput", "KillShell"},
+        _builtin("plan", permission_mode="plan", disallowed_tools=_FILE_WRITES | {"Bash", "BashOutput", "KillShell"},
                         omit_project_instructions=True),
-        _builtin("verify", disallowed_tools=_FILE_WRITES, permission_mode="auto", background=True),
+        _builtin("verify", disallowed_tools=_FILE_WRITES, background=True),
     )
     return {definition.agent_type: definition for definition in definitions}
 

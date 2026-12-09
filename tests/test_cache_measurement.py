@@ -3,7 +3,11 @@ import json
 
 from ruocun.client.client import HttpResponse
 from ruocun.client.resilient import ResilientContext, streamChatResilient
-from ruocun.session.cache_audit import cacheWireFields, createCacheAuditSink, formatCacheReport
+from ruocun.session.cache_audit import (
+    cacheWireFields,
+    createCacheAuditSink,
+    formatCacheReport,
+)
 from ruocun.session.session import Session
 
 

@@ -36,7 +36,7 @@ def _private_file(path: Path, workspace: Path) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise HookNotAuthorized("Hook 批准清单不是普通文件。")
     if os.name != "nt":
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        if info.st_uid != getattr(os, "getuid")() or info.st_mode & 0o022:
             raise HookNotAuthorized("Hook 批准清单必须由当前用户拥有且不可被组／其他用户写入。")
         for parent in path.resolve().parents:
             mode = parent.stat().st_mode
@@ -90,7 +90,7 @@ class HookExecutionPolicy:
         try:
             raw = self._read(workspace)
             grants = [raw["grants"].get(specDigest(spec, workspace)) for spec in specs]
-            names = set(_ENV_BASE) | {"RUOCUN_SANDBOX_CLI"}
+            names = set(_ENV_BASE) | {"RUOCUN_MXC_EXEC"}
             for grant in grants:
                 if isinstance(grant, dict) and isinstance(grant.get("envAllow"), list):
                     names.update(name for name in grant["envAllow"] if isinstance(name, str))
@@ -135,19 +135,26 @@ class HookExecutionPolicy:
             env.update(CLAUDE_PLUGIN_ROOT=spec.plugin_root, RUOCUN_PLUGIN_ROOT=spec.plugin_root)
         if grant["sandbox"]:
             env.update(RUOCUN_SANDBOX="1", RUOCUN_SANDBOX_NO_NET="1" if grant["noNetwork"] else "0")
-            # Only an operator grant can pick the Windows helper; inherited sandbox controls are not trusted.
-            if os.name == "nt" and values.get("RUOCUN_SANDBOX_CLI"):
-                env["RUOCUN_SANDBOX_CLI"] = values["RUOCUN_SANDBOX_CLI"]
         elif grant["noNetwork"]:
             raise HookNotAuthorized("禁网要求依赖系统沙箱，不能在关闭沙箱时承诺禁网。")
         plan = buildShellPlan(spec.command or "", str(workspace), analyze=False, environ=env)
         if os.name == "nt" and grant["sandbox"]:
             from ..platform.sandbox_policy import createSandboxPolicy
-            bounds = createSandboxPolicy(workspace, env)
+            bounds = createSandboxPolicy(workspace, {**env, **({"RUOCUN_MXC_EXEC": values["RUOCUN_MXC_EXEC"]}
+                                                            if values.get("RUOCUN_MXC_EXEC") else {})})
             assert bounds is not None
             plan = replace(plan, sandbox=replace(bounds, protectedRoots=(*bounds.protectedRoots,
                                                                          str(self.file.parent.resolve()))))
-        return sandboxExecutionPlan(plan)
+        plan = replace(plan, workspaceRoot=str(workspace),
+                       protectedSettings=(str(self.file.parent.resolve()),))
+        if not grant["sandbox"]:
+            return plan
+        wrapped = sandboxExecutionPlan(plan)
+        # The Shell sandbox deliberately drops inherited credentials. Restore only the
+        # operator-approved names and Hook protocol fields, never HOME/PATH overrides.
+        preserved = {name: value for name, value in env.items() if name in allow_env or name in {
+            "RUOCUN_HOOK_EVENT", "RUOCUN_TOOL_NAME", "CLAUDE_PROJECT_DIR", "CLAUDE_PLUGIN_ROOT", "RUOCUN_PLUGIN_ROOT"}}
+        return replace(wrapped, environment=tuple(sorted({**dict(wrapped.environment), **preserved}.items())))
 
 
 def grantHook(
